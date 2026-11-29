@@ -451,7 +451,10 @@ def test_chunk_preview_pages_only_the_active_document_and_binds_version(workspac
     assert not second["has_more"]
     item = second["items"][0]
     assert item["locations"] == [{"page_number": 4}] and item["content"] == "Second page"
-    assert set(item) == {"id", "content", "chunk_index", "heading_path", "locations"}
+    assert item["content_origin"] == "source"
+    assert set(item) == {
+        "id", "content", "chunk_index", "heading_path", "locations", "content_origin"
+    }
     assert client.get(url, headers=auth, params={**params, "offset": 2}).json()["items"] == []
     assert client.get(url, headers=auth, params={"offset": 1}).status_code == 422
     assert client.get(url, headers=auth, params={"limit": 51}).status_code == 422

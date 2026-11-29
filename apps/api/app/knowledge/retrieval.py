@@ -392,6 +392,8 @@ def retrieve_persona_context(
         )
         metadata = hit["metadata"]
         structured = metadata.get("parser_version") == "structured_v1"
+        if metadata.get("content_origin") == "manual":
+            header += "\n人工编辑的知识片段，正文为编辑后的内容。"
         if structured and metadata.get("index_prefix"):
             header += "\n结构来源：" + metadata["index_prefix"]
         text = hit["content"][:3000]
@@ -426,6 +428,11 @@ def retrieve_persona_context(
                 "snippet": hit["snippet"],
             }
         )
+        if metadata.get("content_origin") == "manual":
+            citations[-1].update(
+                content_origin="manual", source_chunk_ids=metadata.get("source_chunk_ids", []),
+                original_locations=metadata.get("original_locations", []),
+            )
         if structured:
             # These are provenance fields, not a replacement for the original evidence snippet.
             for key in ("index_release_id", "heading_path", "parent_section_id", "source_spans"):

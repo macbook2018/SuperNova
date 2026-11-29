@@ -850,6 +850,13 @@ async function reindexAllKnowledgeBase() {
     return `已提交 ${result.queued_documents} 份文档的重建索引任务`
   }, '批量重建索引失败')
 }
+function refreshAfterIndexChange() {
+  searchRequest++
+  knowledgeSearchBusy.value = false
+  knowledgeSearchHits.value = []
+  void loadKnowledgeDetail()
+}
+
 async function searchKnowledge() {
   if (!selectedId.value || !knowledgeSearchQuery.value.trim()) return
   const serial = ++searchRequest
@@ -1045,7 +1052,7 @@ async function revokeKey(key: ApiKey) {
      </div>
      <div v-else class="empty"><FileText :size="28"/><b>当前知识库还没有文档</b><small>上传文件或导入公开网页，后台 Worker 会自动解析、切片并建立向量索引。</small><button class="btn primary" @click="upload"><Upload :size="15"/>上传第一份文档</button></div>
     </section>
-    <KnowledgeChunkPreview v-if="previewDocument" :key="[previewDocument.id, previewDocument.active_index_version, knowledgeUsage?.active_release_id].join(':')" :document="previewDocument" @close="previewDocumentId = ''" />
+    <KnowledgeChunkPreview v-if="previewDocument" :key="[previewDocument.id, previewDocument.active_index_version, knowledgeUsage?.active_release_id].join(':')" :document="previewDocument" :can-edit="currentTenant?.role === 'owner'" @changed="refreshAfterIndexChange" @close="previewDocumentId = ''" />
     <section class="panel">
      <div class="panel-title"><div><b>检索调试</b><small>直接测试当前知识库的向量 + 关键词混合检索，并查看真实来源片段。</small></div></div>
      <form class="toolbar" @submit.prevent="searchKnowledge"><label class="search"><Search :size="16"/><input v-model="knowledgeSearchQuery" placeholder="输入一个问题，例如：退货政策是什么？"></label><button class="btn primary small" type="submit" :disabled="knowledgeSearchBusy || !knowledgeSearchQuery.trim()">{{knowledgeSearchBusy?'检索中…':'测试检索'}}</button></form>
@@ -1053,6 +1060,7 @@ async function revokeKey(key: ApiKey) {
       <article v-for="hit in knowledgeSearchHits" :key="hit.chunk_id" class="kb-search-hit">
        <div><b>{{hit.document_name}}</b><label class="running">{{Math.round(hit.score*100)}}% 匹配</label></div>
        <small>{{hit.page_number ? '第 '+hit.page_number+' 页' : hit.sheet_name ? '工作表 '+hit.sheet_name : hit.slide_number ? '幻灯片 '+hit.slide_number : '切片 '+(hit.chunk_index+1)}} · 向量排名 {{hit.vector_rank ?? '—'}} · 关键词排名 {{hit.lexical_rank ?? '—'}}</small>
+       <small v-if="hit.metadata?.content_origin === 'manual'">人工编辑</small>
        <p>{{hit.snippet}}</p>
       </article>
      </div>

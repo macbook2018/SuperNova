@@ -33,7 +33,7 @@ document_history_router = APIRouter(
 )
 
 
-def _authorize(db, principal: Principal, knowledge_base_id: UUID) -> None:
+def authorize_index_owner(db, principal: Principal, knowledge_base_id: UUID) -> None:
     if principal.membership.role != "owner":
         raise HTTPException(
             403, detail={"code": "index_owner_required", "message": "需要工作空间所有者权限"}
@@ -104,7 +104,7 @@ def list_index_versions(
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> IndexVersionsRead:
-    _authorize(db, principal, knowledge_base_id)
+    authorize_index_owner(db, principal, knowledge_base_id)
     tenant_id = principal.tenant.id
     state = db.get(KnowledgeIndexState, (tenant_id, knowledge_base_id))
     releases = db.scalars(
@@ -127,7 +127,7 @@ def get_index_version(
     principal: CurrentPrincipal,
     db: DatabaseSession,
 ) -> IndexVersionRead:
-    _authorize(db, principal, knowledge_base_id)
+    authorize_index_owner(db, principal, knowledge_base_id)
     release = _get_release(db, principal.tenant.id, knowledge_base_id, release_id)
     return _version_read(release)
 
@@ -139,7 +139,7 @@ def build_index_version(
     principal: CurrentPrincipal,
     db: DatabaseSession,
 ) -> IndexVersionRead:
-    _authorize(db, principal, knowledge_base_id)
+    authorize_index_owner(db, principal, knowledge_base_id)
     try:
         release = create_index_build(
             db,
@@ -211,7 +211,7 @@ def publish_index_version(
     principal: CurrentPrincipal,
     db: DatabaseSession,
 ) -> IndexStateRead:
-    _authorize(db, principal, knowledge_base_id)
+    authorize_index_owner(db, principal, knowledge_base_id)
     return _switch(
         db,
         principal.tenant.id,
@@ -229,7 +229,7 @@ def rollback_index_version(
     principal: CurrentPrincipal,
     db: DatabaseSession,
 ) -> IndexStateRead:
-    _authorize(db, principal, knowledge_base_id)
+    authorize_index_owner(db, principal, knowledge_base_id)
     return _switch(
         db,
         principal.tenant.id,
@@ -249,7 +249,7 @@ def list_document_history(
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> DocumentHistoryRead:
-    _authorize(db, principal, knowledge_base_id)
+    authorize_index_owner(db, principal, knowledge_base_id)
     try:
         history = list_revisions(
             db, principal.tenant.id, knowledge_base_id, document_id, limit, offset
@@ -284,7 +284,7 @@ def restore_document_index(
     principal: CurrentPrincipal,
     db: DatabaseSession,
 ) -> DocumentIndexStateRead:
-    _authorize(db, principal, knowledge_base_id)
+    authorize_index_owner(db, principal, knowledge_base_id)
     try:
         state = restore_revision(
             db,

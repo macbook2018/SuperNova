@@ -11,6 +11,7 @@ from sqlalchemy import func, or_, select, update
 from app.core.config import get_settings
 from app.db.session import SessionLocal
 from app.knowledge.chunking import chunk_blocks
+from app.knowledge.draft_build import draft_projection
 from app.knowledge.embeddings import embed_texts, resolve_snapshot_embedding_config
 from app.knowledge.indexing import SUPPORTED_PARSER_VERSIONS, lock_index_kb
 from app.knowledge.observations import observe_embedding_calls
@@ -69,7 +70,7 @@ def claim() -> tuple[UUID, UUID] | None:
                 KnowledgeIndexRelease.status == "building",
                 KnowledgeIndexRelease.config_json["parser_version"]
                 .as_string()
-                .in_(SUPPORTED_PARSER_VERSIONS),
+                .in_(SUPPORTED_PARSER_VERSIONS | {"manual_v1"}),
                 or_(
                     KnowledgeIndexBuildJob.status.in_(("queued", "retry_wait"))
                     & (KnowledgeIndexBuildJob.available_at <= now),
@@ -202,6 +203,23 @@ def _fail(job_id, token, error):
         )
 
 
+def _parse_source(doc, member, config):
+    settings = get_settings()
+    body = get_object(
+        doc.object_key,
+        max(settings.knowledge_max_upload_bytes, settings.knowledge_max_url_bytes),
+    )
+    if hashlib.sha256(body).hexdigest() != member.source_sha256:
+        raise ValueError("index_source_hash_mismatch")
+    mime = validate_document_bytes(doc.original_filename, doc.mime_type, body)
+    strategy = config["parser_version"]
+    blocks = parse_document(doc.original_filename, mime, body, strategy=strategy)
+    return chunk_blocks(
+        blocks, chunk_size=config["chunk_size"], chunk_overlap=config["chunk_overlap"],
+        strategy=strategy,
+    )
+
+
 def process(job_id: UUID, token: UUID) -> None:
     try:
         with SessionLocal() as db:
@@ -211,21 +229,11 @@ def process(job_id: UUID, token: UUID) -> None:
             kb, release, member, doc = _target(db, job, token, for_commit=False)
             if job.attempts > job.max_attempts:
                 raise ValueError("index_build_attempts_exhausted")
-            settings = get_settings()
-            body = get_object(
-                doc.object_key,
-                max(settings.knowledge_max_upload_bytes, settings.knowledge_max_url_bytes),
-            )
-            if hashlib.sha256(body).hexdigest() != member.source_sha256:
-                raise ValueError("index_source_hash_mismatch")
-            mime = validate_document_bytes(doc.original_filename, doc.mime_type, body)
             config = release.config_json
-            strategy = config["parser_version"]
-            blocks = parse_document(doc.original_filename, mime, body, strategy=strategy)
-            chunks = chunk_blocks(
-                blocks, chunk_size=config["chunk_size"], chunk_overlap=config["chunk_overlap"],
-                strategy=strategy,
-            )
+            if config["parser_version"] == "manual_v1":
+                chunks = draft_projection(db, release, doc)
+            else:
+                chunks = _parse_source(doc, member, config)
             if not chunks or len(chunks) > 5000:
                 raise ValueError("document_chunk_limit_exceeded")
             embedding = resolve_snapshot_embedding_config(
@@ -234,6 +242,7 @@ def process(job_id: UUID, token: UUID) -> None:
             # Release the read transaction before provider I/O.
             db.commit()
             extend(job_id, token)
+            pending_chunks = [c for c in chunks if c.get("embedding") is None]
             with observe_embedding_calls(
                 db,
                 tenant_id=kb.tenant_id,
@@ -245,11 +254,13 @@ def process(job_id: UUID, token: UUID) -> None:
             ):
                 batch = embed_texts(
                     embedding,
-                    [c.get("index_text", c["content"]) for c in chunks],
+                    [c.get("index_text", c["content"]) for c in pending_chunks],
                     on_batch=lambda: extend(job_id, token),
                 )
-            if len(batch.vectors) != len(chunks):
+            if len(batch.vectors) != len(pending_chunks):
                 raise ValueError("embedding_count_mismatch")
+            for chunk, vector in zip(pending_chunks, batch.vectors, strict=True):
+                chunk["embedding"] = vector
             kb, release, member, doc = _target(db, job, token, for_commit=True)
             resolve_snapshot_embedding_config(
                 db, kb, config["embedding_profile"], release.embedding_fingerprint
@@ -266,9 +277,9 @@ def process(job_id: UUID, token: UUID) -> None:
                         content=c["content"],
                         content_hash=c["content_hash"],
                         metadata_json=c["metadata"],
-                        embedding=v,
+                        embedding=c["embedding"],
                     )
-                    for i, (c, v) in enumerate(zip(chunks, batch.vectors, strict=True))
+                    for i, c in enumerate(chunks)
                 ]
             )
             member.chunk_count = len(chunks)

@@ -97,11 +97,14 @@ class PreviewChunk(BaseModel):
     content: str
     heading_path: list[str]
     locations: list[dict[str, int | str]]
+    content_origin: Literal['source', 'manual'] = 'source'
 
 
 class DocumentChunkPage(BaseModel):
     document_id: UUID
     snapshot: str
+    generation: int
+    edited_draft_id: UUID | None = None
     document_index_version: int
     active_release_id: UUID | None
     release_revision: int | None

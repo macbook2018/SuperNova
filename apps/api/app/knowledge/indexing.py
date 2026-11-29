@@ -145,6 +145,7 @@ def create_index_build(
     request_key: str,
     config: dict,
     expected_generation: int,
+    draft=None,
 ) -> KnowledgeIndexRelease:
     kb = lock_index_kb(db, tenant_id, knowledge_base_id)
     if not kb.enabled:
@@ -186,7 +187,22 @@ def create_index_build(
         raise IndexConflict("index_generation_conflict")
     manifest = _manifest(db, kb)
     _validate_legacy_projection(db, kb)
-    profile = freeze_embedding_profile(db, kb)
+    edit_config = {}
+    if draft is not None:
+        if (state.active_release_id != draft.base_release_id
+                or draft.base_generation != state.generation):
+            raise IndexConflict('index_generation_conflict')
+        edit_config = {
+            'parser_version': 'manual_v1', 'edit_draft_id': str(draft.id),
+            'edit_document_id': str(draft.document_id), 'edit_revision': draft.revision,
+            'base_release_id': str(draft.base_release_id) if draft.base_release_id else None,
+        }
+    if draft is not None and state.active_release_id:
+        previous = db.get(KnowledgeIndexRelease, state.active_release_id)
+        profile = previous.config_json['embedding_profile']
+        resolve_snapshot_embedding_config(db, kb, profile, previous.embedding_fingerprint)
+    else:
+        profile = freeze_embedding_profile(db, kb)
     state.last_revision += 1
     release = KnowledgeIndexRelease(
         id=uuid4(),
@@ -202,6 +218,7 @@ def create_index_build(
             "chunk_overlap": overlap,
             "embedding_profile": profile,
             "request_hash": digest,
+            **edit_config,
         },
         embedding_fingerprint=embedding_fingerprint(profile),
     )
@@ -245,6 +262,7 @@ def switch_index_release(
     release_id: UUID | None,
     expected_generation: int,
     rollback: bool = False,
+    edit_draft_id: UUID | None = None,
 ) -> KnowledgeIndexState:
     kb = lock_index_kb(db, tenant_id, knowledge_base_id)
     if not kb.enabled:
@@ -276,6 +294,9 @@ def switch_index_release(
         )
         if release is None:
             raise LookupError("index_release_not_found")
+        editor = release.config_json.get("edit_draft_id")
+        if editor and not rollback and editor != str(edit_draft_id):
+            raise IndexConflict("index_draft_publish_required")
         if release.status != "ready":
             raise IndexConflict("index_release_not_ready")
         if rollback:

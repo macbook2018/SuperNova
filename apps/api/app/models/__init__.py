@@ -28,6 +28,7 @@ from app.models.chat_import import (
     ChatImportSenderSummary,
     ChatSource,
 )
+from app.models.chunk_drafts import ChunkDraft, ChunkDraftChange, DraftChunk
 from app.models.identity import ApiKey, RefreshSession, Tenant, TenantMembership, User
 from app.models.knowledge import (
     KnowledgeChunk,
@@ -73,6 +74,9 @@ __all__ = [
     "ChatImportJob",
     "ChatImportSenderSummary",
     "ChatSource",
+    "ChunkDraft",
+    "ChunkDraftChange",
+    "DraftChunk",
     "KnowledgeBase",
     "KnowledgeChunk",
     "KnowledgeDocument",

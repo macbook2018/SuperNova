@@ -111,13 +111,35 @@ export interface DocumentChunkPage {
   release_revision: number | null
   snapshot: string
   has_more: boolean
-  items: {
-    id: string
-    chunk_index: number
-    content: string
-    heading_path: string[]
-    locations: ChunkLocation[]
-  }[]
+  generation: number
+  edited_draft_id: string | null
+  items: PreviewChunk[]
+}
+
+export interface PreviewChunk {
+  id: string
+  chunk_index: number
+  content: string
+  heading_path: string[]
+  locations: ChunkLocation[]
+  content_origin: 'source' | 'manual'
+}
+
+export interface DraftState {
+  id: string
+  snapshot: string
+  revision: number
+  item_count: number
+  candidate_status: string | null
+}
+export interface DraftPage extends DraftState { items: PreviewChunk[] }
+export interface DraftHistoryEntry {
+  actor_id: string
+  revision: number
+  operation: 'edit' | 'merge' | 'split'
+  created_at: string
+  before: { id: string; content: string }[]
+  after: { id: string; content: string }[]
 }
 
 export interface KnowledgeUsageSummary {
