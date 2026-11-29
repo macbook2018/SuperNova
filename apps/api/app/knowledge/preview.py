@@ -29,19 +29,26 @@ _SPAN_FIELDS = LOCATION_FIELDS | {
 }
 
 
-def _preview_chunk(row) -> PreviewChunk:
-    metadata = row.metadata_json or {}
+def source_locations(metadata: dict) -> list[dict]:
+    if metadata.get("content_origin") == "manual":
+        return metadata.get("original_locations", [])
     spans = metadata.get("source_spans") or [metadata]
     locations = [
         {key: value for key, value in span.items() if key in _SPAN_FIELDS and value is not None}
         for span in spans
     ]
+    return [loc for loc in locations if loc]
+
+
+def preview_chunk(chunk_id, index, content, metadata) -> PreviewChunk:
+    metadata = metadata or {}
     return PreviewChunk(
-        id=row.chunk_id,
-        chunk_index=row.chunk_index,
-        content=row.content,
+        id=chunk_id,
+        chunk_index=index,
+        content=content,
+        content_origin=metadata.get("content_origin", "source"),
         heading_path=metadata.get("heading_path") or [],
-        locations=[loc for loc in locations if loc],
+        locations=source_locations(metadata),
     )
 
 
@@ -69,6 +76,8 @@ def published_chunk_page(
             state.active_release_id,
             func.coalesce(state.generation, 0).label("generation"),
             release.revision.label("release_revision"),
+            release.config_json["edit_draft_id"].as_string().label("edit_draft_id"),
+            release.config_json["edit_document_id"].as_string().label("edit_document_id"),
             member.document_id.label("member_id"),
         )
         .select_from(doc)
@@ -159,9 +168,17 @@ def published_chunk_page(
     return DocumentChunkPage(
         document_id=document_id,
         snapshot=token,
+        generation=current.generation,
+        edited_draft_id=current.edit_draft_id
+        if current.edit_document_id == str(document_id)
+        else None,
         document_index_version=current.active_index_version,
         active_release_id=current.active_release_id,
         release_revision=current.release_revision,
-        items=[_preview_chunk(r) for r in rows[:limit] if r.chunk_id is not None],
+        items=[
+            preview_chunk(r.chunk_id, r.chunk_index, r.content, r.metadata_json)
+            for r in rows[:limit]
+            if r.chunk_id is not None
+        ],
         has_more=len(rows) > limit,
     )

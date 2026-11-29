@@ -193,6 +193,40 @@ def run_smoke(client, parser_version):
     assert frames[-1] == "[DONE]"
     assert json.loads(frames[-2])["supernova"]["citations"][0]["chunk_id"] == active_id
 
+    # An editor changes a frozen copy; Persona and search keep serving the old release.
+    drafts = document + "/chunk-drafts"
+    edit_base = {"snapshot": published_page["snapshot"]}
+    draft = request(client, "POST", drafts, json=edit_base)
+    draft_path = drafts + "/" + draft["id"]
+    changed = EVIDENCE + "退款凭证可在账单中查看。"
+    request(client, "POST", draft_path + "/changes", json={
+        **edit_base, "revision": 0,
+        "change": {"kind": "edit", "chunk_id": active_id, "content": changed},
+    })
+    edit_guard = {**edit_base, "revision": 1}
+    request(client, "POST", draft_path + "/prepare", json=edit_guard)
+    wait_ready(lambda: request(client, "GET", draft_path)["candidate_status"])
+    assert search() == active_id
+    before = request(client, "POST", "/v1/chat/completions", headers=headers, json=chat)
+    assert before["supernova"]["citations"][0]["chunk_id"] == active_id
+    request(client, "POST", draft_path + "/publish", json=edit_guard)
+    edited = request(client, "GET", preview_url)
+    row = next(c for c in edited["items"] if c["content"] == changed)
+    assert row["content_origin"] == "manual" and search() == row["id"]
+    reply = request(client, "POST", "/v1/chat/completions", headers=headers, json=chat)
+    citation = reply["supernova"]["citations"][0]
+    assert citation["chunk_id"] == row["id"] and citation["content_origin"] == "manual"
+    assert active_id in citation["source_chunk_ids"] and "source_spans" not in citation
+    stream = client.post("/v1/chat/completions", headers=headers, json={**chat, "stream": True})
+    stream.raise_for_status()
+    frames = [line[6:] for line in stream.text.splitlines() if line.startswith("data: ")]
+    assert json.loads(frames[-2])["supernova"]["citations"][0] == citation
+    published = request(
+        client, "POST", draft_path + "/restore", json={"snapshot": edited["snapshot"]}
+    )
+    assert search() == active_id
+    assert request(client, "GET", preview_url)["items"] == published_page["items"]
+
     request(
         client,
         "POST",
