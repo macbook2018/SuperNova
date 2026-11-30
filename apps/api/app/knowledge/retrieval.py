@@ -1,20 +1,31 @@
 from __future__ import annotations
 
+import math
 import time
+from collections import defaultdict
+from dataclasses import dataclass
 from html import escape
 from uuid import UUID, uuid4
 
-from sqlalchemy import Uuid, and_, case, func, literal, select, union_all
-from sqlalchemy.orm import Session
+from sqlalchemy import Uuid, and_, case, func, insert, literal, select, union_all
+from sqlalchemy.orm import Session, defer
 
-from app.knowledge.bm25 import bm25_candidates
+from app.knowledge.bm25 import (
+    SharedCorpus,
+    bm25_candidates,
+    query_words,
+    shared_candidates,
+    shared_corpus,
+)
 from app.knowledge.chinese_terms import ALGORITHM
 from app.knowledge.embeddings import (
+    EmbeddingConfig,
     embed_texts,
     embedding_config_fingerprint,
     resolve_embedding_config,
     resolve_snapshot_embedding_config,
 )
+from app.knowledge.fusion import RRF_K, fuse_spaces
 from app.knowledge.observations import observe_embedding_calls
 from app.models.catalog import KnowledgeBase, Persona, PersonaKnowledgeBase
 from app.models.knowledge import (
@@ -120,6 +131,7 @@ def _ranked_candidates(
     persona_id: UUID | None = None,
     mismatched=None,
     lexical_enabled=False,
+    corpus: SharedCorpus | None = None,
 ):
     chunk = KnowledgeIndexChunk if release_id is not None else KnowledgeChunk
     document_join = and_(
@@ -128,11 +140,15 @@ def _ranked_candidates(
         KnowledgeDocument.knowledge_base_id == chunk.knowledge_base_id,
     )
     authorized = _readable_bases(tenant_id, persona_id).where(KnowledgeBase.id == kb_id).exists()
-    scope = select(chunk.id.label("chunk_id")).join(KnowledgeDocument, document_join).where(
-        chunk.tenant_id == tenant_id,
-        chunk.knowledge_base_id == kb_id,
-        KnowledgeDocument.status == "ready",
-        authorized,
+    scope = (
+        select(chunk.id.label("chunk_id"))
+        .join(KnowledgeDocument, document_join)
+        .where(
+            chunk.tenant_id == tenant_id,
+            chunk.knowledge_base_id == kb_id,
+            KnowledgeDocument.status == "ready",
+            authorized,
+        )
     )
     if release_id is None:
         scope = scope.where(chunk.index_version == KnowledgeDocument.active_index_version)
@@ -167,24 +183,36 @@ def _ranked_candidates(
     similarity = func.similarity(chunk.content, query)
     lexical = scope.add_columns(literal("lexical").label("kind"), similarity.label("raw_score"))
     method = literal("pg_trgm")
-    arms = [vector.order_by(distance.asc()).limit(limit)]
-    if lexical_enabled:
+    vector_order = (distance.asc(), chunk.id) if corpus is not None else (distance.asc(),)
+    arms = [vector.order_by(*vector_order).limit(limit)]
+    if corpus is not None:
+        if kb_id in corpus.ready_ids:
+            method = literal(ALGORITHM)
+            arms.append(shared_candidates(scope, chunk, tenant_id, kb_id, corpus, limit))
+        else:
+            arms.append(
+                lexical.where(similarity > 0.01).order_by(similarity.desc(), chunk.id).limit(limit)
+            )
+    elif lexical_enabled:
         ready, bm25_arm = bm25_candidates(
             scope, chunk, tenant_id, kb_id, release_id, document_ids, query, limit, authorized
         )
         method = case((ready, ALGORITHM), else_="pg_trgm")
         arms.append(bm25_arm)
         lexical = lexical.where(~ready)
-    arms.append(lexical.where(similarity > 0.01).order_by(similarity.desc()).limit(limit))
+    if corpus is None:
+        arms.append(lexical.where(similarity > 0.01).order_by(similarity.desc()).limit(limit))
     if guard is not None:
         arms.append(
-            select(literal(None, Uuid), literal("profile_changed"), literal(0.0))
-            .where(guard.c.changed)
+            select(literal(None, Uuid), literal("profile_changed"), literal(0.0)).where(
+                guard.c.changed
+            )
         )
     candidates = union_all(*arms).subquery()
     rows = db.execute(
         select(chunk, KnowledgeDocument, candidates.c.kind, candidates.c.raw_score, method)
         .select_from(candidates)
+        .options(defer(chunk.embedding))
         .outerjoin(chunk, chunk.id == candidates.c.chunk_id)
         .outerjoin(KnowledgeDocument, document_join)
         .execution_options(populate_existing=True)
@@ -192,6 +220,159 @@ def _ranked_candidates(
     if any(kind == "profile_changed" for _, _, kind, _, _ in rows):
         raise ValueError("index_embedding_profile_changed")
     return rows
+
+
+@dataclass(frozen=True)
+class ReadProfile:
+    release_id: UUID | None
+    fingerprint: str
+    config: EmbeddingConfig
+
+    @property
+    def space(self):
+        # The fingerprint includes the provider ID and source (platform/BYOK).
+        # Config equality also notices a credential rotation within this request.
+        return self.fingerprint, self.config
+
+
+def _read_profile(db, tenant_id, kb, document_ids=None):
+    release = _active_release(db, tenant_id, kb.id)
+    if release is not None:
+        config = resolve_snapshot_embedding_config(
+            db, kb, release.config_json.get("embedding_profile"), release.embedding_fingerprint
+        )
+        return ReadProfile(release.id, release.embedding_fingerprint, config)
+    config = resolve_embedding_config(db, kb)
+    fingerprint = embedding_config_fingerprint(kb, config)
+    if db.scalar(select(_legacy_profile_mismatch(tenant_id, kb.id, document_ids, fingerprint))):
+        raise ValueError("index_embedding_profile_changed")
+    return ReadProfile(None, fingerprint, config)
+
+
+def _embed_query(db, tenant_id, kb, profile, query):
+    with observe_embedding_calls(
+        db,
+        tenant_id=tenant_id,
+        knowledge_base_id=kb.id,
+        release_id=profile.release_id,
+        operation="query_embedding",
+    ):
+        embedded = embed_texts(profile.config, [query])
+    if len(embedded.vectors) != 1:
+        raise RuntimeError("query_embedding_failed")
+    return embedded
+
+
+def _candidate_hits(
+    db,
+    tenant_id,
+    kb,
+    query,
+    profile,
+    query_vector,
+    limit,
+    threshold,
+    document_ids,
+    persona_id,
+    *,
+    lexical_enabled=False,
+    corpus=None,
+):
+    release_id = profile.release_id
+    # The multi-KB reader validates every profile in a repeatable read snapshot.
+    mismatch = None
+    if release_id is None and corpus is None:
+        mismatch = _legacy_profile_mismatch(tenant_id, kb.id, document_ids, profile.fingerprint)
+    candidate_limit = min(100, max(limit * 4, 30 if corpus is not None else 20))
+    rows = _ranked_candidates(
+        db,
+        tenant_id,
+        kb.id,
+        release_id,
+        document_ids,
+        query_vector,
+        query,
+        candidate_limit,
+        persona_id,
+        mismatch,
+        lexical_enabled,
+        corpus,
+    )
+    by_kind: dict[str, list] = {"vector": [], "lexical": []}
+    lexical_method = rows[0][4] if rows else "pg_trgm"
+    for chunk, document, kind, raw_score, _method in rows:
+        similarity = 1.0 - float(raw_score) if kind == "vector" else float(raw_score)
+        if math.isfinite(similarity):
+            by_kind[kind].append((similarity, chunk, document))
+
+    merged: dict[UUID, dict] = {}
+    for kind, candidates in by_kind.items():
+        candidates.sort(key=lambda row: (-row[0], row[1].id))
+        for rank, (similarity, chunk, document) in enumerate(candidates, start=1):
+            item = merged.setdefault(
+                chunk.id,
+                {
+                    "chunk": chunk,
+                    "document": document,
+                    "rrf": 0.0,
+                    "score": 0.0,
+                    "vector_rank": None,
+                    "lexical_rank": None,
+                },
+            )
+            item["rrf"] += 1.0 / (RRF_K + rank)
+            threshold_score = similarity
+            if kind == "lexical" and lexical_method == ALGORITHM:
+                item["bm25_score"] = similarity
+                threshold_score = similarity / (1.0 + similarity)
+            item["score"] = max(item["score"], min(1.0, threshold_score))
+            item[f"{kind}_rank"] = rank
+            item[f"{kind}_score"] = similarity
+
+    ranked = [item for item in merged.values() if item["score"] >= threshold]
+    if corpus is None:
+        ranked.sort(key=lambda item: item["rrf"], reverse=True)
+        ranked = ranked[:limit]
+    hits = []
+    for item in ranked:
+        chunk = item["chunk"]
+        document = item["document"]
+        metadata = dict(chunk.metadata_json or {})
+        if lexical_enabled or corpus is not None:
+            metadata["lexical_method"] = lexical_method
+            if corpus is None:
+                metadata["rrf_score"] = round(item["rrf"], 8)
+            if "bm25_score" in item:
+                metadata["bm25_score"] = round(item["bm25_score"], 6)
+            else:
+                metadata.pop("bm25_score", None)
+        if release_id is not None:
+            metadata["index_release_id"] = str(release_id)
+        hits.append(
+            {
+                "chunk_id": chunk.id,
+                "document_id": document.id,
+                "document_name": document.original_filename,
+                "source_type": document.source_type,
+                "source_url": document.source_url,
+                "page_number": metadata.get("page_number"),
+                "sheet_name": metadata.get("sheet_name"),
+                "slide_number": metadata.get("slide_number"),
+                "chunk_index": chunk.chunk_index,
+                "score": round(float(item["score"]), 6),
+                "vector_rank": item["vector_rank"],
+                "lexical_rank": item["lexical_rank"],
+                "snippet": chunk.content[:700],
+                "content": chunk.content,
+                "metadata": metadata,
+                "rrf_score": item["rrf"],
+                "vector_score": item.get("vector_score"),
+                "lexical_score": item.get("lexical_score"),
+                "lexical_method": lexical_method,
+            }
+        )
+
+    return hits
 
 
 def retrieve_knowledge_base(
@@ -220,112 +401,26 @@ def retrieve_knowledge_base(
         return []
 
     started = time.monotonic()
-    release = _active_release(db, tenant_id, knowledge_base.id)
-    release_id = release.id if release is not None else None
-    mismatched = None
-    if release is None:
-        embedding_config = resolve_embedding_config(db, knowledge_base)
-        fingerprint = embedding_config_fingerprint(knowledge_base, embedding_config)
-        mismatched = _legacy_profile_mismatch(
-            tenant_id, knowledge_base.id, document_ids, fingerprint
-        )
-        if db.scalar(select(mismatched)):
-            raise ValueError("index_embedding_profile_changed")
-    else:
-        embedding_config = resolve_snapshot_embedding_config(
-            db, knowledge_base, release.config_json.get("embedding_profile"),
-            release.embedding_fingerprint,
-        )
-    with observe_embedding_calls(
-        db, tenant_id=tenant_id, knowledge_base_id=knowledge_base.id,
-        release_id=release_id, operation="query_embedding",
-    ):
-        embedded = embed_texts(embedding_config, [query])
-    if len(embedded.vectors) != 1:
-        raise RuntimeError("query_embedding_failed")
-    query_vector = embedded.vectors[0]
-    limit = top_k or knowledge_base.retrieval_top_k
-    limit = max(1, min(limit, 20))
+    profile = _read_profile(db, tenant_id, knowledge_base, document_ids)
+    embedded = _embed_query(db, tenant_id, knowledge_base, profile, query)
+    limit = max(1, min(top_k or knowledge_base.retrieval_top_k, 20))
     threshold = (
-        score_threshold
-        if score_threshold is not None
-        else knowledge_base.retrieval_score_threshold
+        score_threshold if score_threshold is not None else knowledge_base.retrieval_score_threshold
     )
-    candidate_limit = min(100, max(limit * 4, 20))
-
     config = db.get(KnowledgeLexicalConfig, (tenant_id, knowledge_base.id), populate_existing=True)
-    lexical_enabled = config is not None and config.algorithm == ALGORITHM
-    rows = _ranked_candidates(
-        db, tenant_id, knowledge_base.id, release_id, document_ids, query_vector,
-        query, candidate_limit, persona_id, mismatched, lexical_enabled,
+    hits = _candidate_hits(
+        db,
+        tenant_id,
+        knowledge_base,
+        query,
+        profile,
+        embedded.vectors[0],
+        limit,
+        threshold,
+        document_ids,
+        persona_id,
+        lexical_enabled=config is not None and config.algorithm == ALGORITHM,
     )
-    by_kind: dict[str, list] = {"vector": [], "lexical": []}
-    lexical_method = rows[0][4] if rows else "pg_trgm"
-    for chunk, document, kind, raw_score, _method in rows:
-        similarity = 1.0 - float(raw_score) if kind == "vector" else float(raw_score)
-        by_kind[kind].append((similarity, chunk, document))
-
-    merged: dict[UUID, dict] = {}
-    for kind, candidates in by_kind.items():
-        candidates.sort(key=lambda row: (-row[0], row[1].id))
-        for rank, (similarity, chunk, document) in enumerate(candidates, start=1):
-            item = merged.setdefault(
-                chunk.id,
-                {
-                    "chunk": chunk,
-                    "document": document,
-                    "rrf": 0.0,
-                    "score": 0.0,
-                    "vector_rank": None,
-                    "lexical_rank": None,
-                },
-            )
-            item["rrf"] += 1.0 / (60 + rank)
-            threshold_score = similarity
-            if kind == "lexical" and lexical_method == ALGORITHM:
-                item["bm25_score"] = similarity
-                threshold_score = similarity / (1.0 + similarity)
-            item["score"] = max(item["score"], min(1.0, threshold_score))
-            item[f"{kind}_rank"] = rank
-
-    ranked = [
-        item for item in merged.values()
-        if item["score"] >= threshold
-    ]
-    ranked.sort(key=lambda item: item["rrf"], reverse=True)
-    hits = []
-    for item in ranked[:limit]:
-        chunk = item["chunk"]
-        document = item["document"]
-        metadata = dict(chunk.metadata_json or {})
-        if lexical_enabled:
-            metadata["lexical_method"] = lexical_method
-            metadata["rrf_score"] = round(item["rrf"], 8)
-            if "bm25_score" in item:
-                metadata["bm25_score"] = round(item["bm25_score"], 6)
-        if release_id is not None:
-            metadata["index_release_id"] = str(release_id)
-        hits.append(
-            {
-                "chunk_id": chunk.id,
-                "document_id": document.id,
-                "document_name": document.original_filename,
-                "source_type": document.source_type,
-                "source_url": document.source_url,
-                "page_number": metadata.get("page_number"),
-                "sheet_name": metadata.get("sheet_name"),
-                "slide_number": metadata.get("slide_number"),
-                "chunk_index": chunk.chunk_index,
-                "score": round(float(item["score"]), 6),
-                "vector_rank": item["vector_rank"],
-                "lexical_rank": item["lexical_rank"],
-                "snippet": chunk.content[:700],
-                "content": chunk.content,
-                "metadata": metadata,
-                "rrf_score": item["rrf"],
-            }
-        )
-
     if record_usage:
         db.add(
             KnowledgeUsageRecord(
@@ -334,7 +429,7 @@ def retrieve_knowledge_base(
                 knowledge_base_id=knowledge_base.id,
                 document_id=None,
                 operation="retrieval",
-                embedding_model_name=embedding_config.model_name,
+                embedding_model_name=profile.config.model_name,
                 input_tokens=embedded.input_tokens,
                 request_count=embedded.request_count,
                 storage_bytes=0,
@@ -347,6 +442,172 @@ def retrieve_knowledge_base(
     return hits
 
 
+def _source_rows(db, tenant_id, persona_id, kb_ids):
+    doc = KnowledgeDocument
+    statement = (
+        _readable_bases(tenant_id, persona_id)
+        .add_columns(
+            func.count(doc.id),
+            func.count(doc.id).filter(doc.status == "ready", doc.active_index_version > 0),
+        )
+        .outerjoin(
+            doc,
+            and_(
+                doc.tenant_id == tenant_id,
+                doc.knowledge_base_id == KnowledgeBase.id,
+                doc.status != "deleted",
+            ),
+        )
+        .where(KnowledgeBase.id.in_(kb_ids))
+        .group_by(KnowledgeBase.id)
+        .order_by(KnowledgeBase.id)
+        .execution_options(populate_existing=True)
+    )
+    for kb, documents, ready in db.execute(statement):
+        if documents and not ready:
+            raise RuntimeError("knowledge_base_documents_not_ready")
+        if ready:
+            yield kb, _read_profile(db, tenant_id, kb)
+
+
+def _record_shared_embedding(db, tenant_id, kb_id, profile, embedded, started):
+    # Charge one physical success to the KB that issued it. An administrator may
+    # have deleted that KB while the provider was processing the query.
+    table = KnowledgeUsageRecord.__table__
+    values = {
+        "id": uuid4(),
+        "tenant_id": tenant_id,
+        "knowledge_base_id": kb_id,
+        "operation": "query_embedding",
+        "embedding_model_name": profile.config.model_name,
+        "input_tokens": embedded.input_tokens,
+        "request_count": embedded.request_count,
+        "storage_bytes": 0,
+        "chunk_count": 0,
+        "latency_ms": int((time.monotonic() - started) * 1000),
+        "status": "succeeded" if embedded.usage_known else "usage_unknown",
+    }
+    source = (
+        select(*(literal(value, table.c[key].type) for key, value in values.items()))
+        .select_from(KnowledgeBase)
+        .where(KnowledgeBase.tenant_id == tenant_id, KnowledgeBase.id == kb_id)
+        .with_for_update(read=True, key_share=True)
+    )
+    db.execute(insert(table).from_select(list(values), source))
+
+
+def _rank_snapshot(db, tenant_id, persona_id, query, sources, vectors):
+    by_space = defaultdict(list)
+    for kb, profile in sources:
+        by_space[profile.space].append((kb, profile))
+    words = None
+    pools, limits, visits = [], {}, {}
+    for space, members in by_space.items():
+        ids = [kb.id for kb, _ in members]
+        # Default-only workspaces need neither Chinese tokenization nor corpus scans.
+        enabled = db.scalars(
+            select(KnowledgeLexicalConfig.knowledge_base_id).where(
+                KnowledgeLexicalConfig.tenant_id == tenant_id,
+                KnowledgeLexicalConfig.knowledge_base_id.in_(ids),
+                KnowledgeLexicalConfig.algorithm == ALGORITHM,
+            )
+        ).all()
+        corpus = SharedCorpus(frozenset(), 0.0, {})
+        if enabled:
+            if words is None:
+                words = query_words(query)
+            corpus = shared_corpus(db, tenant_id, enabled, words)
+        pool = []
+        for kb, profile in members:
+            started = time.monotonic()
+            limits[kb.id] = kb.retrieval_top_k
+            hits = _candidate_hits(
+                db,
+                tenant_id,
+                kb,
+                query,
+                profile,
+                vectors[space],
+                kb.retrieval_top_k,
+                kb.retrieval_score_threshold,
+                None,
+                persona_id,
+                corpus=corpus,
+            )
+            for hit in hits:
+                hit.update(knowledge_base_id=kb.id, knowledge_base_name=kb.name)
+            pool.extend(hits)
+            # Every visited KB gets one logical retrieval. Physical usage was recorded once.
+            visits[kb.id] = KnowledgeUsageRecord(
+                tenant_id=tenant_id,
+                knowledge_base_id=kb.id,
+                operation="retrieval",
+                embedding_model_name=profile.config.model_name,
+                input_tokens=0,
+                request_count=0,
+                storage_bytes=0,
+                chunk_count=0,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                status="succeeded",
+            )
+        pools.append(pool)
+    ranked = fuse_spaces(pools, limits)
+    for hit in ranked:
+        visits[hit["knowledge_base_id"]].chunk_count += 1
+    return ranked, visits.values()
+
+
+def _binding_versions(db, tenant_id, persona_id, kb_ids, *, lock=False):
+    state = KnowledgeIndexState
+    query = (
+        _readable_bases(tenant_id, persona_id)
+        .outerjoin(
+            state, and_(state.tenant_id == tenant_id, state.knowledge_base_id == KnowledgeBase.id)
+        )
+        .with_only_columns(
+            KnowledgeBase.id, KnowledgeBase.updated_at, state.active_release_id, state.generation
+        )
+        .where(KnowledgeBase.id.in_(kb_ids))
+        .order_by(KnowledgeBase.id)
+    )
+    if lock:
+        # Exclude concurrent unbinding, disable and publication for this short final commit.
+        query = query.with_for_update(read=True, of=(KnowledgeBase, Persona, PersonaKnowledgeBase))
+    return db.execute(query).all()
+
+
+def _cross_kb_hits(db, tenant_id, persona_id, query, kb_ids):
+    vectors = {}
+    for _attempt in range(2):
+        for kb_id in kb_ids:
+            # Recheck each provider's authority immediately before outbound work.
+            for kb, profile in _source_rows(db, tenant_id, persona_id, [kb_id]):
+                if profile.space not in vectors:
+                    started = time.monotonic()
+                    embedded = _embed_query(db, tenant_id, kb, profile, query)
+                    _record_shared_embedding(db, tenant_id, kb.id, profile, embedded, started)
+                    db.commit()
+                    vectors[profile.space] = embedded.vectors[0]
+        # Release the original connection before acquiring the consistent read. This
+        # avoids waiting for a second pool slot per request. No provider call runs inside it.
+        db.commit()
+        with db.begin():
+            if db.get_bind().dialect.name == "postgresql":
+                db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+            bindings = _binding_versions(db, tenant_id, persona_id, kb_ids)
+            sources = list(_source_rows(db, tenant_id, persona_id, kb_ids))
+            if any(profile.space not in vectors for _, profile in sources):
+                continue
+            ranked, visits = _rank_snapshot(db, tenant_id, persona_id, query, sources, vectors)
+        with db.begin():
+            if _binding_versions(db, tenant_id, persona_id, kb_ids, lock=True) == bindings:
+                db.add_all(visits)
+                return ranked
+        # A concurrent change invalidates the whole ranking, including its corpus statistics.
+        # Reuse authorized vectors and recompute in a fresh snapshot.
+    raise RuntimeError("knowledge_retrieval_configuration_changed")
+
+
 def retrieve_persona_context(
     db: Session,
     *,
@@ -356,10 +617,13 @@ def retrieve_persona_context(
     max_context_chars: int = 14000,
 ) -> tuple[str, list[dict]]:
     readable = _readable_bases(tenant_id, persona_id)
-    knowledge_bases = db.scalars(readable.order_by(KnowledgeBase.created_at.asc())).all()
-
-    candidates: list[dict] = []
-    for knowledge_base in knowledge_bases:
+    knowledge_bases = db.scalars(readable.order_by(KnowledgeBase.id)).all()
+    if len(knowledge_bases) > 1:
+        candidates = _cross_kb_hits(
+            db, tenant_id, persona_id, query, [kb.id for kb in knowledge_bases]
+        )
+    elif knowledge_bases:
+        knowledge_base = knowledge_bases[0]
         document_count = db.scalar(
             select(func.count(KnowledgeDocument.id)).where(
                 KnowledgeDocument.tenant_id == tenant_id,
@@ -390,13 +654,9 @@ def retrieve_persona_context(
         for hit in hits:
             hit["knowledge_base_id"] = knowledge_base.id
             hit["knowledge_base_name"] = knowledge_base.name
-            candidates.append(hit)
-
-    if candidates and len(knowledge_bases) > 1:
-        # An earlier binding may be revoked while a later KB's model call is in flight.
-        allowed_ids = set(db.scalars(readable.with_only_columns(KnowledgeBase.id)))
-        candidates = [hit for hit in candidates if hit["knowledge_base_id"] in allowed_ids]
-    candidates.sort(key=lambda item: item["rrf_score"], reverse=True)
+        candidates = hits
+    else:
+        return "", []
     context_parts: list[str] = []
     citations: list[dict] = []
     used_chars = 0
@@ -455,9 +715,20 @@ def retrieve_persona_context(
             for key in ("lexical_method", "bm25_score", "rrf_score"):
                 if key in metadata:
                     citations[-1][key] = metadata[key]
+        if "ranking_mode" in hit:
+            citations[-1].update(
+                ranking_mode=hit["ranking_mode"],
+                ranking_group=hit["ranking_group"],
+                group_rank=hit["group_rank"],
+                vector_rank=hit["vector_rank"],
+                lexical_rank=hit["lexical_rank"],
+                lexical_method=hit["lexical_method"],
+                rrf_score=round(hit["rrf_score"], 8),
+            )
         if metadata.get("content_origin") == "manual":
             citations[-1].update(
-                content_origin="manual", source_chunk_ids=metadata.get("source_chunk_ids", []),
+                content_origin="manual",
+                source_chunk_ids=metadata.get("source_chunk_ids", []),
                 original_locations=metadata.get("original_locations", []),
             )
         if structured:

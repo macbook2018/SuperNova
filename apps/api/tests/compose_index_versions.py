@@ -290,6 +290,67 @@ def run_smoke(client, parser_version):
     )
     assert search() == legacy_id, "Ordinary document rebuild did not retain original chunks"
 
+    # Two authorized KBs with the same BYOK provider share one physical request per entry point.
+    other = request(
+        client,
+        "POST",
+        "/knowledge-bases",
+        json={
+            "name": "自提说明",
+            "embedding_source": "byok",
+            "embedding_provider_id": provider["id"],
+            "embedding_model_name": "fixture-1536",
+        },
+    )
+    other_base = f"/knowledge-bases/{other['id']}"
+    pickup = request(
+        client,
+        "POST",
+        other_base + "/documents/upload",
+        files={"file": ("pickup.md", "线下自提地点为上海仓库。".encode(), "text/markdown")},
+    )
+    wait_ready(
+        lambda: next(
+            d["status"]
+            for d in request(client, "GET", other_base + "/documents")
+            if d["id"] == pickup["id"]
+        )
+    )
+    request(client, "PUT", lexical_url, json={"algorithm": bm25})
+    await_lexical()
+    request(
+        client,
+        "PATCH",
+        "/personas/" + persona["id"],
+        json={"knowledge_base_ids": [kb["id"], other["id"]]},
+    )
+
+    def totals():
+        usage = [request(client, "GET", path + "/usage") for path in (base, other_base)]
+        return (
+            sum(x["embedding_requests"] for x in usage),
+            sum(x["retrieval_requests"] for x in usage),
+        )
+
+    before = totals()
+    debug = request(
+        client,
+        "POST",
+        "/personas/" + persona["id"] + "/knowledge-search",
+        json={"query": chat["messages"][0]["content"]},
+    )["citations"]
+    assert debug[0]["chunk_id"] == legacy_id and debug[0]["ranking_mode"] == "cross_kb_rrf"
+    assert {row["knowledge_base_id"] for row in debug} == {kb["id"], other["id"]}
+    normal = request(client, "POST", "/v1/chat/completions", headers=headers, json=chat)
+    assert normal["supernova"]["citations"] == debug
+    stream = client.post("/v1/chat/completions", headers=headers, json={**chat, "stream": True})
+    stream.raise_for_status()
+    frames = [line[6:] for line in stream.text.splitlines() if line.startswith("data: ")]
+    assert frames[-1] == "[DONE]" and json.loads(frames[-2])["supernova"]["citations"] == debug
+    after = totals()
+    assert (after[0] - before[0], after[1] - before[1]) == (3, 6)
+    print("Cross-KB preview, chat and SSE citations matched with 3 physical query embeddings.")
+
 
 if __name__ == "__main__":
     args = argparse.ArgumentParser()

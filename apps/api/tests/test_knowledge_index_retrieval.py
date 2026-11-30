@@ -205,8 +205,9 @@ def test_revocation_while_query_embedding_is_in_flight(pg_sessions, monkeypatch)
                 )
             )
         db.commit()
-        config = embeddings.EmbeddingConfig("https://unit.test", "private", "openai", "model", 1536)
-        monkeypatch.setattr(retrieval, "resolve_embedding_config", lambda *_: config)
+        # Use two distinct model spaces so the revocation happens during the second physical call.
+        monkeypatch.setattr(retrieval, "resolve_embedding_config", lambda _, kb:
+            embeddings.EmbeddingConfig("https://unit.test", "private", "openai", kb.name, 1536))
         calls = []
 
         def revoke_after_first_kb(_config, _texts):

@@ -3,7 +3,7 @@ from typing import Literal
 from urllib.parse import urlparse
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.schemas.catalog import _normalize_base_url, _trim_required
 
@@ -127,6 +127,35 @@ class KnowledgeImportUrlRequest(BaseModel):
         if parsed.fragment:
             value = value.split("#", 1)[0]
         return value
+
+
+class PersonaKnowledgeSearchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    query: str = Field(min_length=1, max_length=4000)
+
+
+class PersonaKnowledgeCitation(BaseModel):
+    # Preserve the structured/manual source fields emitted by the chat gateway.
+    model_config = ConfigDict(extra="allow")
+    index: int
+    knowledge_base_id: UUID
+    knowledge_base_name: str
+    document_id: UUID
+    document_name: str
+    chunk_id: UUID
+    snippet: str
+    score: float
+    ranking_mode: Literal["cross_kb_rrf", "cross_kb_interleaved"] | None = None
+    ranking_group: int | None = None
+    group_rank: int | None = None
+    vector_rank: int | None = None
+    lexical_rank: int | None = None
+
+
+class PersonaKnowledgeSearchResponse(BaseModel):
+    persona_id: UUID
+    query: str
+    citations: list[PersonaKnowledgeCitation]
 
 
 class KnowledgeSearchRequest(BaseModel):
