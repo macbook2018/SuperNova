@@ -26,6 +26,9 @@ class FakeSession:
         self.knowledge_bases = knowledge_bases or []
         self.scalar_values = scalar_values or iter(())
 
+    def get(self, _model, _key, **_options):
+        return None
+
     def scalars(self, _statement):
         return FakeScalarResult(self.knowledge_bases)
 

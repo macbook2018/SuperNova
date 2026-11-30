@@ -769,13 +769,18 @@ def update_persona(
         knowledge_base_ids = _validate_knowledge_bases(
             db, principal, payload.knowledge_base_ids or []
         )
-        db.execute(
-            delete(PersonaKnowledgeBase).where(
-                PersonaKnowledgeBase.tenant_id == principal.tenant.id,
-                PersonaKnowledgeBase.persona_id == persona.id,
-            )
+        # Preserve grants on unchanged bindings. Removing a binding permanently revokes its grant.
+        scope = (
+            PersonaKnowledgeBase.tenant_id == principal.tenant.id,
+            PersonaKnowledgeBase.persona_id == persona.id,
         )
-        if knowledge_base_ids:
+        db.scalar(select(Persona.id).where(Persona.id == persona.id).with_for_update())
+        existing = set(db.scalars(select(PersonaKnowledgeBase.knowledge_base_id).where(*scope)))
+        db.execute(delete(PersonaKnowledgeBase).where(
+            *scope, PersonaKnowledgeBase.knowledge_base_id.not_in(knowledge_base_ids)
+        ))
+        added = [kb_id for kb_id in knowledge_base_ids if kb_id not in existing]
+        if added:
             db.execute(
                 insert(PersonaKnowledgeBase),
                 [
@@ -784,7 +789,7 @@ def update_persona(
                         "persona_id": persona.id,
                         "knowledge_base_id": knowledge_base_id,
                     }
-                    for knowledge_base_id in knowledge_base_ids
+                    for knowledge_base_id in added
                 ],
             )
 

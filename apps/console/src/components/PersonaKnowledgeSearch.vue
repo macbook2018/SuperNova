@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref } from 'vue'
-import { apiRequest, type PersonaKnowledgeSearchResult } from '../lib/api'
+import { apiRequest, rerankStatusText, type PersonaKnowledgeSearchResult } from '../lib/api'
 
 const props = defineProps<{ personaId: string }>()
 const query = ref('')
@@ -45,6 +45,8 @@ async function search() {
         <li v-for="hit in result.citations" :key="hit.chunk_id">
           <b>{{ hit.knowledge_base_name }} · {{ hit.document_name }}</b>
           <small v-if="hit.ranking_mode"> {{ hit.ranking_mode === 'cross_kb_interleaved' ? '分组交错 · 第 ' + hit.ranking_group + ' 组' : '跨库融合' }} · 向量名次 {{ hit.vector_rank ?? '—' }} · {{ hit.lexical_method === 'bm25_zh_v1' ? 'BM25' : '关键词' }}名次 {{ hit.lexical_rank ?? '—' }}</small>
+          <small v-if="hit.rerank_status === 'succeeded'">精排前第 {{ hit.retrieval_rank }} 名 · 精排得分 {{ hit.rerank_score?.toFixed(3) }}</small>
+          <small v-else-if="hit.rerank_status">沿用原排序 · {{ rerankStatusText(hit.rerank_status) }}</small>
           <div>{{ hit.snippet }}</div>
         </li>
       </ol>

@@ -172,6 +172,14 @@ export interface KnowledgeSearchHit {
   metadata: Record<string, unknown>
 }
 
+export function rerankStatusText(status: string) {
+  const labels: Record<string, string> = { succeeded: '成功', started: '已发起，结果待确认', timeout: '供应商超时',
+    rate_limited: '供应商限流', permission_denied: '供应商拒绝授权', invalid_response: '响应格式异常',
+    provider_error: '供应商请求失败', provider_unavailable: '精排配置不可用',
+    scope_unapproved: '候选知识库未全部授权', configuration_changed: '授权或知识内容已变更' }
+  return labels[status] || status
+}
+
 export interface PersonaKnowledgeSearchResult {
   query: string
   citations: Array<{
@@ -179,6 +187,9 @@ export interface PersonaKnowledgeSearchResult {
     document_name: string
     knowledge_base_name: string
     snippet: string
+    rerank_status?: string
+    rerank_score?: number
+    retrieval_rank?: number
     ranking_mode?: 'cross_kb_rrf' | 'cross_kb_interleaved'
     ranking_group?: number
     vector_rank?: number | null

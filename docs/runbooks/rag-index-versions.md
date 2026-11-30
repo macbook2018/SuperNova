@@ -44,6 +44,14 @@ Phase 6.5A 在原有知识库上增加可选的整库候选索引和单文档恢
 2. 调用 `POST /knowledge-bases/{kb}/documents/{doc}/index-history/{version}/restore`，传入 `expected_active_index_version` 和 `expected_generation`。服务会核对租户、原件哈希、整套切片、作业状态和当前读模型的指纹。成功后检索直接复用原切片 ID。下一次重建继续分配更大的版本号。
 3. `profile_origin=generated` 代表 Worker 记录了当时实际使用的模型，`legacy_unknown` 表示升级以前的向量，只能验证在首次替换时观察到的读取配置。显式删除原文档会同时清理其历史内容。普通重建保留多个版本，试点前应预留原件和多套向量所需的空间。
 
+## 人格精排
+
+工作空间所有者可在「人格管理 → 编辑 → 知识检索精排」选择已保存的 BYOK 供应商、模型 ID 和允许外发内容的知识库。点击「用示例文本探测」会用两个固定的公开句子验证接口。点击「保存精排授权」后，只有候选全部来自已授权知识库时，SuperNova 才会发送当前问题和最多 20 条候选正文。解除人格与知识库的绑定会撤销该库的授权。更换供应商地址后需重新保存授权。
+
+默认允许 `api.siliconflow.cn`。其他兼容服务需要由运维将准确的主机名加入 `SUPERNOVA_RERANK_ALLOWED_HOSTS`。平台模式使用 `SUPERNOVA_RERANK_BASE_URL`、`SUPERNOVA_RERANK_MODEL` 和 `SUPERNOVA_RERANK_CREDENTIAL_REF`，凭据引用从已有平台凭据映射解析。BYOK 模式使用所有者明确选择的本租户供应商。生产环境使用 HTTPS。
+
+成功时，控制台可查看片段精排前的名次和精排得分。供应商超时、限流、拒绝授权或返回无效数据时，检索沿用原结果。超时默认 1800 毫秒，可设为 200 至 5000 毫秒。每次外呼先登记意图，结束后记录状态、模型、候选数、耗时和供应商报告的 Token。探测与真实检索分别记录，缺失用量显示为未知，精排用量独立于 Embedding 和钱包。
+
 ## 启用或关闭中文 BM25
 
 工作空间所有者可在「知识库 → 管理知识库 → 检索调试」为单个库启用中文 BM25。查询 `GET /knowledge-bases/{kb}/lexical-index` 可查看实际算法、索引进度及词典版本。在同一路径发送 `PUT {"algorithm":"bm25_zh_v1"}` 可启用或重试失败文档，发送 `PUT {"algorithm":"pg_trgm"}` 可恢复默认关键词检索并清理派生词项。
