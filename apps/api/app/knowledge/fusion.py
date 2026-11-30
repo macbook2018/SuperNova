@@ -21,6 +21,22 @@ def _channel_ranks(hits, score_field, rank_field):
             position += 1
 
 
+def include_fallback(wider, fallback, limit):
+    """Reserve slots for existing citations so final per-KB caps can still be filled."""
+    required = {hit["chunk_id"] for hit in fallback}
+    extra_slots = limit - len(required)
+    selected = []
+    for hit in wider:
+        if hit["chunk_id"] not in required:
+            if not extra_slots:
+                continue
+            extra_slots -= 1
+        selected.append(hit)
+    present = {hit["chunk_id"] for hit in selected}
+    selected.extend(hit for hit in fallback if hit["chunk_id"] not in present)
+    return selected
+
+
 def fuse_spaces(pools, limits):
     """Each pool contains only hits from one authorized model and credential domain."""
     groups = []

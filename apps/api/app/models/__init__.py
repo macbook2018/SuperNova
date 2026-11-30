@@ -57,6 +57,7 @@ from app.models.platform_rbac import (
     PlatformRolePermission,
     PlatformUserRole,
 )
+from app.models.rerank import PersonaRerankConfig, PersonaRerankGrant, RerankAttempt
 from app.models.usage import UsageRecord
 
 __all__ = [
@@ -108,6 +109,9 @@ __all__ = [
     "ModelProvider",
     "Persona",
     "PersonaKnowledgeBase",
+    "PersonaRerankConfig",
+    "PersonaRerankGrant",
+    "RerankAttempt",
     "PlatformModel",
     "PlatformModelPrice",
     "RefreshSession",

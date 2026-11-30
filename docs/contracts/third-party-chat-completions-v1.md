@@ -148,6 +148,8 @@ WeXTool 当前固定发送 `stream: false`。网关保留原有 OpenAI 兼容流
 
 当前请求固定非流式；响应中的 id、model、usage 等可提供。实际回复仍要求存在非空文本。
 
+启用人格知识精排后，普通响应和流式末段的 `supernova.citations` 可包含 `rerank_status`。成功时，`retrieval_rank` 表示精排候选中的原始名次，`rerank_score` 为供应商返回的相关性得分。`score` 继续表示原检索分数。
+
 ## 2. 语音转写
 
 ### 2.1 WeXTool 到 SuperNova 的公开接口

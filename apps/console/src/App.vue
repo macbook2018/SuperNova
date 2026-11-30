@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
+import PersonaRerank from './components/PersonaRerank.vue'
 import PersonaKnowledgeSearch from './components/PersonaKnowledgeSearch.vue'
 import KnowledgeLexicalIndex from './components/KnowledgeLexicalIndex.vue'
 import KnowledgeChunkPreview from './components/KnowledgeChunkPreview.vue'
@@ -1214,6 +1215,7 @@ async function revokeKey(key: ApiKey) {
    <label>最大输出 Token<input v-model.number="personaForm.max_tokens" type="number" min="1" max="65536"></label>
    <div class="form-switch"><div><b>启用人格</b><small>停用后，后续 API 网关将拒绝调用此人格。</small></div><button class="toggle" :class="{on:personaForm.enabled}" @click="personaForm.enabled=!personaForm.enabled"></button></div>
    <div class="full"><b class="form-section-title">关联知识库</b><div v-if="kbs.length" class="checkbox-grid"><label v-for="kb in kbs" :key="kb.id"><input v-model="personaForm.knowledge_base_ids" type="checkbox" :value="kb.id"><span>{{kb.name}}</span></label></div><small v-else class="form-hint">尚无知识库，可先创建知识库后再关联。</small></div>
+   <PersonaRerank v-if="editingId && currentTenant?.role === 'owner'" :key="'rerank-' + editingId" :persona-id="editingId" :providers="providers" :books="kbs.filter(k => k.enabled && personas.find(p => p.id === editingId)?.knowledge_base_ids.includes(k.id))" />
    <PersonaKnowledgeSearch v-if="editingId && personas.some(p => p.id === editingId && p.enabled && p.knowledge_base_ids.length)" :key="editingId" :persona-id="editingId" />
   </div>
   <div class="modal-actions"><button class="btn secondary" @click="personaModal=false">取消</button><button class="btn primary" @click="savePersona"><Check :size="15"/>保存人格</button></div>

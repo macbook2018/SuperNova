@@ -47,6 +47,10 @@ class Settings(BaseSettings):
     chat_import_worker_lease_seconds: int = 180
     chat_import_batch_size: int = 500
     chat_import_temp_ttl_hours: int = 24
+    rerank_base_url: str | None = None
+    rerank_model: str | None = None
+    rerank_credential_ref: str | None = None
+    rerank_allowed_hosts: str = "api.siliconflow.cn"
     audio_transcription_base_url: str | None = None
     audio_transcription_model: str | None = None
     audio_transcription_credential_ref: str | None = None

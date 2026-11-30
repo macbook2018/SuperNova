@@ -4,12 +4,14 @@ import math
 import time
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import partial
 from html import escape
 from uuid import UUID, uuid4
 
 from sqlalchemy import Uuid, and_, case, func, insert, literal, select, union_all
 from sqlalchemy.orm import Session, defer
 
+from app.knowledge import rerank
 from app.knowledge.bm25 import (
     SharedCorpus,
     bm25_candidates,
@@ -25,7 +27,7 @@ from app.knowledge.embeddings import (
     resolve_embedding_config,
     resolve_snapshot_embedding_config,
 )
-from app.knowledge.fusion import RRF_K, fuse_spaces
+from app.knowledge.fusion import RRF_K, fuse_spaces, include_fallback
 from app.knowledge.observations import observe_embedding_calls
 from app.models.catalog import KnowledgeBase, Persona, PersonaKnowledgeBase
 from app.models.knowledge import (
@@ -39,6 +41,7 @@ from app.models.knowledge import (
     KnowledgeUsageRecord,
 )
 from app.models.lexical import KnowledgeLexicalConfig
+from app.models.rerank import PersonaRerankConfig
 
 
 def _active_release(db: Session, tenant_id: UUID, kb_id: UUID) -> KnowledgeIndexRelease | None:
@@ -119,20 +122,7 @@ def _legacy_profile_mismatch(tenant_id, kb_id, document_ids, fingerprint):
     return mismatch.correlate(None).exists()
 
 
-def _ranked_candidates(
-    db: Session,
-    tenant_id: UUID,
-    kb_id: UUID,
-    release_id: UUID | None,
-    document_ids: list[UUID] | None,
-    query_vector: list[float],
-    query: str,
-    limit: int,
-    persona_id: UUID | None = None,
-    mismatched=None,
-    lexical_enabled=False,
-    corpus: SharedCorpus | None = None,
-):
+def _active_chunk_scope(tenant_id, kb_id, release_id, persona_id):
     chunk = KnowledgeIndexChunk if release_id is not None else KnowledgeChunk
     document_join = and_(
         KnowledgeDocument.id == chunk.document_id,
@@ -167,6 +157,26 @@ def _ranked_candidates(
             KnowledgeIndexMember.source_version == KnowledgeDocument.active_index_version,
             KnowledgeIndexMember.source_sha256.is_not_distinct_from(KnowledgeDocument.sha256),
         )
+    return chunk, document_join, scope, authorized
+
+
+def _ranked_candidates(
+    db: Session,
+    tenant_id: UUID,
+    kb_id: UUID,
+    release_id: UUID | None,
+    document_ids: list[UUID] | None,
+    query_vector: list[float],
+    query: str,
+    limit: int,
+    persona_id: UUID | None = None,
+    mismatched=None,
+    lexical_enabled=False,
+    corpus: SharedCorpus | None = None,
+):
+    chunk, document_join, scope, authorized = _active_chunk_scope(
+        tenant_id, kb_id, release_id, persona_id
+    )
     if document_ids:
         scope = scope.where(chunk.document_id.in_(document_ids))
 
@@ -277,6 +287,7 @@ def _candidate_hits(
     *,
     lexical_enabled=False,
     corpus=None,
+    retain=None,
 ):
     release_id = profile.release_id
     # The multi-KB reader validates every profile in a repeatable read snapshot.
@@ -332,7 +343,7 @@ def _candidate_hits(
     ranked = [item for item in merged.values() if item["score"] >= threshold]
     if corpus is None:
         ranked.sort(key=lambda item: item["rrf"], reverse=True)
-        ranked = ranked[:limit]
+        ranked = ranked[:retain or limit]
     hits = []
     for item in ranked:
         chunk = item["chunk"]
@@ -496,7 +507,7 @@ def _record_shared_embedding(db, tenant_id, kb_id, profile, embedded, started):
     db.execute(insert(table).from_select(list(values), source))
 
 
-def _rank_snapshot(db, tenant_id, persona_id, query, sources, vectors):
+def _rank_snapshot(db, tenant_id, persona_id, query, sources, vectors, widen, single):
     by_space = defaultdict(list)
     for kb, profile in sources:
         by_space[profile.space].append((kb, profile))
@@ -513,7 +524,7 @@ def _rank_snapshot(db, tenant_id, persona_id, query, sources, vectors):
             )
         ).all()
         corpus = SharedCorpus(frozenset(), 0.0, {})
-        if enabled:
+        if enabled and not single:
             if words is None:
                 words = query_words(query)
             corpus = shared_corpus(db, tenant_id, enabled, words)
@@ -532,7 +543,9 @@ def _rank_snapshot(db, tenant_id, persona_id, query, sources, vectors):
                 kb.retrieval_score_threshold,
                 None,
                 persona_id,
-                corpus=corpus,
+                corpus=None if single else corpus,
+                lexical_enabled=kb.id in enabled,
+                retain=rerank.CANDIDATE_LIMIT if widen else None,
             )
             for hit in hits:
                 hit.update(knowledge_base_id=kb.id, knowledge_base_name=kb.name)
@@ -551,13 +564,53 @@ def _rank_snapshot(db, tenant_id, persona_id, query, sources, vectors):
                 status="succeeded",
             )
         pools.append(pool)
-    ranked = fuse_spaces(pools, limits)
-    for hit in ranked:
-        visits[hit["knowledge_base_id"]].chunk_count += 1
-    return ranked, visits.values()
+    if single and limits:
+        pool = pools[0]
+        fallback = pool[:next(iter(limits.values()))]
+    else:
+        fallback = fuse_spaces(pools, limits)
+        pool = []
+        if widen and limits:
+            # The wider ranking must not overwrite the original group ranks on fallback.
+            wider = [[hit.copy() for hit in group] for group in pools]
+            pool = include_fallback(
+                fuse_spaces(wider, dict.fromkeys(limits, rerank.CANDIDATE_LIMIT)),
+                fallback, rerank.CANDIDATE_LIMIT,
+            )
+    return fallback, pool, limits, visits
 
 
-def _binding_versions(db, tenant_id, persona_id, kb_ids, *, lock=False):
+def _pool_is_current(db, tenant_id, persona_id, candidates):
+    by_source = defaultdict(dict)
+    for hit in candidates:
+        release = hit["metadata"].get("index_release_id")
+        by_source[hit["knowledge_base_id"], UUID(release) if release else None][
+            hit["chunk_id"]
+        ] = hit["content"]
+    for (kb_id, release_id), expected in by_source.items():
+        chunk, _, scope, _ = _active_chunk_scope(tenant_id, kb_id, release_id, persona_id)
+        rows = db.execute(scope.add_columns(chunk.content).where(chunk.id.in_(expected))
+                          .with_for_update(read=True, of=(KnowledgeDocument, chunk)))
+        if dict(rows.all()) != expected:
+            return False
+    return True
+
+
+def _select_reranked(pool, scores, limits):
+    counts = defaultdict(int)
+    selected = []
+    for index in sorted(range(len(pool)), key=lambda i: -scores[i]):
+        hit = pool[index]
+        kb_id = hit["knowledge_base_id"]
+        if counts[kb_id] < limits[kb_id]:
+            selected.append(dict(hit, rerank_score=scores[index], retrieval_rank=index + 1))
+            counts[kb_id] += 1
+            if len(selected) == max(limits.values()):
+                break
+    return selected
+
+
+def _binding_versions(db, tenant_id, persona_id, kb_ids=None, *, lock=False):
     state = KnowledgeIndexState
     query = (
         _readable_bases(tenant_id, persona_id)
@@ -567,20 +620,41 @@ def _binding_versions(db, tenant_id, persona_id, kb_ids, *, lock=False):
         .with_only_columns(
             KnowledgeBase.id, KnowledgeBase.updated_at, state.active_release_id, state.generation
         )
-        .where(KnowledgeBase.id.in_(kb_ids))
         .order_by(KnowledgeBase.id)
     )
+    if kb_ids is not None:
+        query = query.where(KnowledgeBase.id.in_(kb_ids))
     if lock:
         # Exclude concurrent unbinding, disable and publication for this short final commit.
         query = query.with_for_update(read=True, of=(KnowledgeBase, Persona, PersonaKnowledgeBase))
     return db.execute(query).all()
 
 
-def _cross_kb_hits(db, tenant_id, persona_id, query, kb_ids):
+def _ranking_current(db, tenant_id, persona_id, scope, bindings, evidence):
+    return (
+        _binding_versions(db, tenant_id, persona_id, scope, lock=True) == bindings
+        and _pool_is_current(db, tenant_id, persona_id, evidence)
+    )
+
+
+def _finish_ranking(db, ranked, visits, status=None):
+    for hit in ranked:
+        visits[hit["knowledge_base_id"]].chunk_count += 1
+        if status:
+            hit["rerank_status"] = status
+    db.add_all(visits.values())
+    return ranked
+
+
+def _cross_kb_hits(db, tenant_id, persona_id, query, kb_ids, revision=None):
     vectors = {}
+    spent = False
+    # Legacy single-KB and multi-KB ranking have different tie and scoring semantics.
+    single = revision is not None and len(kb_ids) == 1
     for _attempt in range(2):
+        if revision is not None:
+            kb_ids = [row[0] for row in _binding_versions(db, tenant_id, persona_id)]
         for kb_id in kb_ids:
-            # Recheck each provider's authority immediately before outbound work.
             for kb, profile in _source_rows(db, tenant_id, persona_id, [kb_id]):
                 if profile.space not in vectors:
                     started = time.monotonic()
@@ -588,23 +662,49 @@ def _cross_kb_hits(db, tenant_id, persona_id, query, kb_ids):
                     _record_shared_embedding(db, tenant_id, kb.id, profile, embedded, started)
                     db.commit()
                     vectors[profile.space] = embedded.vectors[0]
-        # Release the original connection before acquiring the consistent read. This
-        # avoids waiting for a second pool slot per request. No provider call runs inside it.
         db.commit()
+        version_scope = None if revision is not None else kb_ids
         with db.begin():
             if db.get_bind().dialect.name == "postgresql":
                 db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-            bindings = _binding_versions(db, tenant_id, persona_id, kb_ids)
+            bindings = _binding_versions(db, tenant_id, persona_id, version_scope)
+            if revision is not None and [row[0] for row in bindings] != kb_ids:
+                continue
             sources = list(_source_rows(db, tenant_id, persona_id, kb_ids))
             if any(profile.space not in vectors for _, profile in sources):
                 continue
-            ranked, visits = _rank_snapshot(db, tenant_id, persona_id, query, sources, vectors)
+            ranked, pool, limits, visits = _rank_snapshot(
+                db, tenant_id, persona_id, query, sources, vectors, revision is not None,
+                single and len(kb_ids) == 1,
+            )
+        evidence = pool + ranked if revision is not None else []
+        scope = {hit["knowledge_base_id"] for hit in pool}
+
+        current = partial(
+            _ranking_current, db, tenant_id, persona_id, version_scope, bindings, evidence
+        )
         with db.begin():
-            if _binding_versions(db, tenant_id, persona_id, kb_ids, lock=True) == bindings:
-                db.add_all(visits)
-                return ranked
-        # A concurrent change invalidates the whole ranking, including its corpus statistics.
-        # Reuse authorized vectors and recompute in a fresh snapshot.
+            if not current():
+                continue
+            if not pool:
+                return _finish_ranking(db, ranked, visits)
+            if spent:
+                return _finish_ranking(db, ranked, visits, "configuration_changed")
+            route, reason = rerank.authorized_route(db, tenant_id, persona_id, revision, scope)
+            if route is None:
+                return _finish_ranking(db, ranked, visits, reason)
+            attempt = rerank.start_attempt(db, tenant_id, persona_id, route, "retrieval", len(pool))
+        spent = True
+        outcome, _ = rerank.finish_attempt(db, attempt, route, query, [h["content"] for h in pool])
+        with db.begin():
+            if not current():
+                continue
+            active, reason = rerank.authorized_route(db, tenant_id, persona_id, revision, scope)
+            if active != route:
+                return _finish_ranking(db, ranked, visits, reason or "configuration_changed")
+            if outcome.scores:
+                ranked = _select_reranked(pool, outcome.scores, limits)
+            return _finish_ranking(db, ranked, visits, outcome.status)
     raise RuntimeError("knowledge_retrieval_configuration_changed")
 
 
@@ -618,11 +718,15 @@ def retrieve_persona_context(
 ) -> tuple[str, list[dict]]:
     readable = _readable_bases(tenant_id, persona_id)
     knowledge_bases = db.scalars(readable.order_by(KnowledgeBase.id)).all()
-    if len(knowledge_bases) > 1:
+    if not knowledge_bases:
+        return "", []
+    policy = db.get(PersonaRerankConfig, (tenant_id, persona_id), populate_existing=True)
+    if len(knowledge_bases) > 1 or policy is not None:
         candidates = _cross_kb_hits(
-            db, tenant_id, persona_id, query, [kb.id for kb in knowledge_bases]
+            db, tenant_id, persona_id, query, [kb.id for kb in knowledge_bases],
+            policy.revision if policy is not None else None,
         )
-    elif knowledge_bases:
+    else:
         knowledge_base = knowledge_bases[0]
         document_count = db.scalar(
             select(func.count(KnowledgeDocument.id)).where(
@@ -655,8 +759,6 @@ def retrieve_persona_context(
             hit["knowledge_base_id"] = knowledge_base.id
             hit["knowledge_base_name"] = knowledge_base.name
         candidates = hits
-    else:
-        return "", []
     context_parts: list[str] = []
     citations: list[dict] = []
     used_chars = 0
@@ -715,6 +817,9 @@ def retrieve_persona_context(
             for key in ("lexical_method", "bm25_score", "rrf_score"):
                 if key in metadata:
                     citations[-1][key] = metadata[key]
+        for key in ("rerank_status", "rerank_score", "retrieval_rank"):
+            if key in hit:
+                citations[-1][key] = hit[key]
         if "ranking_mode" in hit:
             citations[-1].update(
                 ranking_mode=hit["ranking_mode"],

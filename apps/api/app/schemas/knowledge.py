@@ -146,6 +146,9 @@ class PersonaKnowledgeCitation(BaseModel):
     snippet: str
     score: float
     ranking_mode: Literal["cross_kb_rrf", "cross_kb_interleaved"] | None = None
+    rerank_status: str | None = None
+    rerank_score: float | None = None
+    retrieval_rank: int | None = None
     ranking_group: int | None = None
     group_rank: int | None = None
     vector_rank: int | None = None

@@ -25,6 +25,13 @@ class FixtureProvider(BaseHTTPRequestHandler):
                 ],
                 "usage": {"prompt_tokens": 10},
             }
+        elif self.path == "/v1/rerank" and payload.get("model") == "fixture-rerank":
+            docs = payload["documents"]
+            assert payload["top_n"] == len(docs) and payload["return_documents"] is False
+            result = {"results": [
+                {"index": i, "relevance_score": 0.9 if "上海仓库" in s or "巴黎" in s else 0.2}
+                for i, s in enumerate(docs)
+            ], "meta": {"tokens": {"input_tokens": 11}}}
         elif self.path == "/v1/chat/completions":
             if not any(EVIDENCE in str(m["content"]) for m in payload["messages"]):
                 return self.send_error(422, "missing evidence in model context")
@@ -350,6 +357,41 @@ def run_smoke(client, parser_version):
     after = totals()
     assert (after[0] - before[0], after[1] - before[1]) == (3, 6)
     print("Cross-KB preview, chat and SSE citations matched with 3 physical query embeddings.")
+
+    policy_url = "/personas/" + persona["id"] + "/knowledge-rerank"
+    route = {"source": "byok", "provider_id": provider["id"], "model": "fixture-rerank",
+             "endpoint": LOCAL_PROVIDER + "/rerank", "timeout_ms": 1800}
+    assert request(client, "GET", policy_url)["config"] is None
+    probe = request(client, "POST", policy_url + "/probe", json=route)
+    assert probe["status"] == "succeeded" and probe["matched_expected"]
+    request(client, "PUT", policy_url,
+            json={**route, "knowledge_base_ids": [kb["id"], other["id"]]})
+    ranked = request(client, "POST", "/personas/" + persona["id"] + "/knowledge-search",
+                     json={"query": chat["messages"][0]["content"]})["citations"]
+    assert ranked[0]["knowledge_base_id"] == other["id"] and ranked[0]["retrieval_rank"] > 1
+    assert all(h["rerank_status"] == "succeeded" for h in ranked)
+    normal = request(client, "POST", "/v1/chat/completions", headers=headers, json=chat)
+    assert normal["supernova"]["citations"] == ranked
+    stream = client.post("/v1/chat/completions", headers=headers, json={**chat, "stream": True})
+    stream.raise_for_status()
+    frames = [line[6:] for line in stream.text.splitlines() if line.startswith("data: ")]
+    assert frames[-1] == "[DONE]" and json.loads(frames[-2])["supernova"]["citations"] == ranked
+    latest = request(client, "GET", policy_url)["latest_attempt"]
+    assert (latest["operation"], latest["status"], latest["input_tokens"]) == (
+        "retrieval", "succeeded", 11,
+    )
+    # Unchanged bindings retain their consent on a normal Persona save. Removing and
+    # reattaching the same KB requires a new grant.
+    for ids, approved in [([other["id"], kb["id"]], 2), ([kb["id"]], 1),
+                          ([kb["id"], other["id"]], 1)]:
+        request(client, "PATCH", "/personas/" + persona["id"], json={"knowledge_base_ids": ids})
+        assert len(request(client, "GET", policy_url)["config"]["knowledge_base_ids"]) == approved
+    fallback = request(client, "POST", "/personas/" + persona["id"] + "/knowledge-search",
+                       json={"query": chat["messages"][0]["content"]})["citations"]
+    assert all(hit.pop("rerank_status") == "scope_unapproved" for hit in fallback)
+    assert fallback == debug
+    assert request(client, "DELETE", policy_url)["config"] is None
+    print("Optional rerank: probe, preview/chat/SSE promotion and consent fallback passed.")
 
 
 if __name__ == "__main__":
