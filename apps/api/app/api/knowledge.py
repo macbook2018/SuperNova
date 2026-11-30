@@ -6,6 +6,7 @@ from typing import Annotated
 from urllib.parse import quote
 from uuid import UUID, uuid4
 
+import httpx
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import Response
 from sqlalchemy import and_, func, select
@@ -21,9 +22,9 @@ from app.knowledge.indexing import IndexConflict, prepare_legacy_change
 from app.knowledge.legacy_revisions import next_document_index_version
 from app.knowledge.parsers import validate_document_bytes
 from app.knowledge.preview import published_chunk_page
-from app.knowledge.retrieval import retrieve_knowledge_base
+from app.knowledge.retrieval import retrieve_knowledge_base, retrieve_persona_context
 from app.knowledge.storage import delete_object, get_object, put_object
-from app.models.catalog import KnowledgeBase
+from app.models.catalog import KnowledgeBase, Persona
 from app.models.knowledge import (
     KnowledgeDocument,
     KnowledgeIndexMember,
@@ -41,6 +42,8 @@ from app.schemas.knowledge import (
     KnowledgeSearchRequest,
     KnowledgeSearchResponse,
     KnowledgeUsageSummary,
+    PersonaKnowledgeSearchRequest,
+    PersonaKnowledgeSearchResponse,
 )
 
 router = APIRouter(tags=["知识库文档"])
@@ -576,7 +579,7 @@ def get_knowledge_usage(
         ).where(
             legacy.tenant_id == tenant_id,
             legacy.knowledge_base_id == knowledge_base_id,
-            legacy.operation.in_(("ingest", "reindex", "retrieval")),
+            legacy.operation.in_(("ingest", "reindex", "retrieval", "query_embedding")),
         )
     ).one()
     observation = KnowledgeIndexObservation
@@ -611,6 +614,48 @@ def get_knowledge_usage(
         retrieval_requests=usage.retrievals,
         operation_usage=[KnowledgeOperationUsage(**step) for step in steps],
     )
+
+
+@router.post(
+    "/personas/{persona_id}/knowledge-search",
+    response_model=PersonaKnowledgeSearchResponse,
+    response_model_exclude_unset=True,
+)
+def search_persona_knowledge(
+    persona_id: UUID,
+    payload: PersonaKnowledgeSearchRequest,
+    principal: CurrentPrincipal,
+    db: DatabaseSession,
+):
+    tenant_id = principal.tenant.id
+    enabled = db.scalar(
+        select(Persona.enabled).where(Persona.id == persona_id, Persona.tenant_id == tenant_id)
+    )
+    if enabled is None:
+        raise HTTPException(404, detail={"code": "persona_not_found", "message": "人格不存在"})
+    if not enabled:
+        raise HTTPException(409, detail={"code": "persona_disabled", "message": "人格已停用"})
+    try:
+        _, citations = retrieve_persona_context(
+            db, tenant_id=tenant_id, persona_id=persona_id, query=payload.query
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            409,
+            detail={
+                "code": "embedding_configuration_unavailable",
+                "message": "请检查关联知识库的向量模型和当前索引配置",
+            },
+        ) from exc
+    except (RuntimeError, httpx.RequestError) as exc:
+        raise HTTPException(
+            503,
+            detail={
+                "code": "knowledge_retrieval_failed",
+                "message": "关联知识库暂时无法检索，请稍后重试",
+            },
+        ) from exc
+    return {"persona_id": persona_id, "query": payload.query, "citations": citations}
 
 
 @router.post(

@@ -8,7 +8,7 @@ from app.db.session import get_db
 from app.knowledge.embeddings import EmbeddingConfig
 from app.knowledge.legacy_revisions import record_revisions
 from app.main import app
-from app.models.catalog import KnowledgeBase
+from app.models.catalog import KnowledgeBase, Persona
 from app.models.identity import TenantMembership
 from app.models.knowledge import (
     KnowledgeChunk,
@@ -107,6 +107,47 @@ def test_management_scope_and_config_validation(workspace):
         db.commit()
     assert client.get(endpoint, headers=auth).status_code == 403
     assert client.post(endpoint, headers=auth, json=body).status_code == 403
+
+
+def test_persona_knowledge_debug_scope_and_inputs(workspace):
+    client, auth, _, db_session = workspace
+    tenant = UUID(client.get("/auth/me", headers=auth).json()["tenant"]["id"])
+    other = headers(register(client, "other-persona-search@example.com"))
+    persona_id = uuid4()
+    with db_session() as db:
+        db.add(
+            Persona(
+                id=persona_id,
+                tenant_id=tenant,
+                name="客服",
+                slug="debug-search",
+                description="",
+                system_prompt="回答问题",
+                model_source="byok",
+                model_name="chat",
+                temperature=0.3,
+                top_p=0.9,
+                max_tokens=128,
+                enabled=True,
+            )
+        )
+        db.commit()
+    path = f"/personas/{persona_id}/knowledge-search"
+    body = {"query": "  退货  "}
+    assert client.post(path, json=body).status_code == 401
+    assert client.post(path, headers=other, json=body).status_code == 404
+    inputs = ({"query": " "}, {"query": "x" * 4001}, {**body, "knowledge_base_ids": [str(uuid4())]})
+    for bad in inputs:
+        assert client.post(path, headers=auth, json=bad).status_code == 422
+    assert client.post(path, headers=auth, json=body).json() == {
+        "query": "退货",
+        "persona_id": str(persona_id),
+        "citations": [],
+    }
+    with db_session() as db:
+        db.get(Persona, persona_id).enabled = False
+        db.commit()
+    assert client.post(path, headers=auth, json=body).status_code == 409
 
 
 def test_lexical_index_settings_scope_permissions_and_retry(workspace):

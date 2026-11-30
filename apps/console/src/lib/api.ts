@@ -172,6 +172,21 @@ export interface KnowledgeSearchHit {
   metadata: Record<string, unknown>
 }
 
+export interface PersonaKnowledgeSearchResult {
+  query: string
+  citations: Array<{
+    chunk_id: string
+    document_name: string
+    knowledge_base_name: string
+    snippet: string
+    ranking_mode?: 'cross_kb_rrf' | 'cross_kb_interleaved'
+    ranking_group?: number
+    vector_rank?: number | null
+    lexical_rank?: number | null
+    lexical_method?: string
+  }>
+}
+
 export interface LexicalIndexState {
   algorithm: 'pg_trgm' | 'bm25_zh_v1'
   effective_algorithm: 'pg_trgm' | 'bm25_zh_v1'
