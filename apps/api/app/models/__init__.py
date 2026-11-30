@@ -44,6 +44,12 @@ from app.models.knowledge import (
     KnowledgeUsageRecord,
     PlatformEmbeddingModel,
 )
+from app.models.lexical import (
+    KnowledgeLexicalConfig,
+    KnowledgeLexicalPart,
+    KnowledgeLexicalPosting,
+    KnowledgeLexicalTerm,
+)
 from app.models.platform_rbac import (
     PlatformAdminAuditLog,
     PlatformPermission,
@@ -88,6 +94,10 @@ __all__ = [
     "KnowledgeIndexRelease",
     "KnowledgeIndexState",
     "KnowledgeIngestionJob",
+    "KnowledgeLexicalConfig",
+    "KnowledgeLexicalPart",
+    "KnowledgeLexicalPosting",
+    "KnowledgeLexicalTerm",
     "KnowledgeUsageRecord",
     "PlatformEmbeddingModel",
     "PlatformAdminAuditLog",

@@ -119,14 +119,29 @@ def run_smoke(client, parser_version):
         )
     )
 
-    def search():
+    lexical_url = base + "/lexical-index"
+    bm25 = "bm25_zh_v1"
+
+    def await_lexical():
+        wait_ready(lambda: request(client, "GET", lexical_url)["status"])
+
+    def search(expected_method=None):
         hit = request(client, "POST", base + "/search", json={"query": "退货多久到账"})["hits"][0]
         assert hit["document_id"] == doc["id"] and EVIDENCE in hit["snippet"]
+        if expected_method == bm25:
+            assert hit["metadata"]["lexical_method"] == bm25
+            assert hit["metadata"]["bm25_score"] > 0 and hit["metadata"]["rrf_score"] > 0
+        elif expected_method == "pg_trgm":
+            assert "bm25_score" not in hit["metadata"]
         return hit["chunk_id"]
 
     document = f"{base}/documents/{doc['id']}"
     preview_url = document + "/chunks"
-    legacy_id = search()
+    legacy_id = search("pg_trgm")
+    assert request(client, "GET", lexical_url)["status"] == "off"
+    request(client, "PUT", lexical_url, json={"algorithm": bm25})
+    await_lexical()
+    assert search(bm25) == legacy_id
     legacy_page = request(client, "GET", preview_url)
     assert legacy_id in {c["id"] for c in legacy_page["items"]}
     assert legacy_page["active_release_id"] is None
@@ -153,7 +168,8 @@ def run_smoke(client, parser_version):
             "expected_generation": generation,
         },
     )
-    active_id = search()
+    await_lexical()
+    active_id = search(bm25)
     assert active_id != legacy_id, "Publish did not switch the query to the shadow chunks"
     assert client.get(preview_url, params={"snapshot": legacy_page["snapshot"]}).status_code == 409
     published_page = request(client, "GET", preview_url)
@@ -183,6 +199,7 @@ def run_smoke(client, parser_version):
     response = request(client, "POST", "/v1/chat/completions", headers=headers, json=chat)
     citation = response["supernova"]["citations"][0]
     assert citation["chunk_id"] == active_id
+    assert citation["lexical_method"] == bm25 and citation["bm25_score"] > 0
     if parser_version == "structured_v1":
         assert citation["index_release_id"] == candidate["id"]
         assert citation["heading_path"] == ["退货规则"]
@@ -191,7 +208,7 @@ def run_smoke(client, parser_version):
     stream.raise_for_status()
     frames = [line[6:] for line in stream.text.splitlines() if line.startswith("data: ")]
     assert frames[-1] == "[DONE]"
-    assert json.loads(frames[-2])["supernova"]["citations"][0]["chunk_id"] == active_id
+    assert json.loads(frames[-2])["supernova"]["citations"][0] == citation
 
     # An editor changes a frozen copy; Persona and search keep serving the old release.
     drafts = document + "/chunk-drafts"
@@ -210,6 +227,7 @@ def run_smoke(client, parser_version):
     before = request(client, "POST", "/v1/chat/completions", headers=headers, json=chat)
     assert before["supernova"]["citations"][0]["chunk_id"] == active_id
     request(client, "POST", draft_path + "/publish", json=edit_guard)
+    await_lexical()
     edited = request(client, "GET", preview_url)
     row = next(c for c in edited["items"] if c["content"] == changed)
     assert row["content_origin"] == "manual" and search() == row["id"]
@@ -236,7 +254,10 @@ def run_smoke(client, parser_version):
             "expected_generation": published["generation"],
         },
     )
-    assert search() == legacy_id, "Rollback must return the original v1 chunk ID"
+    await_lexical()
+    assert search(bm25) == legacy_id, "Rollback must return the original v1 chunk ID"
+    assert request(client, "PUT", lexical_url, json={"algorithm": "pg_trgm"})["status"] == "off"
+    assert search("pg_trgm") == legacy_id
 
     restored = request(client, "GET", preview_url)
     assert restored["items"] == legacy_page["items"]
