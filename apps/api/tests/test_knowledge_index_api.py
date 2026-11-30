@@ -109,6 +109,33 @@ def test_management_scope_and_config_validation(workspace):
     assert client.post(endpoint, headers=auth, json=body).status_code == 403
 
 
+def test_lexical_index_settings_scope_permissions_and_retry(workspace):
+    client, auth, base, db_session = workspace
+    path = base + "/lexical-index"
+    other = headers(register(client, "lexical-other@example.com"))
+    mode = {"algorithm": "bm25_zh_v1"}
+    assert client.get(path).status_code == 401
+    assert client.get(path, headers=other).status_code == 404
+    assert client.put(path, headers=other, json=mode).status_code == 404
+    assert client.get(path, headers=auth).json()["status"] == "off"
+    assert client.put(path, headers=auth, json={"algorithm": "unknown"}).status_code == 422
+    enabled = client.put(path, headers=auth, json=mode).json()
+    assert enabled["status"] == "empty" and enabled["effective_algorithm"] == "pg_trgm"
+    assert client.put(path, headers=auth, json=mode).json() == enabled
+    _ready_document(client, auth, base, db_session)
+    state = client.get(path, headers=auth).json()
+    assert state["total_chunks"] == 1 and state["status"] == "building"
+    default = {"algorithm": "pg_trgm"}
+    assert client.put(path, headers=auth, json=default).json()["status"] == "off"
+    tenant = UUID(client.get("/auth/me", headers=auth).json()["tenant"]["id"])
+    with db_session() as db:
+        membership = db.scalar(select(TenantMembership).where(TenantMembership.tenant_id == tenant))
+        membership.role = "member"
+        db.commit()
+    assert client.get(path, headers=auth).status_code == 200
+    assert client.put(path, headers=auth, json=mode).status_code == 403
+
+
 def test_build_idempotency_scope_and_invalidation(workspace):
     client, auth, base, db_session = workspace
     doc_id = _ready_document(client, auth, base, db_session)

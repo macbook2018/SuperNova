@@ -14,7 +14,7 @@ from sqlalchemy import or_, select, update
 
 from app.core.config import get_settings
 from app.db.session import SessionLocal
-from app.knowledge import index_worker
+from app.knowledge import index_worker, lexical_index
 from app.knowledge.chunking import chunk_blocks
 from app.knowledge.embeddings import embed_texts, resolve_embedding_config
 from app.knowledge.indexing import lock_index_kb, prepare_legacy_change
@@ -451,7 +451,12 @@ def run_forever() -> None:
         candidate = index_worker.claim()
         if candidate is not None:
             index_worker.process(*candidate)
-        if job_id is None and candidate is None:
+        try:
+            lexical_work = lexical_index.process_batch()
+        except Exception as exc:
+            logger.warning("lexical_batch_failed", error_type=type(exc).__name__)
+            lexical_work = False
+        if job_id is None and candidate is None and not lexical_work:
             time.sleep(settings.knowledge_worker_poll_seconds)
 
 

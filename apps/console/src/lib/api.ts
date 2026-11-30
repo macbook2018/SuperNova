@@ -172,6 +172,14 @@ export interface KnowledgeSearchHit {
   metadata: Record<string, unknown>
 }
 
+export interface LexicalIndexState {
+  algorithm: 'pg_trgm' | 'bm25_zh_v1'
+  effective_algorithm: 'pg_trgm' | 'bm25_zh_v1'
+  status: 'off' | 'empty' | 'building' | 'ready' | 'failed'
+  indexed_chunks: number
+  total_chunks: number
+}
+
 export interface KnowledgeSearchResponse {
   query: string
   knowledge_base_id: string

@@ -4,9 +4,11 @@ import time
 from html import escape
 from uuid import UUID, uuid4
 
-from sqlalchemy import Uuid, and_, func, literal, select, union_all
+from sqlalchemy import Uuid, and_, case, func, literal, select, union_all
 from sqlalchemy.orm import Session
 
+from app.knowledge.bm25 import bm25_candidates
+from app.knowledge.chinese_terms import ALGORITHM
 from app.knowledge.embeddings import (
     embed_texts,
     embedding_config_fingerprint,
@@ -25,6 +27,7 @@ from app.models.knowledge import (
     KnowledgeIndexState,
     KnowledgeUsageRecord,
 )
+from app.models.lexical import KnowledgeLexicalConfig
 
 
 def _active_release(db: Session, tenant_id: UUID, kb_id: UUID) -> KnowledgeIndexRelease | None:
@@ -116,6 +119,7 @@ def _ranked_candidates(
     limit: int,
     persona_id: UUID | None = None,
     mismatched=None,
+    lexical_enabled=False,
 ):
     chunk = KnowledgeIndexChunk if release_id is not None else KnowledgeChunk
     document_join = and_(
@@ -123,11 +127,12 @@ def _ranked_candidates(
         KnowledgeDocument.tenant_id == chunk.tenant_id,
         KnowledgeDocument.knowledge_base_id == chunk.knowledge_base_id,
     )
+    authorized = _readable_bases(tenant_id, persona_id).where(KnowledgeBase.id == kb_id).exists()
     scope = select(chunk.id.label("chunk_id")).join(KnowledgeDocument, document_join).where(
         chunk.tenant_id == tenant_id,
         chunk.knowledge_base_id == kb_id,
         KnowledgeDocument.status == "ready",
-        _readable_bases(tenant_id, persona_id).where(KnowledgeBase.id == kb_id).exists(),
+        authorized,
     )
     if release_id is None:
         scope = scope.where(chunk.index_version == KnowledgeDocument.active_index_version)
@@ -161,10 +166,16 @@ def _ranked_candidates(
     vector = scope.add_columns(literal("vector").label("kind"), distance.label("raw_score"))
     similarity = func.similarity(chunk.content, query)
     lexical = scope.add_columns(literal("lexical").label("kind"), similarity.label("raw_score"))
-    arms = [
-        vector.order_by(distance.asc()).limit(limit),
-        lexical.where(similarity > 0.01).order_by(similarity.desc()).limit(limit),
-    ]
+    method = literal("pg_trgm")
+    arms = [vector.order_by(distance.asc()).limit(limit)]
+    if lexical_enabled:
+        ready, bm25_arm = bm25_candidates(
+            scope, chunk, tenant_id, kb_id, release_id, document_ids, query, limit, authorized
+        )
+        method = case((ready, ALGORITHM), else_="pg_trgm")
+        arms.append(bm25_arm)
+        lexical = lexical.where(~ready)
+    arms.append(lexical.where(similarity > 0.01).order_by(similarity.desc()).limit(limit))
     if guard is not None:
         arms.append(
             select(literal(None, Uuid), literal("profile_changed"), literal(0.0))
@@ -172,13 +183,13 @@ def _ranked_candidates(
         )
     candidates = union_all(*arms).subquery()
     rows = db.execute(
-        select(chunk, KnowledgeDocument, candidates.c.kind, candidates.c.raw_score)
+        select(chunk, KnowledgeDocument, candidates.c.kind, candidates.c.raw_score, method)
         .select_from(candidates)
         .outerjoin(chunk, chunk.id == candidates.c.chunk_id)
         .outerjoin(KnowledgeDocument, document_join)
         .execution_options(populate_existing=True)
     ).all()
-    if any(kind == "profile_changed" for _, _, kind, _ in rows):
+    if any(kind == "profile_changed" for _, _, kind, _, _ in rows):
         raise ValueError("index_embedding_profile_changed")
     return rows
 
@@ -242,12 +253,15 @@ def retrieve_knowledge_base(
     )
     candidate_limit = min(100, max(limit * 4, 20))
 
+    config = db.get(KnowledgeLexicalConfig, (tenant_id, knowledge_base.id), populate_existing=True)
+    lexical_enabled = config is not None and config.algorithm == ALGORITHM
     rows = _ranked_candidates(
         db, tenant_id, knowledge_base.id, release_id, document_ids, query_vector,
-        query, candidate_limit, persona_id, mismatched,
+        query, candidate_limit, persona_id, mismatched, lexical_enabled,
     )
     by_kind: dict[str, list] = {"vector": [], "lexical": []}
-    for chunk, document, kind, raw_score in rows:
+    lexical_method = rows[0][4] if rows else "pg_trgm"
+    for chunk, document, kind, raw_score, _method in rows:
         similarity = 1.0 - float(raw_score) if kind == "vector" else float(raw_score)
         by_kind[kind].append((similarity, chunk, document))
 
@@ -267,7 +281,11 @@ def retrieve_knowledge_base(
                 },
             )
             item["rrf"] += 1.0 / (60 + rank)
-            item["score"] = max(item["score"], min(1.0, similarity))
+            threshold_score = similarity
+            if kind == "lexical" and lexical_method == ALGORITHM:
+                item["bm25_score"] = similarity
+                threshold_score = similarity / (1.0 + similarity)
+            item["score"] = max(item["score"], min(1.0, threshold_score))
             item[f"{kind}_rank"] = rank
 
     ranked = [
@@ -280,6 +298,11 @@ def retrieve_knowledge_base(
         chunk = item["chunk"]
         document = item["document"]
         metadata = dict(chunk.metadata_json or {})
+        if lexical_enabled:
+            metadata["lexical_method"] = lexical_method
+            metadata["rrf_score"] = round(item["rrf"], 8)
+            if "bm25_score" in item:
+                metadata["bm25_score"] = round(item["bm25_score"], 6)
         if release_id is not None:
             metadata["index_release_id"] = str(release_id)
         hits.append(
@@ -428,6 +451,10 @@ def retrieve_persona_context(
                 "snippet": hit["snippet"],
             }
         )
+        if "lexical_method" in metadata:
+            for key in ("lexical_method", "bm25_score", "rrf_score"):
+                if key in metadata:
+                    citations[-1][key] = metadata[key]
         if metadata.get("content_origin") == "manual":
             citations[-1].update(
                 content_origin="manual", source_chunk_ids=metadata.get("source_chunk_ids", []),

@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.api.chunk_drafts import router as chunk_draft_router
 from app.api.deps import CurrentPrincipal, DatabaseSession
+from app.api.knowledge_lexical import router as lexical_router
 from app.api.knowledge_versions import document_history_router
 from app.api.knowledge_versions import router as index_versions_router
 from app.core.config import get_settings
@@ -46,6 +47,7 @@ router = APIRouter(tags=["知识库文档"])
 router.include_router(index_versions_router)
 router.include_router(document_history_router)
 router.include_router(chunk_draft_router)
+router.include_router(lexical_router)
 
 
 def _get_knowledge_base(
