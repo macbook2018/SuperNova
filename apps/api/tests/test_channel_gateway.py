@@ -77,9 +77,14 @@ def message(login, user="wxid_peer", sender="wxid_peer", text="你好", **extra)
 def test_separate_logins_session_boundary_and_delivery_replays(client, owner_and_persona):
     owner, persona = owner_and_persona
     sources = []
+    account_ids = []
     for login in ("wxid_first", "wxid_second"):
         account, headers = bind(client, owner, persona, login)
         sources.append(account["source_account_id"])
+        account_ids.append(account["id"])
+        models = client.get("/v1/models", headers=headers)
+        assert models.headers["X-SuperNova-Channel-Account-ID"] == account["id"]
+        assert [entry["id"] for entry in models.json()["data"]] == [persona["slug"]]
         headers["Idempotency-Key"] = "same-client-event-number"
         body = message(login)
         response = client.post("/v1/chat/completions", headers=headers, json=body)
@@ -95,6 +100,23 @@ def test_separate_logins_session_boundary_and_delivery_replays(client, owner_and
         )
         assert conflict.status_code == 409
     assert len(set(sources)) == len(FakeClient.calls) == 2
+    other_tenant = register(client, "usage-other-tenant@example.com")
+    for account_id in account_ids:
+        params = {"channel_account_id": account_id}
+        usage = client.get("/usage/records", headers=jwt_headers(owner), params=params)
+        assert usage.status_code == 200
+        assert [row["channel_account_id"] for row in usage.json()] == [account_id]
+        other = client.get("/usage/records", headers=jwt_headers(other_tenant), params=params)
+        assert other.status_code == 200 and other.json() == []
+        summary = client.get("/usage/summary", headers=jwt_headers(owner), params=params).json()
+        assert summary["channel_account_id"] == account_id
+        assert summary["all_time"]["chat_requests"] == 1
+        assert summary["all_time"]["audio_transcriptions"] == 0
+        assert summary["current_month"]["requests"] == 1
+        other_summary = client.get(
+            "/usage/summary", headers=jwt_headers(other_tenant), params=params
+        )
+        assert other_summary.json()["all_time"]["requests"] == 0
     with app.state.test_session_factory() as db:
         records = db.scalars(select(UsageRecord)).all()
         assert len(records) == len({r.channel_session_id for r in records}) == 2
@@ -243,6 +265,7 @@ def test_bound_key_cannot_bypass_mode_identity_or_persona(client, owner_and_pers
         assert denied.status_code in (403, 422) and denied.json()["error"]["code"] == code
     unbound_key = create_api_key(client, owner)
     unbound = {"Authorization": f"Bearer {unbound_key}"}
+    assert "X-SuperNova-Channel-Account-ID" not in client.get("/v1/models", headers=unbound).headers
     assert client.post(endpoint, headers=unbound, json=message("wxid_self")).status_code == 403
     other = register(client, email="other-owner@example.com")
     assert (

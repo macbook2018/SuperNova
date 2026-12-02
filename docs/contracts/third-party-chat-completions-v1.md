@@ -6,6 +6,8 @@
 
 ## 1. Chat Completions
 
+绑定账号的专用密钥成功调用 `GET /v1/models` 时，响应头 `X-SuperNova-Channel-Account-ID` 为服务端核验过的渠道 UUID。即使两个账号配置了相同人格，也可以据此核对密钥对应的账号。通用密钥响应省略此头。现有客户端继续按原格式读取 `data`。
+
 ### Endpoint
 
 `POST /v1/chat/completions`

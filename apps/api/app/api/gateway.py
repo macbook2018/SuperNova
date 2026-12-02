@@ -720,6 +720,7 @@ def _record_failed(
 def list_models(
     principal: GatewayPrincipalDependency,
     db: DatabaseSession,
+    response: Response,
 ) -> dict[str, Any]:
     statement = select(Persona).where(
         Persona.tenant_id == principal.tenant.id,
@@ -728,6 +729,8 @@ def list_models(
     if principal.channel is not None:
         enforce_direct_account(principal.channel)
         statement = statement.where(Persona.id == principal.channel.persona_id)
+        response.headers["X-SuperNova-Channel-Account-ID"] = str(principal.channel.id)
+        response.headers["Cache-Control"] = "private, no-store"
     personas = db.scalars(statement.order_by(Persona.created_at.desc())).all()
 
     data = []

@@ -28,7 +28,30 @@
 
 ## 共享 staging
 
-总控按 7 → 8 → 5D 顺序部署。首次 Phase 7 阿里云发布在部署命令返回 126 后结束，修复工作由 #53 跟进。Phase 8 真机验收需登记实际部署 SHA、微信端收件数及服务端请求 ID。[Phase 7 部署日志](https://github.com/macbook2018/SuperNova/actions/runs/46821831605/job/143260011703) · [部署修复 #53](https://github.com/macbook2018/SuperNova/pull/53)
+总控按 7 → 8 → 5D 顺序部署。Phase 7 首次自动部署返回 126，管理员随后按发布的镜像摘要完成 `7c041599` 的阿里云部署。两个租户各自取得了绑定人格的真实平台模型回复，重放各产生一笔用量。现场缺少专用 BYOK，主机验收也未覆盖已部署控制台的浏览器操作。[Phase 7 现场记录](https://github.com/macbook2018/SuperNova/blob/c8a7c470b8181c56d8e819eeaef82744fd2c0969/docs/runbooks/phase7-aliyun-api-acceptance-2026-12-02.md) · [自动部署修复 #53](https://github.com/macbook2018/SuperNova/pull/53)
+
+### 在租户控制台核对真机首回
+
+1. 总控确认 Phase 8 的部署 SHA 后，打开「微信渠道」，选择已启用的测试账号，点击「开始收发验证」。只读成员也可执行。
+2. 从另一个微信账号发一条普通文字。观察收件端实际收到几条回复，然后点击「查看验证结果」。测试窗口内的所有消息都会进入计数，使用空闲测试账号，每次只测一种消息。
+3. WeXTool 预计显示收到 1、已生成回复 1、失败 0。微信客服显示客服接口已接受的条数。记录北京时间、消息类型及微信端回复条数，可用「复制验证摘要」保留渠道编号和服务端计数。持续为 0 时先检查 WeXTool 的 Base URL、实际登录账号和专用 Key。
+4. 分别复测原生表情、普通图片和语音。普通图片需要当前登录账号的该条图片缓存及支持视觉的人格。语音先经 SILK 转写再聊天。若服务器侧没有对应请求，可从 CustomModel 的 `03-Report.cmd` 对照 `bridge.voice_input` 中 `extracted`、`transcribed`、`model_replies` 的变化。
+
+### 用命令行核对专用 Key 和用量
+
+总控需要进一步核对时，可在服务器或自己的电脑运行仓库内的 [accept-phase8.py](../deploy/scripts/accept-phase8.py)。它只需要 Python 3.6 或更高版本的标准库。将测试租户登录令牌放入环境变量 `SUPERNOVA_QA_ACCESS_TOKEN`。对已启用的 WeXTool 账号，可另设 `SUPERNOVA_QA_CHANNEL_KEY` 检查专用 Key，及用 `--expect-persona` 核对预期人格。渠道 UUID 可从控制台复制的验证摘要取得。
+
+```bash
+python3 deploy/scripts/accept-phase8.py --origin https://api.siyubot.com \
+  --channel-id "$CHANNEL_ID" > before.json
+# 在测试微信发一条消息，观察接收端，再运行第二次。
+python3 deploy/scripts/accept-phase8.py --origin https://api.siyubot.com \
+  --channel-id "$CHANNEL_ID" --before before.json
+```
+
+脚本通过 GET 读取数据。核对专用 Key 时网关会更新密钥的最近使用时间。输出的 `delta` 为渠道收发与失败数之差。`usage_since_before` 来自当前登录用户在此渠道的全历史用量汇总，给出窗口内新增的总请求数、聊天数、转写数和失败数。失败数包含在总请求数内。语音首回正常应有一条转写和一条聊天用量。渠道计数和个人用量分两次读取，测试宜使用该渠道专用 Key 的所属用户登录。退出码 0 表示采集及所选核对项通过，微信实际送达需由收件端确认。
+
+本地复核使用 CPython 3.6.8、实际 FastAPI 和 PostgreSQL 16.2，以及模拟微信客户端和模型。首条文字使用相同幂等键重投后，渠道收到 1、生成 1、失败 0，模型调用一次，产生一笔 11 token 的用量。继续发送 101 条独立消息，窗口内总计 102 次聊天。换成同人格下另一渠道的有效 Key 时，核对失败并返回退出码 1。
 
 ## 复核入口
 

@@ -28,15 +28,14 @@ def _require_owner(principal: Principal) -> None:
         raise _error(403, "channel_owner_required", "需要工作空间所有者权限")
 
 
-def _account(db: Session, tenant_id: UUID, account_id: UUID) -> ChannelAccount:
-    account = db.scalar(
-        select(ChannelAccount)
-        .where(
-            ChannelAccount.tenant_id == tenant_id,
-            ChannelAccount.id == account_id,
-        )
-        .with_for_update()
+def _account(
+    db: Session, tenant_id: UUID, account_id: UUID, *, lock: bool = True
+) -> ChannelAccount:
+    query = select(ChannelAccount).where(
+        ChannelAccount.tenant_id == tenant_id,
+        ChannelAccount.id == account_id,
     )
+    account = db.scalar(query.with_for_update() if lock else query)
     if account is None:
         raise _error(404, "channel_not_found", "渠道账号不存在")
     return account
@@ -178,6 +177,12 @@ def list_accounts(principal: CurrentPrincipal, db: DatabaseSession):
     return [
         _read(account, persona, key, principal, audio_missing) for account, persona, key in rows
     ]
+
+
+@router.get("/{account_id}", response_model=ChannelRead)
+def get_account(account_id: UUID, principal: CurrentPrincipal, db: DatabaseSession):
+    account = _account(db, principal.tenant.id, account_id, lock=False)
+    return _response(db, account, principal)
 
 
 @router.post("", response_model=ChannelRead, status_code=201)

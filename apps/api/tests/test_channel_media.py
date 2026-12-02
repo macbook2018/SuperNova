@@ -188,6 +188,11 @@ def test_bound_wextool_media_round_trip(client: TestClient, monkeypatch: pytest.
     assert len(chat_sessions) == 1 and None not in chat_sessions
     audio_usage = [row for row in usage_rows if row["request_type"] == "audio_transcription"]
     assert len(audio_usage) == 1 and audio_usage[0]["channel_session_id"] is None
+    totals = client.get(
+        "/usage/summary", headers=admin_headers, params={"channel_account_id": account["id"]}
+    ).json()["all_time"]
+    assert totals["requests"] == 5
+    assert totals["chat_requests"] == 4 and totals["audio_transcriptions"] == 1
 
     with app.state.test_session_factory() as db:
         records = list(db.scalars(select(UsageRecord)))

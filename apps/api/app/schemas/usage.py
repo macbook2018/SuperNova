@@ -6,6 +6,8 @@ from pydantic import BaseModel, ConfigDict
 
 class UsageTotals(BaseModel):
     requests: int
+    chat_requests: int
+    audio_transcriptions: int
     successful_requests: int
     failed_requests: int
     prompt_tokens: int
@@ -16,6 +18,7 @@ class UsageTotals(BaseModel):
 
 class UsageSummary(BaseModel):
     month_start: datetime
+    channel_account_id: UUID | None = None
     current_month: UsageTotals
     all_time: UsageTotals
 

@@ -71,6 +71,8 @@ def test_tenant_scoped_binding_and_member_access(gateway_client):  # noqa: F811
     other_account = client.post(path, json=other_payload, headers=other).json()
     assert other_account["source_account_id"] != account["source_account_id"]
     item = f"{path}/{account['id']}"
+    assert client.get(item, headers=owner).json() == account
+    assert client.get(item, headers=other).status_code == 404
     assert client.patch(item, json={"name": "bad"}, headers=other).status_code == 404
     assert client.post(f"{item}/start", headers=other).status_code == 404
     assert client.post(f"{item}/start", headers=owner).json()["status"] == "waiting"
@@ -105,6 +107,7 @@ def test_tenant_scoped_binding_and_member_access(gateway_client):  # noqa: F811
         membership.role = "member"
         db.commit()
     assert client.get(path, headers=owner).json()[0]["can_manage"] is False
+    assert client.get(item, headers=owner).json()["can_manage"] is False
     assert client.patch(item, json={"mode": "wextool"}, headers=owner).status_code == 403
     assert client.post(path, json=payload, headers=owner).status_code == 403
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { Copy, MessageSquare, Plus, RotateCw } from 'lucide-vue-next'
 import { apiRequest, type ApiKey, type Persona } from '../lib/api'
 import { modeNames, type ChannelAccount } from '../lib/channels'
@@ -20,10 +20,66 @@ const selected = computed(() => accounts.value.find(row => row.id === selectedId
 const keyInfo = computed(() => props.apiKeys.find(key => key.id === selected.value?.api_key_id))
 const loading = ref(false)
 const writing = ref(false)
+const checking = ref(false)
+const busy = computed(() => loading.value || writing.value || checking.value)
 const loaded = ref(false)
 const error = ref('')
 const endpoint = new URL(props.baseUrl, window.location.origin).href
 const statusText = { stopped: '已停用', waiting: '等待回复验证', connected: '回复已生成', error: '发生错误', unavailable: '接入方式不可用' }
+function statusLabel(account: ChannelAccount) {
+  return account.status === 'connected' && account.mode === 'official' ? '客服接口已接受' : statusText[account.status]
+}
+type Reading = { at: string; account: ChannelAccount }
+const initial = ref<Reading | null>(null)
+const latest = ref<Reading | null>(null)
+const result = computed(() => {
+  if (!initial.value || !latest.value) return null
+  const first = initial.value.account
+  const last = latest.value.account
+  return {
+    channel_id: last.id, mode: last.mode, from: initial.value.at, to: latest.value.at,
+    received: last.received_count - first.received_count,
+    replies: last.sent_count - first.sent_count,
+    failed: last.failed_count - first.failed_count,
+    status: last.status, last_error_code: last.last_error_code, terminal_delivery: 'unverified',
+  }
+})
+let checkVersion = 0
+function resetCheck() {
+  checkVersion++
+  checking.value = false
+  initial.value = null
+  latest.value = null
+}
+watch([selectedId, form], resetCheck, { flush: 'sync' })
+async function checkDelivery(account: ChannelAccount, start: boolean) {
+  if (busy.value) return
+  const version = checkVersion
+  checking.value = true
+  error.value = ''
+  latest.value = null
+  try {
+    const row = await apiRequest<ChannelAccount>(`/channel-accounts/${account.id}`, { cache: 'no-store' })
+    if (version !== checkVersion) return
+    if (row.id !== account.id) throw new Error('读取的渠道账号不一致，请刷新后重试。')
+    apply(row)
+    const reading = { at: new Date().toISOString(), account: row }
+    if (start || !initial.value) {
+      initial.value = reading
+    } else if (initial.value.account.mode !== row.mode ||
+      initial.value.account.persona_id !== row.persona_id ||
+      initial.value.account.api_key_id !== row.api_key_id) {
+      resetCheck()
+      error.value = '验证期间渠道绑定已更改，请重新开始。'
+    } else {
+      latest.value = reading
+    }
+  } catch (err) {
+    if (version === checkVersion) error.value = err instanceof Error ? err.message : '读取收发计数失败'
+  } finally {
+    if (version === checkVersion) checking.value = false
+  }
+}
 const diagnostics: Record<string, string> = {
   channel_account_identity_missing: '请检查 WeXTool 当前登录的账号，确认它随聊天请求上报 account_wxid。',
   channel_account_mismatch: 'WeXTool 登录的 wxid 与绑定不同，请核对账号和专用密钥。',
@@ -54,7 +110,7 @@ const audioLabels: Record<string, string> = {
 }
 
 async function load() {
-  if (loading.value || writing.value) return
+  if (busy.value) return
   loading.value = true
   error.value = ''
   try {
@@ -78,11 +134,12 @@ function saved(row: ChannelAccount) {
   emit('notify', '渠道账号已保存')
 }
 async function changeState(row: ChannelAccount, command: 'start' | 'stop' | 'reconnect') {
-  if (writing.value || loading.value) return
+  if (busy.value) return
   writing.value = true
   error.value = ''
   try {
     apply(await apiRequest<ChannelAccount>(`/channel-accounts/${row.id}/${command}`, { method: 'POST' }))
+    resetCheck()
   } catch (err) {
     error.value = err instanceof Error ? err.message : '更改账号状态失败'
   } finally { writing.value = false }
@@ -93,10 +150,10 @@ onMounted(load)
 <template>
   <div class="channels">
     <div class="channels-toolbar">
-      <button class="btn secondary small" :disabled="loading || writing || !!form" @click="load">
+      <button class="btn secondary small" :disabled="busy || !!form" @click="load">
         <RotateCw :size="14" />{{ loading ? '读取中…' : '刷新状态' }}
       </button>
-      <button v-if="canManage && loaded" class="btn primary small" :disabled="!!form || loading || writing"
+      <button v-if="canManage && loaded" class="btn primary small" :disabled="!!form || busy"
         @click="error=''; form='create'"><Plus :size="15" />绑定账号</button>
     </div>
     <p v-if="error" class="auth-error" role="alert">{{ error }}</p>
@@ -112,20 +169,19 @@ onMounted(load)
         <div class="panel-title"><b>已绑定账号</b><small>{{ accounts.length }} 个</small></div>
         <button v-for="row in accounts" :key="row.id" :class="{selected: row.id === selectedId}"
           :aria-pressed="row.id === selectedId" :disabled="writing" @click="selectedId=row.id; error=''">
-          <b>{{ row.name }}</b><small>{{ modeNames[row.mode] }} · {{ statusText[row.status] }}</small>
+          <b>{{ row.name }}</b><small>{{ modeNames[row.mode] }} · {{ statusLabel(row) }}</small>
         </button>
       </aside>
       <article class="panel account-details">
         <div class="panel-title"><div><b>{{ selected.name }}</b><small>{{ selected.account_wxid }}</small></div>
-          <span :class="selected.enabled && selected.status !== 'error' ? 'running' : 'paused'">{{ statusText[selected.status] }}</span>
+          <span :class="selected.enabled && selected.status !== 'error' ? 'running' : 'paused'">{{ statusLabel(selected) }}</span>
         </div>
         <div v-if="canManage && selected.can_manage" class="account-actions">
-          <button v-if="!selected.enabled" class="btn primary small" :disabled="writing || loading || selected.mode === 'astrbot'" @click="changeState(selected, 'start')">启用</button>
-          <button v-else class="btn secondary small" :disabled="writing || loading" @click="changeState(selected, 'stop')">停用</button>
-          <button class="btn secondary small" :disabled="!selected.enabled || writing || loading" @click="changeState(selected, 'reconnect')">重连</button>
-          <button class="btn secondary small" :disabled="writing || loading" @click="form='edit'; error=''">编辑设置</button>
+          <button v-if="!selected.enabled" class="btn primary small" :disabled="busy || selected.mode === 'astrbot'" @click="changeState(selected, 'start')">启用</button>
+          <button v-else class="btn secondary small" :disabled="busy" @click="changeState(selected, 'stop')">停用</button>
+          <button class="btn secondary small" :disabled="!selected.enabled || busy" @click="changeState(selected, 'reconnect')">重连</button>
+          <button class="btn secondary small" :disabled="busy" @click="form='edit'; error=''">编辑设置</button>
         </div>
-        <p v-if="selected.mode === 'wextool' && selected.status === 'waiting'" class="setup-note">请用另一个微信账号发送一条符合规则的消息，再刷新状态。网关生成回复后，这里会显示验证结果。</p>
         <p v-if="selected.last_error_code" :class="selected.status === 'error' ? 'auth-error' : 'error-history'"
           :role="selected.status === 'error' ? 'alert' : 'status'">
           最近错误<span v-if="selected.last_error_at">（{{ new Date(selected.last_error_at).toLocaleString() }}）</span> <code>{{ selected.last_error_code }}</code>
@@ -133,9 +189,26 @@ onMounted(load)
         </p>
         <dl class="counts">
           <div><dt>收到请求</dt><dd>{{ selected.received_count }}</dd></div>
-          <div><dt>{{ selected.mode === 'official' ? '客服接口已发送' : '已生成回复' }}</dt><dd>{{ selected.sent_count }}</dd></div>
+          <div><dt>{{ selected.mode === 'official' ? '客服接口已接受' : '已生成回复' }}</dt><dd>{{ selected.sent_count }}</dd></div>
           <div><dt>失败</dt><dd>{{ selected.failed_count }}</dd></div>
         </dl>
+        <section v-if="selected.mode !== 'astrbot' && (selected.enabled || initial)" class="delivery-check" aria-label="收发验证">
+          <div class="account-actions">
+            <button class="btn secondary small" :disabled="busy" @click="checkDelivery(selected, true)">{{ initial ? '重新开始验证' : '开始收发验证' }}</button>
+            <button v-if="initial" class="btn primary small" :disabled="busy" @click="checkDelivery(selected, false)">查看验证结果</button>
+          </div>
+          <p v-if="initial && !result" role="status">已记录起点。请从另一个微信账号发一条符合规则的消息，再查看验证结果。</p>
+          <div v-if="result" role="status">
+            <p>{{ new Date(result.from).toLocaleString() }} 至 {{ new Date(result.to).toLocaleString() }}，此账号全部消息的计数变化</p>
+            <dl class="check-deltas">
+              <div><dt>收到请求</dt><dd>{{ result.received }}</dd></div>
+              <div><dt>{{ result.mode === 'official' ? '客服接口已接受' : '已生成回复' }}</dt><dd>{{ result.replies }}</dd></div>
+              <div><dt>失败</dt><dd>{{ result.failed }}</dd></div>
+            </dl>
+            <p>请在收件方微信确认实际收到的回复条数。</p>
+            <button class="btn secondary small" @click="emit('copy', JSON.stringify(result, null, 2))"><Copy :size="14" />复制验证摘要</button>
+          </div>
+        </section>
         <div v-if="selected.mode === 'wextool'" class="setup">
           <h3>WeXTool 连接信息</h3>
           <div class="endpoint"><div><small>Base URL</small><code>{{ endpoint }}</code></div>
@@ -143,7 +216,7 @@ onMounted(load)
           <div class="endpoint"><div><small>API Key</small><span>{{ keyInfo ? keyInfo.name + ' · ' + keyInfo.key_prefix + '…' : '绑定时保存的专用密钥' }}</span></div></div>
           <div class="endpoint"><div><small>model（人格调用标识）</small><code>{{ selected.persona_slug }}</code></div>
             <button aria-label="复制人格调用标识" @click="emit('copy', selected.persona_slug)"><Copy :size="15" /></button></div>
-          <p>在 WeXTool 填好以上三项并启用账号。用另一微信发一条私聊文字，查看微信收到的回复，再刷新这里的收发统计。</p>
+          <p>在 WeXTool 填好以上三项并启用账号，然后点击「开始收发验证」。</p>
           <details><summary>未收到预期的回复</summary>
             <p>请求计数未变时，请核对 Base URL、登录 wxid 和专用密钥。语音消息还需检查 WeXTool 的语音服务运行状态。普通图片需要支持视觉输入的人格模型。</p>
             <p>WeXTool 0.3.15 对过滤结果会发送失败提示。要静默跳过消息，请在客户端先应用群规则。跨重投去重需要客户端为同一消息发送稳定的幂等键，并在微信发送端去重。</p>
@@ -200,8 +273,12 @@ onMounted(load)
 .group-summary dl { margin: 8px 0; border-top: 1px solid var(--line); padding-top: 8px; overflow-wrap: anywhere; }
 .group-summary dd { margin: 4px 0; color: #52627a; }
 .group-summary summary, .setup summary { cursor: pointer; }
-.setup p, .setup-note { line-height: 1.65; }
-.setup-note { font-size: 13px; color: #52627a; }
+.setup p, .delivery-check p { line-height: 1.65; }
+.delivery-check p { font-size: 13px; color: #52627a; margin: 8px 0; }
+.check-deltas, .check-deltas div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+.check-deltas { gap: 16px; margin: 8px 0; }
+.check-deltas dt { font-size: 13px; }
+.check-deltas dd { margin: 0; font-weight: 600; }
 .audio-issues { padding: 12px; border-radius: 8px; background: #fff6e5; color: #774407; font-size: 13px; }
 .audio-issues ul { padding-left: 20px; margin: 6px 0; }
 @media (max-width: 850px) { .channels-layout { grid-template-columns: 1fr; } }
