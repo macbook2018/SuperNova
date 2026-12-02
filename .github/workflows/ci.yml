@@ -10,6 +10,9 @@ on:
 permissions:
   contents: read
 
+env:
+  VITE_BOT_INSTANCES_UI: "false"
+
 jobs:
   console:
     name: Console typecheck and production build
@@ -107,6 +110,7 @@ jobs:
           bash -n deploy/scripts/bootstrap-staging.sh
           bash -n deploy/scripts/deploy-staging.sh
           bash -n deploy/scripts/rollback-staging.sh
+          python3 -m unittest discover -s deploy/tests
           docker compose --project-name supernova-staging -f deploy/docker/compose.staging.yaml config --quiet
 
       - name: Test bootstrap with punctuation in MinIO secret
@@ -265,6 +269,7 @@ jobs:
         with:
           context: .
           file: apps/console/Dockerfile
+          build-args: VITE_BOT_INSTANCES_UI=${{ env.VITE_BOT_INSTANCES_UI }}
           push: true
           tags: macbook201808/supernova:console-${{ github.sha }}
           cache-from: type=gha,scope=supernova-console
@@ -368,10 +373,22 @@ jobs:
 
       - name: Upload staging deployment files
         if: steps.latest.outputs.is_current == 'true'
+        env:
+          API_DIGEST: ${{ needs.staging-images.outputs.api_digest }}
+          CONSOLE_DIGEST: ${{ needs.staging-images.outputs.console_digest }}
+          ASTRBOT_DIGEST: ${{ needs.astrbot-release.outputs.digest }}
         run: |
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          for digest in "$API_DIGEST" "$CONSOLE_DIGEST" "$ASTRBOT_DIGEST"; do
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid CI image digest"; exit 1; }
+          done
+          manifest="$RUNNER_TEMP/phase7-images-$GITHUB_SHA.txt"
+          printf 'SHA=%s\nAPI_DIGEST=%s\nCONSOLE_DIGEST=%s\nASTRBOT_DIGEST=%s\n' \
+            "$GITHUB_SHA" "$API_DIGEST" "$CONSOLE_DIGEST" "$ASTRBOT_DIGEST" > "$manifest"
           ssh -p "$STAGING_SSH_PORT" "$STAGING_USER@$STAGING_HOST" \
             "mkdir -p '$STAGING_DEPLOY_PATH'"
           scp -P "$STAGING_SSH_PORT" \
+            "$manifest" \
             deploy/docker/compose.staging.yaml \
             deploy/scripts/accept-phase7.py \
             deploy/scripts/bootstrap-staging.sh \
@@ -382,19 +399,34 @@ jobs:
             "chmod 700 '$STAGING_DEPLOY_PATH/'*.sh"
 
       - name: Deploy immutable images
-        env:
-          API_DIGEST: ${{ needs.staging-images.outputs.api_digest }}
-          CONSOLE_DIGEST: ${{ needs.staging-images.outputs.console_digest }}
-          ASTRBOT_DIGEST: ${{ needs.astrbot-release.outputs.digest }}
         if: steps.bootstrap.outputs.ready == 'true' && steps.latest.outputs.is_current == 'true'
         run: |
           ssh -p "$STAGING_SSH_PORT" "$STAGING_USER@$STAGING_HOST" \
             "set -eu
              cd '$STAGING_DEPLOY_PATH'
-             ./deploy-staging.sh '$GITHUB_SHA' '$API_DIGEST' '$CONSOLE_DIGEST' '$ASTRBOT_DIGEST'"
+             ./deploy-staging.sh '$GITHUB_SHA'"
 
-      - name: Run two-tenant acceptance through the deployed Console
+      - name: Verify deployed billing routes
         if: steps.bootstrap.outputs.ready == 'true' && steps.latest.outputs.is_current == 'true'
+        run: |
+          curl --fail --silent --show-error --max-time 20 "$STAGING_API_BASE_URL/openapi.json" > "$RUNNER_TEMP/staging-openapi.json"
+          python3 - "$RUNNER_TEMP/staging-openapi.json" <<'PYTHON'
+          import json
+          import sys
+          with open(sys.argv[1]) as stream:
+              paths = json.load(stream)["paths"]
+          for path, method in [
+              ("/billing/plans", "get"),
+              ("/billing/orders", "post"),
+              ("/billing/orders/{order_id}/refunds", "post"),
+              ("/admin/billing/payment-reconciliations", "get"),
+          ]:
+              if method not in paths.get(path, {}):
+                  raise SystemExit(f"Missing deployed billing operation: {method} {path}")
+          PYTHON
+
+      - name: Run two-tenant acceptance through the deployed robot instance UI
+        if: env.VITE_BOT_INSTANCES_UI == 'true' && steps.bootstrap.outputs.ready == 'true' && steps.latest.outputs.is_current == 'true'
         shell: bash
         run: |
           CHROME_BIN="$(command -v google-chrome)" node apps/console/scripts/accept-runtime-staging.mjs \

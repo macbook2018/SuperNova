@@ -190,7 +190,7 @@ def create_account(payload: ChannelCreate, principal: CurrentPrincipal, db: Data
     _require_owner(principal)
     _validate_route(payload.platform, payload.mode, payload.group_rules)
     if payload.account_wxid.endswith("@chatroom"):
-        raise _error(422, "channel_login_required", "请填写登录账号，群 ID 应填入群规则")
+        raise _error(422, "channel_login_required", "请填写当前登录的微信账号标识")
     _persona(db, principal.tenant.id, payload.persona_id)
     if payload.platform == "wecom_kf":
         if payload.api_key_id is not None:

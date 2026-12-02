@@ -35,7 +35,7 @@ export interface ChannelAccount {
 }
 
 export const modeNames: Record<ChannelMode, string> = {
-  wextool: 'WeXTool 直连',
+  wextool: '个人微信',
   astrbot: 'AstrBot 托管',
   official: '微信客服',
 }

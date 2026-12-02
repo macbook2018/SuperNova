@@ -7,7 +7,10 @@ import { createServer } from 'vite'
 test('tenant console manages an instance and retries the same chat delivery safely', async t => {
   const server = await createServer({
     server: { host: '127.0.0.1', port: 0 },
-    define: { 'import.meta.env.VITE_API_BASE_URL': JSON.stringify('/test-api') },
+    define: {
+      'import.meta.env.VITE_API_BASE_URL': JSON.stringify('/test-api'),
+      'import.meta.env.VITE_BOT_INSTANCES_UI': JSON.stringify('true'),
+    },
   })
   await server.listen()
   t.after(() => server.close())
@@ -82,7 +85,9 @@ test('tenant console manages an instance and retries the same chat delivery safe
   await button('微信渠道').click()
   await page.getByText('还没有微信渠道', { exact: true }).waitFor()
   await button('绑定账号').click()
-  await page.getByLabel('接入方式').selectOption('wextool')
+  assert.equal(await page.getByLabel('接入方式').inputValue(), '个人微信')
+  assert.equal(await page.getByLabel('接入方式').isEditable(), false)
+  assert.equal(await button('添加群规则').count(), 0)
   await page.getByLabel('账号专用 API Key').waitFor()
   await button('取消').click()
   await button('机器人实例').click()

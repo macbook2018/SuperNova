@@ -52,6 +52,7 @@ type Page = 'overview' | 'personas' | 'bots' | 'providers' | 'knowledge' | 'know
 type PersonaView = Persona & { color: string }
 type KnowledgeBaseView = KnowledgeBase & { color: string; docs: KnowledgeDocument[] }
 
+const botInstancesVisible = import.meta.env.VITE_BOT_INSTANCES_UI === 'true'
 const page = ref<Page>('overview')
 const mobileOpen = ref(false)
 const query = ref('')
@@ -108,7 +109,7 @@ const nav = [
     items: [
       { key: 'overview' as Page, label: '工作台总览', icon: LayoutDashboard },
       { key: 'personas' as Page, label: '人格管理', icon: Bot },
-      { key: 'bots' as Page, label: '机器人实例', icon: Cpu },
+      ...(botInstancesVisible ? [{ key: 'bots' as Page, label: '机器人实例', icon: Cpu }] : []),
       { key: 'knowledge' as Page, label: '知识库', icon: Database },
       { key: 'channels' as Page, label: '微信渠道', icon: MessageSquare },
       { key: 'chatImports' as Page, label: '聊天文本分析', icon: MessageSquare },
@@ -1091,7 +1092,7 @@ async function revokeKey(key: ApiKey) {
     <div class="info"><AlertCircle :size="17"/><div><b>关于人格调用</b><small>所有人格共用当前用户的 API Key。第三方请求时，将人格调用标识填写在 model 字段中，例如 customer-support。</small></div></div>
    </template>
 
-   <BotInstancesView v-else-if="page==='bots' && currentTenant" :key="currentTenant.id" :personas="personas" @manage-personas="go('personas')" />
+   <BotInstancesView v-else-if="botInstancesVisible && page==='bots' && currentTenant" :key="currentTenant.id" :personas="personas" @manage-personas="go('personas')" />
 
    <template v-else-if="page==='providers'">
     <section class="metric-strip"><div><small>供应商总数</small><b>{{providers.length}}</b></div><div><small>已启用</small><b class="green-text">{{providers.filter(p=>p.enabled).length}}</b></div><div><small>已保存密钥</small><b>{{providers.filter(p=>p.has_api_key).length}}</b></div><div><small>凭据安全</small><b class="small-metric">服务端加密</b></div></section>

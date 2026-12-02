@@ -126,6 +126,7 @@ Before enabling deployment, verify GitHub Actions can actually allocate hosted r
 ## Deploy and rollback behavior
 
 - API, Console and AstrBot are pulled by registry digest. The first deployment records the three digests in `releases/<sha>.env`. A retry of the same SHA reuses these exact digests. Successful deployment links `.current-images.env` to the active manifest. Use `--env-file .env --env-file .current-images.env` when recreating services.
+- CI uploads `phase7-images-<sha>.txt` alongside the Compose file and invokes `./deploy-staging.sh <sha>`. Sites with a separate SSH upload directory must deliver that manifest to the working directory of the installed Phase 7 deployment script. If an SSH command returns 126 before the deployment lock appears in the log, check the installed entry point, its execution permissions and its accepted arguments on the host. Confirm that the operator-approved entry point uses the Phase 7 Compose file and deploy script before retrying. The browser acceptance step uses a separate entry point as described below.
 - PostgreSQL and Redis data use dedicated named volumes.
 - Before every Alembic upgrade, the script writes a PostgreSQL custom-format backup under /opt/supernova-staging/backups and keeps the latest three.
 - API, Console, Knowledge Worker, Chat Import Worker and Runtime Manager health checks must pass before the new SHA is recorded as the last successful deployment.
@@ -135,7 +136,7 @@ Before enabling deployment, verify GitHub Actions can actually allocate hosted r
 
 ### Phase 7 acceptance
 
-Each Phase 7 deployment on Alibaba Cloud runs the deployed Console in two isolated Chrome sessions. The driver exchanges commands privately with `python3 ./accept-phase7.py <deployed-sha> --browser` on the staging host. Dispatch CI on the integrated release branch to repeat the check. The SSH job records sanitized results in the workflow summary. Its deployment step and two-tenant acceptance step report separately. A missing BYOK fixture leaves acceptance incomplete. The runtime signing key is generated once on existing Phase 6 hosts and stored in the mode-600 server environment file.
+The standard staging build hides the robot instance page and checks the deployed Phase 5D billing routes. When the release enables the instance page with VITE_BOT_INSTANCES_UI=true, the deployment also exercises it in two isolated Chrome sessions. The driver exchanges commands privately with `python3 ./accept-phase7.py <deployed-sha> --browser` on the staging host. Dispatch CI on the integrated release branch to repeat the check. The SSH job records sanitized results in the workflow summary. Its deployment step and two-tenant acceptance step report separately. A missing BYOK fixture leaves acceptance incomplete. The runtime signing key is generated once on existing Phase 6 hosts and stored in the mode-600 server environment file.
 
 ## Resource monitoring
 

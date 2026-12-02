@@ -48,6 +48,7 @@ test('billing managers publish plans and tenants see the effective catalog', asy
       page.waitForResponse(response => response.url().endsWith('/test-api/admin/platform/access')),
       page.goto(server.resolvedUrls.local[0]),
     ])
+    assert.equal(await button(page, '机器人实例').count(), 0)
     return page
   }
 

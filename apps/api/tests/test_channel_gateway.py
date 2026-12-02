@@ -206,48 +206,25 @@ def test_runtime_and_direct_channel_keep_distinct_routes_and_usage(
     assert len(FakeClient.calls) == 2
 
 
-def test_group_rules_use_native_metadata_and_real_speaker(client, owner_and_persona):
+def test_forwarded_groups_use_client_rules_and_keep_session_scope(client, owner_and_persona):
     owner, persona = owner_and_persona
-    group = "g@chatroom"
-    group_rule = {
-        "enabled": True,
-        "require_at": True,
-        "keywords": ["订单"],
-        "allowlist": ["member_a", "member_b"],
-        "prevent_self_reply": True,
-    }
-    account, headers = bind(client, owner, persona, "wxid_self", group_rules={group: group_rule})
-    headers["X-SuperNova-No-Reply"] = "1"
-    for sender in ("member_a", "member_b"):
-        permitted = client.post(
-            "/v1/chat/completions",
-            headers=headers,
-            json=message("wxid_self", group, sender, "订单", mentioned_self=True),
+    account, headers = bind(
+        client, owner, persona, "wxid_self", private_enabled=False,
+        group_rules={"old@chatroom": {"enabled": False, "require_at": True,
+                                      "keywords": ["订单"], "allowlist": ["other"]}},
+    )
+    for group, speaker in [
+        ("old@chatroom", "member_a"), ("old@chatroom", "member_b"), ("new@chatroom", "member_a"),
+    ]:
+        response = client.post(
+            "/v1/chat/completions", headers=headers, json=message("wxid_self", group, speaker),
         )
-        assert permitted.status_code == 200, permitted.text
-    filters = [
-        ("member_a", "订单 @客服", {}, "channel_mention_unavailable"),
-        ("member_a", "订单", {"mentioned_self": False}, "channel_no_at"),
-        ("member_c", "订单", {"mentioned_self": True}, "channel_sender_filtered"),
-        ("member_a", "其他", {"mentioned_self": True}, "channel_keyword_filtered"),
-        ("wxid_self", "订单", {"mentioned_self": True}, "channel_self_message"),
-    ]
-    for index, (sender, text, extra, reason) in enumerate(filters):
-        body = message("wxid_self", group, sender, text, **extra)
-        for _attempt in range(2):
-            denied = client.post(
-                "/v1/chat/completions",
-                json=body,
-                headers={**headers, "Idempotency-Key": f"filtered-{index}"},
-            )
-            assert denied.status_code == 204 and not denied.content
-            assert denied.headers["X-SuperNova-Channel-Result"] == reason
+        assert response.status_code == 200, response.text
     with app.state.test_session_factory() as db:
-        assert len(FakeClient.calls) == 2
-        assert db.scalar(select(func.count(func.distinct(UsageRecord.channel_session_id)))) == 1
-        assert db.scalar(select(func.count()).select_from(ChannelChatReceipt)) == 7
+        assert len(FakeClient.calls) == 3
+        assert db.scalar(select(func.count(func.distinct(UsageRecord.channel_session_id)))) == 2
         channel = db.get(ChannelAccount, UUID(account["id"]))
-        assert (channel.received_count, channel.sent_count) == (7, 2)
+        assert (channel.received_count, channel.sent_count) == (3, 3)
 
 
 def test_bound_key_cannot_bypass_mode_identity_or_persona(client, owner_and_persona):

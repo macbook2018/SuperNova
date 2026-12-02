@@ -8,6 +8,7 @@ RUN npm install --no-audit --no-fund
 COPY apps/console/ ./
 
 ARG VITE_API_BASE_URL=https://api.siyubot.com
+ARG VITE_BOT_INSTANCES_UI=false
 ENV VITE_API_BASE_URL=${VITE_API_BASE_URL}
 
 RUN npm run build
