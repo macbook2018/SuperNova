@@ -193,6 +193,9 @@ class PersonaCreate(BaseModel):
     model_name: str | None = Field(default=None, min_length=1, max_length=120)
     temperature: float = Field(default=0.7, ge=0, le=2)
     top_p: float = Field(default=1.0, ge=0, le=1)
+    knowledge_context_mode: Literal["matched_only", "section_window"] = "matched_only"
+    knowledge_context_tokens: int = Field(default=4096, ge=256, le=32768)
+    model_context_window: int = Field(default=8192, ge=512, le=2097152)
     max_tokens: int = Field(default=2048, ge=1, le=65536)
     enabled: bool = True
     knowledge_base_ids: list[UUID] = Field(default_factory=list)
@@ -234,6 +237,9 @@ class PersonaUpdate(BaseModel):
     model_name: str | None = Field(default=None, min_length=1, max_length=120)
     temperature: float | None = Field(default=None, ge=0, le=2)
     top_p: float | None = Field(default=None, ge=0, le=1)
+    knowledge_context_mode: Literal["matched_only", "section_window"] | None = None
+    knowledge_context_tokens: int | None = Field(default=None, ge=256, le=32768)
+    model_context_window: int | None = Field(default=None, ge=512, le=2097152)
     max_tokens: int | None = Field(default=None, ge=1, le=65536)
     enabled: bool | None = None
     knowledge_base_ids: list[UUID] | None = None
@@ -273,6 +279,9 @@ class PersonaRead(BaseModel):
     model_name: str
     temperature: float
     top_p: float
+    knowledge_context_mode: Literal["matched_only", "section_window"]
+    knowledge_context_tokens: int
+    model_context_window: int
     max_tokens: int
     enabled: bool
     knowledge_base_ids: list[UUID]

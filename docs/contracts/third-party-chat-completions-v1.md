@@ -150,6 +150,8 @@ WeXTool 当前固定发送 `stream: false`。网关保留原有 OpenAI 兼容流
 
 启用人格知识精排后，普通响应和流式末段的 `supernova.citations` 可包含 `rerank_status`。成功时，`retrieval_rank` 表示精排候选中的原始名次，`rerank_score` 为供应商返回的相关性得分。`score` 继续表示原检索分数。
 
+人格采用 `section_window` 时，每条引用的 `context_passages` 列出实际送入回答模型的文字，顺序与原文一致。`kind` 的取值为 `match`（命中）、`section`（同一小节）和 `neighbor`（相邻片段）。`chunk_id`、`chunk_index` 和从零开始、左闭右开的 `chunk_start` / `chunk_end` 可定位所用文字。`source_spans` 在有结构化原文映射时提供页码、行号等已知位置。人工编辑内容用 `content_origin: "manual"` 标明，并携带已有来源记录。根引用保留命中片段信息和 `document_index_version`，使用已发布的版本化索引时另含 `index_release_id`。普通响应与 SSE 末段使用同一引用格式。
+
 ## 2. 语音转写
 
 ### 2.1 WeXTool 到 SuperNova 的公开接口

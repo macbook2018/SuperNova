@@ -477,6 +477,88 @@ def test_chat_completion_injects_retrieved_context_and_returns_citations(
     assert "知识库检索参考资料" in upstream_messages[0]["content"]
 
 
+def test_section_context_budget_accounts_for_conversation_sender_output_and_vision(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = register(client)
+    provider = create_provider(client, owner)
+    persona = create_persona(client, owner, provider["id"])
+    key = create_api_key(client, owner)
+    saved = client.patch(
+        "/personas/" + persona["id"],
+        headers=jwt_headers(owner),
+        json={
+            "knowledge_context_mode": "section_window",
+            "model_context_window": 1800,
+            "knowledge_context_tokens": 4096,
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    budgets = []
+
+    def fake_retrieval(_db, *, context_token_budget, **_kwargs):
+        budgets.append(context_token_budget)
+        return "", []
+
+    monkeypatch.setattr(gateway, "retrieve_persona_context", fake_retrieval)
+    monkeypatch.setattr(gateway.httpx, "Client", FakeClient)
+    FakeClient.calls = []
+    FakeClient.response = FakeResponse(
+        {
+            "id": "chatcmpl-budget",
+            "object": "chat.completion",
+            "model": "chat",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "收到"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 7, "completion_tokens": 2, "total_tokens": 9},
+        }
+    )
+    question = {"role": "user", "content": "换货条件？"}
+    inputs = [
+        {"messages": [question], "max_tokens": 64},
+        {"messages": [question], "max_tokens": 2000},
+        {
+            "messages": [question, {"role": "assistant", "content": "您之前咨询过"}, question],
+            "user": "fixture-user",
+            "sender_profile": {"wxid": "fixture-user", "remark": "买家"},
+        },
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "换货条件？"},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "data:image/png;base64,aGVsbG8="},
+                        },
+                    ],
+                }
+            ]
+        },
+    ]
+    for body in inputs:
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={"model": persona["slug"], **body},
+        )
+        assert response.status_code == 200, response.text
+        forwarded = FakeClient.calls[-1]["json"]
+        assert budgets[-1] == max(
+            0,
+            1800
+            - gateway._estimate_gateway_input_tokens(forwarded["messages"])
+            - forwarded["max_tokens"],
+        )
+    assert budgets[0] > budgets[1] > budgets[2] > budgets[3] == 0
+
+
 def test_streaming_chat_completion_attaches_retrieved_citations(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
