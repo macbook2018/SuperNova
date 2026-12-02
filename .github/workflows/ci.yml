@@ -25,6 +25,8 @@ jobs:
         run: npm install --prefix apps/console --no-audit --no-fund
       - name: Typecheck and build console
         run: npm run build --prefix apps/console
+      - name: Verify tenant runtime controls in Chrome
+        run: CHROME_BIN="$(command -v google-chrome)" npm run test:runtime --prefix apps/console
 
   api:
     name: API lint, tests and migrations
@@ -95,6 +97,7 @@ jobs:
           POSTGRES_PASSWORD: ci-postgres-password
           REDIS_PASSWORD: ci-redis-password
           SUPERNOVA_JWT_SECRET: ci-supernova-jwt-secret-at-least-32-characters
+          SUPERNOVA_RUNTIME_JWT_SECRET: ci-runtime-jwt-secret-at-least-32-characters
           SUPERNOVA_ENCRYPTION_KEY: MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=
           SUPERNOVA_PLATFORM_ADMIN_EMAILS: ci@example.com
           SUPERNOVA_CORS_ORIGINS: https://bot.siyubot.com
@@ -153,6 +156,18 @@ jobs:
           curl -fsS http://127.0.0.1:8001/health/live
           curl -fsS http://127.0.0.1:8001/health/ready
 
+      - name: Verify dedicated Runtime Manager health
+        run: |
+          for attempt in $(seq 1 30); do
+            container_id="$(docker compose -f deploy/docker/compose.yaml ps -q runtime-manager)"
+            if [ -n "$container_id" ] && [ "$(docker inspect --format "{{.State.Health.Status}}" "$container_id" 2>/dev/null || true)" = "healthy" ]; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose -f deploy/docker/compose.yaml logs runtime-manager
+          exit 1
+
       - name: Verify non-root API and S3 storage readiness
         run: |
           test "$(docker compose -f deploy/docker/compose.yaml exec -T api id -u)" != "0"
@@ -180,6 +195,19 @@ jobs:
         if: always()
         run: docker compose -f deploy/docker/compose.yaml down -v
 
+  astrbot-smoke:
+    if: github.ref != 'refs/heads/feat/phase-6-knowledge-base-rag' || vars.STAGING_DEPLOY_ENABLED != 'true'
+    uses: ./.github/workflows/astrbot-runtime.yml
+
+  astrbot-release:
+    if: github.ref == 'refs/heads/feat/phase-6-knowledge-base-rag' && vars.STAGING_DEPLOY_ENABLED == 'true'
+    needs: [console, api, compose-smoke]
+    uses: ./.github/workflows/astrbot-runtime.yml
+    with:
+      publish: true
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
   staging-images:
     name: Publish staging images
     if: github.ref == 'refs/heads/feat/phase-6-knowledge-base-rag' && vars.STAGING_DEPLOY_ENABLED == 'true'
@@ -190,6 +218,8 @@ jobs:
       contents: read
     outputs:
       api_origin: ${{ steps.origin.outputs.api_origin }}
+      api_digest: ${{ steps.api.outputs.digest }}
+      console_digest: ${{ steps.console.outputs.digest }}
     env:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -219,6 +249,7 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Build and push API image
+        id: api
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -229,6 +260,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=supernova-api
 
       - name: Build and push Console image
+        id: console
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -241,13 +273,13 @@ jobs:
   staging-deploy:
     name: Transfer and deploy staging images
     environment: aliyun-staging
-    needs: staging-images
+    needs: [staging-images, astrbot-release]
     # A previous host may still be configured while the new release is being staged.
     if: vars.STAGING_API_BASE_URL == needs.staging-images.outputs.api_origin
     concurrency:
       group: supernova-staging-deploy
       cancel-in-progress: false
-    timeout-minutes: 45
+    timeout-minutes: 90
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -298,19 +330,6 @@ jobs:
           printf '%s\n' 'Host *' '  BatchMode yes' '  StrictHostKeyChecking yes' '  IdentitiesOnly yes' > ~/.ssh/config
           chmod 600 ~/.ssh/config
 
-      - name: Upload staging deployment files
-        run: |
-          ssh -p "$STAGING_SSH_PORT" "$STAGING_USER@$STAGING_HOST" \
-            "mkdir -p '$STAGING_DEPLOY_PATH'"
-          scp -P "$STAGING_SSH_PORT" \
-            deploy/docker/compose.staging.yaml \
-            deploy/scripts/bootstrap-staging.sh \
-            deploy/scripts/deploy-staging.sh \
-            deploy/scripts/rollback-staging.sh \
-            "$STAGING_USER@$STAGING_HOST:$STAGING_DEPLOY_PATH/"
-          ssh -p "$STAGING_SSH_PORT" "$STAGING_USER@$STAGING_HOST" \
-            "chmod 700 '$STAGING_DEPLOY_PATH/'*.sh"
-
       - name: Check server bootstrap state
         id: bootstrap
         run: |
@@ -323,7 +342,6 @@ jobs:
 
       - name: Verify commit is still the latest Staging branch revision
         id: latest
-        if: steps.bootstrap.outputs.ready == 'true'
         run: |
           latest_sha="$(git ls-remote origin refs/heads/feat/phase-6-knowledge-base-rag | awk '{print $1}')"
           if [ -z "$latest_sha" ]; then
@@ -337,13 +355,46 @@ jobs:
             echo "is_current=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Deploy immutable image tag
+      - name: Upload staging deployment files
+        if: steps.latest.outputs.is_current == 'true'
+        run: |
+          ssh -p "$STAGING_SSH_PORT" "$STAGING_USER@$STAGING_HOST" \
+            "mkdir -p '$STAGING_DEPLOY_PATH'"
+          scp -P "$STAGING_SSH_PORT" \
+            deploy/docker/compose.staging.yaml \
+            deploy/scripts/accept-phase7.py \
+            deploy/scripts/bootstrap-staging.sh \
+            deploy/scripts/deploy-staging.sh \
+            deploy/scripts/rollback-staging.sh \
+            "$STAGING_USER@$STAGING_HOST:$STAGING_DEPLOY_PATH/"
+          ssh -p "$STAGING_SSH_PORT" "$STAGING_USER@$STAGING_HOST" \
+            "chmod 700 '$STAGING_DEPLOY_PATH/'*.sh"
+
+      - name: Deploy immutable images
+        env:
+          API_DIGEST: ${{ needs.staging-images.outputs.api_digest }}
+          CONSOLE_DIGEST: ${{ needs.staging-images.outputs.console_digest }}
+          ASTRBOT_DIGEST: ${{ needs.astrbot-release.outputs.digest }}
         if: steps.bootstrap.outputs.ready == 'true' && steps.latest.outputs.is_current == 'true'
         run: |
           ssh -p "$STAGING_SSH_PORT" "$STAGING_USER@$STAGING_HOST" \
             "set -eu
              cd '$STAGING_DEPLOY_PATH'
-             ./deploy-staging.sh '${{ github.sha }}'"
+             ./deploy-staging.sh '$GITHUB_SHA' '$API_DIGEST' '$CONSOLE_DIGEST' '$ASTRBOT_DIGEST'"
+
+      - name: Run two-tenant AstrBot acceptance on the deployed revision
+        if: steps.bootstrap.outputs.ready == 'true' && steps.latest.outputs.is_current == 'true'
+        shell: bash
+        run: |
+          ssh -p "$STAGING_SSH_PORT" "$STAGING_USER@$STAGING_HOST" \
+            "set -eu
+             cd '$STAGING_DEPLOY_PATH'
+             if test -f .phase7-acceptance-attempt && test '$GITHUB_EVENT_NAME' != workflow_dispatch; then
+               echo 'Two-tenant acceptance was previously attempted. Dispatch CI to repeat on this SHA.'
+               exit 0
+             fi
+             printf '%s\n' '$GITHUB_SHA' > .phase7-acceptance-attempt
+             python3 ./accept-phase7.py '$GITHUB_SHA'" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Report first-time server bootstrap
         if: steps.bootstrap.outputs.ready != 'true'

@@ -1,0 +1,114 @@
+name: AstrBot Runtime Image
+
+on:
+  workflow_call:
+    inputs:
+      publish:
+        type: boolean
+        default: false
+    outputs:
+      digest:
+        description: Tested AstrBot registry manifest
+        value: ${{ jobs.build-image.outputs.digest }}
+    secrets:
+      DOCKERHUB_TOKEN:
+        required: false
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-image:
+    name: Build and boot pinned AstrBot runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build pinned runtime
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/astrbot-runtime/Dockerfile
+          push: false
+          load: true
+          tags: supernova-astrbot-runtime:4.29.4-6133541
+          cache-from: type=gha,scope=supernova-astrbot
+          cache-to: type=gha,mode=max,scope=supernova-astrbot
+
+      - name: Validate pinned AstrBot source and bridge imports
+        run: |
+          docker run --rm --entrypoint python \
+            supernova-astrbot-runtime:4.29.4-6133541 \
+            -c "import astrbot, aiohttp, ast; assert astrbot.__version__ == '4.29.4'; ast.parse(open('/opt/supernova/bridge.py').read())"
+          docker image inspect supernova-astrbot-runtime:4.29.4-6133541 >/dev/null
+
+      - name: Boot isolated AstrBot and verify live bridge
+        run: |
+          tmpdir="$(mktemp -d)"
+          trap 'docker rm -f snv-astrbot-smoke >/dev/null 2>&1 || true; rm -rf "$tmpdir"' EXIT
+          cat > "$tmpdir/runtime.json" <<'JSON'
+          {
+            "schema_version": 1,
+            "tenant_id": "00000000-0000-0000-0000-000000000001",
+            "bot_instance_id": "00000000-0000-0000-0000-000000000002",
+            "persona_id": "00000000-0000-0000-0000-000000000003",
+            "runtime_version": "4.29.4",
+            "config_version": 1,
+            "gateway": {
+              "base_url": "http://127.0.0.1:19881/internal/runtime/v1",
+              "credential_ref": "/etc/supernova/runtime-credentials.json",
+              "model": "ci-persona"
+            },
+            "platforms": [],
+            "storage": {"data_dir": "/var/lib/astrbot", "session_retention_days": 0}
+          }
+          JSON
+          printf '%s\n' '{"chat.completions":"ci-token","runtime.heartbeat":"ci-token","runtime.events":"ci-token","ingress_key":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}' > "$tmpdir/runtime-credentials.json"
+          chmod 644 "$tmpdir"/*.json
+          docker run -d --name snv-astrbot-smoke --network none \
+            --memory 512m --cpus 1 --pids-limit 128 \
+            --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,nosuid,noexec,size=128m \
+            -v "$tmpdir/runtime.json:/etc/supernova/runtime.json:ro" \
+            -v "$tmpdir/runtime-credentials.json:/etc/supernova/runtime-credentials.json:ro" \
+            -e SUPERNOVA_RUNTIME_CONFIG=/etc/supernova/runtime.json \
+            supernova-astrbot-runtime:4.29.4-6133541
+          success=0
+          for attempt in $(seq 1 90); do
+            if docker exec snv-astrbot-smoke python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:18789/healthz", timeout=2)' >/dev/null 2>&1; then
+              if docker exec snv-astrbot-smoke python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:6188/healthz", timeout=2)' >/dev/null 2>&1; then
+                success=1
+                break
+              fi
+            fi
+            sleep 2
+          done
+          if [ "$success" != 1 ]; then
+            docker logs --tail 100 snv-astrbot-smoke
+            exit 1
+          fi
+          docker exec snv-astrbot-smoke python -c 'import os; assert os.environ.get("ASTRBOT_ROOT") == "/var/lib/astrbot"'
+          docker exec snv-astrbot-smoke python -c 'import os; assert os.path.exists("/tmp/supernova-astrbot-session/data/cmd_config.json")'
+          docker exec snv-astrbot-smoke python -c 'import os; assert not os.path.exists("/var/lib/astrbot/data/data_v4.db")'
+
+          docker exec -i snv-astrbot-smoke python - < apps/astrbot-runtime/tests/provider_smoke.py
+
+      - name: Publish the image that passed the startup smoke
+        id: publish
+        if: inputs.publish && github.ref == 'refs/heads/feat/phase-6-knowledge-base-rag' && vars.STAGING_DEPLOY_ENABLED == 'true'
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          image="macbook201808/supernova:astrbot-${GITHUB_SHA}"
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username macbook201808 --password-stdin
+          docker tag supernova-astrbot-runtime:4.29.4-6133541 "$image"
+          docker push "$image" | tee "$RUNNER_TEMP/astrbot-push.log"
+          digest="$(awk '/digest: sha256:/ { print $3 }' "$RUNNER_TEMP/astrbot-push.log")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
