@@ -131,6 +131,8 @@ class ChatCompletionRequest(BaseModel):
     # The logged-in WeChat account identity is independent of the conversation and speaker.
     account_wxid: str | None = Field(default=None, min_length=1, max_length=255)
     sender_profile: SenderProfile | None = None
+    # Only adapters carrying native mention metadata may assert this value.
+    mentioned_self: bool | None = Field(default=None, strict=True)
     # Present only for some group voice-transcription requests.
     speaker: str | None = Field(default=None, min_length=1, max_length=255)
     temperature: float | None = Field(default=None, ge=0, le=2)

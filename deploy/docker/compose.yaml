@@ -137,6 +137,34 @@ services:
       timeout: 3s
       retries: 10
 
+  wecom-worker:
+    build:
+      context: ../..
+      dockerfile: apps/api/Dockerfile
+    restart: unless-stopped
+    command: ["python", "-m", "app.wecom.worker"]
+    environment:
+      SUPERNOVA_ENVIRONMENT: ${SUPERNOVA_ENVIRONMENT:-development}
+      SUPERNOVA_BILLING_SUBSCRIPTION_ENFORCEMENT_ENABLED: ${SUPERNOVA_BILLING_SUBSCRIPTION_ENFORCEMENT_ENABLED:-false}
+      SUPERNOVA_LOG_LEVEL: ${SUPERNOVA_LOG_LEVEL:-INFO}
+      SUPERNOVA_DATABASE_URL: postgresql://${POSTGRES_USER:-supernova}:${POSTGRES_PASSWORD:-change-me-local-only}@postgres:5432/${POSTGRES_DB:-supernova}
+      SUPERNOVA_JWT_SECRET: ${SUPERNOVA_JWT_SECRET:-local-development-only-secret-change-before-deploy-2026}
+      SUPERNOVA_PLATFORM_CREDENTIALS_JSON: ${SUPERNOVA_PLATFORM_CREDENTIALS_JSON:-}
+      SUPERNOVA_RERANK_BASE_URL: "${SUPERNOVA_RERANK_BASE_URL:-}"
+      SUPERNOVA_RERANK_MODEL: "${SUPERNOVA_RERANK_MODEL:-}"
+      SUPERNOVA_RERANK_CREDENTIAL_REF: "${SUPERNOVA_RERANK_CREDENTIAL_REF:-}"
+      SUPERNOVA_RERANK_ALLOWED_HOSTS: "${SUPERNOVA_RERANK_ALLOWED_HOSTS:-api.siliconflow.cn}"
+      SUPERNOVA_ENCRYPTION_KEY: ${SUPERNOVA_ENCRYPTION_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
+      SUPERNOVA_EMBEDDING_TIMEOUT_SECONDS: ${SUPERNOVA_EMBEDDING_TIMEOUT_SECONDS:-60}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.healthcheck", "--process-module", "app.wecom.worker", "--check-database"]
+      interval: 30s
+      timeout: 15s
+      retries: 5
+
   worker:
     build:
       context: ../..

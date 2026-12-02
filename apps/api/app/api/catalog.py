@@ -838,4 +838,8 @@ def delete_persona(
         )
     )
     db.delete(persona)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise _conflict("persona_in_use", "请先将绑定该人格的渠道切换到其他人格") from None

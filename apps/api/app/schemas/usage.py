@@ -30,6 +30,8 @@ class UsageRecordRead(BaseModel):
     model_name: str
     model_source: str = "byok"
     request_type: str = "chat"
+    channel_account_id: UUID | None = None
+    channel_session_id: str | None = None
     platform_model_id: UUID | None = None
     status: str
     prompt_tokens: int | None

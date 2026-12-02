@@ -2,9 +2,7 @@
 
 依据：用户提供的《自定义模型 API 对接说明.md》（2026-11-22）。
 
-本文区分两类状态：
-- **本 PR 已实现**：SuperNova 网关当前分支的请求接收、校验和转发行为。
-- **尚未实现**：源文档要求、但当前网关没有对应能力的服务端功能。
+租户在渠道控制台选择个人微信、WeXTool 直连、当前登录微信的原生 wxid、专用 API Key 和已启用的人格，启动渠道。WeXTool 填写以 `/v1` 结尾的网关 Base URL、同一把 SuperNova API Key 和人格的 `slug`。使用绑定密钥请求 `GET /v1/models`，返回列表只包含此账号能够使用的绑定人格。未绑定密钥的通用客户端可以继续列出其工作空间可用的人格。
 
 ## 1. Chat Completions
 
@@ -28,7 +26,7 @@ WeXTool 当前固定发送 `stream: false`。网关保留原有 OpenAI 兼容流
 |---|---|---|---|
 | `model` | string | SuperNova 人格 slug，例如 `dafeiyu` | 必填 |
 | `user` | string | 当前会话 ID；私聊通常为联系人 wxid，群聊为群 ID | WeXTool 始终发送；为兼容旧 OpenAI 客户端，网关仅在出现微信身份字段时强制要求 |
-| `account_wxid` | string | 当前登录微信账号 wxid | 可选，仅身份核验成功时发送 |
+| `account_wxid` | string | 当前登录微信账号 wxid | 通用请求可选，已绑定渠道的聊天请求必须提供与该密钥绑定值相同的 wxid |
 | `messages` | array | 当前消息数组；WeXTool 当前只发送一条 | 必填 |
 | `messages[].role` | string | 消息角色 | 当前 WeXTool 固定为 `user` |
 | `messages[].content` | string 或 array | 文字、语音转写文字或多模态内容 | 必填 |
@@ -38,7 +36,8 @@ WeXTool 当前固定发送 `stream: false`。网关保留原有 OpenAI 兼容流
 | `sender_profile.nickname` | string | 微信昵称 | 可为空字符串；最多 256 个 UTF-16 单元 |
 | `sender_profile.remark` | string | 当前登录微信为此人设置的备注 | 无备注时为 `""`；最多 256 个 UTF-16 单元 |
 | `sender_profile.labels` | array<string> | 微信联系人标签名称 | 无标签时为 `[]`；最多 64 项，每项最多 128 个 UTF-16 单元 |
-| `speaker` | string | 部分群语音转写请求中的发言人原生标识 | 可选；不保证是昵称 |
+| `speaker` | string | 部分群语音转写请求中的发言人原生标识 | 可选 |
+| `mentioned_self` | boolean | 客户端从本条群消息的原生元数据确认当前账号被 @ | 适配器扩展，可选；CustomModel 0.3.15 不发送 |
 
 网关对昵称、备注、标签去除控制字符；标签按名称去重。未知字段会返回 422。
 
@@ -103,7 +102,7 @@ WeXTool 当前固定发送 `stream: false`。网关保留原有 OpenAI 兼容流
 
 ### 1.5 身份字段缺失
 
-- `account_wxid` 和 `sender_profile` 都是可选字段。
+- 通用客户端可以省略 `account_wxid` 和 `sender_profile`。绑定渠道的聊天请求缺少前者时返回 `channel_account_identity_missing`；开启防自回复时缺少实际发言人会触发 `channel_sender_unavailable`。
 - 不允许把 `sender_profile.wxid` 填入 `account_wxid`。
 - 不允许把上一条消息的账号或联系人资料沿用到下一条消息。
 - 当请求包含 `account_wxid`、`sender_profile` 或 `speaker` 时，网关要求同时提供 `user`。
@@ -211,16 +210,22 @@ multipart 字段：
 
 ## 3. 会话隔离与上下文
 
-微信身份建议映射到 SuperNova 内部身份边界：
+工作空间所有者预先绑定登录账号和同租户专用密钥。服务端生成 `source_account_id`，收到请求后核验密钥、租户、当前接入模式、已启用状态、登录 wxid 和绑定人格。普通密钥报送本租户已绑定的 wxid 会收到 `channel_key_mismatch`。专用密钥报送其他 wxid 会收到 `channel_account_mismatch`。
 
-- `account_wxid` 应先与该租户已绑定的微信来源账号核验，再映射到系统生成的 `source_account_id`。
-- 会话上下文身份应使用 `tenant_id + platform + source_account_id + user`。
-- 联系人身份应使用 `tenant_id + platform + source_account_id + sender_profile.wxid`。
-- 群聊中的 `user` 是群会话 ID；`sender_profile.wxid` 是群成员身份。
-- `speaker` 只是可选发言人标识，不应替代已核验的联系人 wxid。
-- 不能只凭请求体中的 `account_wxid` 就创建可信来源账号，也不能跨微信登录匹配、合并联系人。
+网关以 `tenant_id + platform + source_account_id + user` 的有序 JSON 数组，加会话命名空间后计算 SHA-256，将其作为会话标识写入渠道收件记录及 chat 用量。`user` 在私聊表示联系人，在群聊表示群。群成员交替发言归属同一群会话；白名单按本条 `sender_profile.wxid` 匹配。同一联系人或群从另一个登录微信上报时产生不同会话标识。ASR 请求只凭专用密钥归属渠道，其用量记录的会话字段为空。
 
-**实现状态：当前 PR 接收并校验这些字段，并将身份字段纳入幂等指纹；尚未建立来源账号绑定、联系人持久化或跨请求会话记忆。** 当前网关也不会存储完整聊天记录。服务端上下文记忆需要在来源账号绑定完成后单独实现。
+跨轮上下文来自客户端为本会话提交的 `messages`。收件记录只保存标识摘要、请求指纹、状态、错误码和时间。成功重放使用现有 shadow 计量预留中的原始响应；没有将这些响应追加为聊天历史的读取路径。
+
+### 3.1 私聊和群聊规则
+
+私聊可独立启停。群聊仅为已配置且启用的精确 `@chatroom` 会话生成回复。每群独立配置防自回复、成员白名单、关键词和 @。开启多项条件时需要全部满足；多个关键词命中任一即可。关键词仅检查本轮用户消息的文字段。防自回复依赖 `sender_profile.wxid`，在实际发送者缺失时保守跳过。收到“@客服”的文字不能证明原生 @，缺少 `mentioned_self` 的适配器会得到 `channel_mention_unavailable`。
+
+### 3.2 投递去重与客户端能力
+
+- 兼容客户端可以将稳定的原始消息 ID 放在 `Idempotency-Key` 请求头中。同一来源的聊天和 ASR 各自拥有独立的事件键；不同来源可以复用同一外部消息 ID。服务端在 RAG、模型和用量记录前登记聊天投递。相同键和内容只处理一次。常规 HTTP 重试能取回原来的成功响应；同一键换请求内容返回 409。
+- 支持“空响应即跳过发送”的适配器可以显式发送 `X-SuperNova-No-Reply: 1`。已完成的重复聊天投递或未满足规则的消息返回 HTTP 204 和 `X-SuperNova-Channel-Result`。进行中的重复投递返回 409；长时间结果未明的投递返回 `idempotency_outcome_unknown`，避免重复触发外部服务。已完成的转写重试继续返回相同文字，供后续聊天使用。
+- CustomModel 0.3.15 的聊天和转写请求均未附带稳定的消息 ID。两条相同文字可能是两次真实发言，服务端按两次请求处理。该版本需要 `choices[0].message.content` 为非空文字，过滤失败或 204 都可能在微信显示“模型暂时无法回复，请稍后重试。”使用该版时，静默规则应在客户端发起请求前执行。按原始消息去重并确认微信端只发送一次，还需要发送侧识别原始事件。
+- 控制台“收到”统计已核验的直连聊天事件，“回复”统计返回了非空回复文本的独立事件。客户端没有微信送达回执。无原始事件 ID 的数据仅能证明 API 请求级结果。SILK 请求和聊天分别产生一笔对应阶段的 shadow 用量。
 
 ## 4. 当前不上传的字段
 
@@ -240,11 +245,11 @@ multipart 字段：
 - 私聊文字：`user` 是对方会话标识，`account_wxid` 是当前登录微信账号。
 - 群聊：不同成员发言时 `user` 保持群 ID，`sender_profile.wxid` 随实际发言人变化。
 - 群 ID 含 `@chatroom` 时能够正常接收。
-- 缺少 `sender_profile` 时仍能处理消息。
+- 通用请求可省略 `sender_profile`；绑定账号启用防自回复时，缺少实际发送者可在控制台查看原因。
 - 缺少 `account_wxid` 时不会沿用上一条消息的账号。
 - 微信标签按名称接收，允许空数组，去重并清理控制字符。
 - 图片/GIF：接受 content 数组和 Base64 Data URL，单条消息最多一个图片段，文件不超过 20 MiB。
 - 多模态消息中的文字段可用于 RAG 检索。
 - 不把 wxid、account_wxid、speaker、头像地址作为模型供应商自定义字段发送。
-- 语音转写：需在独立的转写代理实施后，验证 SILK multipart 上传和 text 响应。
+- 语音转写：验证 SILK multipart 上传、实际 WAV 解码、`text` 响应和后续人格回复，分别记录模拟和真机结果。
 - 登录账号变化：同一联系人在不同登录微信下必须映射到不同 source_account_id。

@@ -115,17 +115,6 @@ class Settings(BaseSettings):
             raise ValueError("SUPERNOVA_CHAT_IMPORT_BATCH_SIZE must be between 1 and 5000")
         if not 1 <= self.chat_import_temp_ttl_hours <= 72:
             raise ValueError("SUPERNOVA_CHAT_IMPORT_TEMP_TTL_HOURS must be between 1 and 72")
-        audio_config = (
-            self.audio_transcription_base_url,
-            self.audio_transcription_model,
-            self.audio_transcription_credential_ref,
-        )
-        configured_audio_fields = [bool(value and value.strip()) for value in audio_config]
-        if any(configured_audio_fields) and not all(configured_audio_fields):
-            raise ValueError(
-                "SUPERNOVA_AUDIO_TRANSCRIPTION_BASE_URL, MODEL and CREDENTIAL_REF "
-                "must be configured together"
-            )
         if (
             self.audio_transcription_max_file_bytes < 1024
             or self.audio_transcription_max_file_bytes > 100 * 1024 * 1024

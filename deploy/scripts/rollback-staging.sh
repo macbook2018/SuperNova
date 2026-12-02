@@ -32,7 +32,14 @@ for image in "$API_IMAGE" "$CONSOLE_IMAGE"; do
   fi
 done
 
-"${COMPOSE[@]}" up -d api knowledge-worker chat-import-worker console
+services=(api knowledge-worker chat-import-worker console)
+if docker run --rm --entrypoint python "$API_IMAGE" -c \
+    'import importlib.util, sys; sys.exit(importlib.util.find_spec("app.wecom") is None)'; then
+  services+=(wecom-worker)
+else
+  "${COMPOSE[@]}" stop wecom-worker
+fi
+"${COMPOSE[@]}" up -d "${services[@]}"
 
 for attempt in $(seq 1 45); do
   if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18082/health/ready', timeout=3)" >/dev/null 2>&1 \
