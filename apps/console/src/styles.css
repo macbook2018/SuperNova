@@ -153,6 +153,7 @@
 @media(max-width:640px){.document-row{grid-template-columns:1fr auto}.document-row .row-actions{grid-column:1/-1}}
 .row-actions .preview-link{width:auto;padding:0 8px;white-space:nowrap;color:#3268b7;font-size:12px}
 
+.sidebar > nav { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
 .billing-tabs { display: flex; gap: 6px; margin: 0 0 18px; border-bottom: 1px solid var(--line, #dce3ec); }
 .billing-tabs button { border: 0; background: transparent; color: #526176; padding: 9px 12px; border-bottom: 2px solid transparent; }
 .billing-tabs button[aria-pressed="true"] { color: #235db8; border-color: #397cf6; font-weight: 650; }
