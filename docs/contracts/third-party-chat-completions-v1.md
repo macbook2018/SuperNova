@@ -152,6 +152,12 @@ WeXTool 当前固定发送 `stream: false`。网关保留原有 OpenAI 兼容流
 
 人格采用 `section_window` 时，每条引用的 `context_passages` 列出实际送入回答模型的文字，顺序与原文一致。`kind` 的取值为 `match`（命中）、`section`（同一小节）和 `neighbor`（相邻片段）。`chunk_id`、`chunk_index` 和从零开始、左闭右开的 `chunk_start` / `chunk_end` 可定位所用文字。`source_spans` 在有结构化原文映射时提供页码、行号等已知位置。人工编辑内容用 `content_origin: "manual"` 标明，并携带已有来源记录。根引用保留命中片段信息和 `document_index_version`，使用已发布的版本化索引时另含 `index_release_id`。普通响应与 SSE 末段使用同一引用格式。
 
+### 1.8 同一会话中的简短追问
+
+启用人格的「结合本次对话补查」后，客户端可把同一登录账号、同一会话的最近消息按时间顺序放入 `messages`。例如，先发送 `{"role":"user","content":"专业版能退货吗？"}`，再把这条与当前的 `{"role":"user","content":"那运费呢？"}` 放在同一请求里。普通回复和流式末段都会提供 `supernova.query_rewrite`，其中 `status` 表明补查结果，`history_turns` 为使用的历史客户问题数，`candidate_count` 为本地补查候选数，`extra_model_calls` 为 0。采用补查时，引用可带 `query_lanes`、`original_query_rank` 和 `followup_query_rank`。
+
+仅发送当前一句时，按原问检索。群聊客户端应将历史客户消息的 `name` 设为发言人原生标识，与本轮的 `sender_profile.wxid` 一致。发言人不明、客户切换或历史预算耗尽时也会回到原问。已完成的普通请求携带相同 `Idempotency-Key` 和请求体重放时，复用此前的响应和用量。
+
 ## 2. 语音转写
 
 ### 2.1 WeXTool 到 SuperNova 的公开接口

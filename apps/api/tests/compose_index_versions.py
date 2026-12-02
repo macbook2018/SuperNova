@@ -17,6 +17,11 @@ SECTION_PARTS = (
     "刻字定制品不适用。" + "已拆封配件将按购买时说明处理。" * 4,
 )
 OTHER_SECTION = "仓储仅限内部盘点。"
+FOLLOWUP_PARENT = "专业版能退货吗？"
+FOLLOWUP_QUERY = "那运费呢？"
+SWITCH_QUERY = "那标准版的运费呢？"
+STANDARD = "那运费呢？标准版退货运费由买家承担。"
+PRO = "专业版退货邮费由商家承担。"
 
 
 class FixtureProvider(BaseHTTPRequestHandler):
@@ -25,26 +30,53 @@ class FixtureProvider(BaseHTTPRequestHandler):
         if self.headers.get("Authorization") != "Bearer compose-fixture":
             return self.send_error(401)
         if self.path == "/v1/embeddings" and payload.get("dimensions") == 1536:
+            if any(FOLLOWUP_PARENT in text for text in payload["input"]):
+                return self.send_error(422, "customer history sent to embedding provider")
             result = {
                 "data": [
-                    {"index": i, "embedding": ([0.0, 1.0] if SECTION_QUERY in text else [1.0, 0.0])
-                     + [0.0] * 1534}
+                    {
+                        "index": i,
+                        "embedding": (
+                            [0.0, 1.0] if SECTION_QUERY in text or PRO in text else [1.0, 0.0]
+                        )
+                        + [0.0] * 1534,
+                    }
                     for i, text in enumerate(payload["input"])
                 ],
                 "usage": {"prompt_tokens": 10},
             }
         elif self.path == "/v1/rerank" and payload.get("model") == "fixture-rerank":
             docs = payload["documents"]
+            if FOLLOWUP_PARENT in payload["query"]:
+                return self.send_error(422, "customer history sent to reranker")
             assert payload["top_n"] == len(docs) and payload["return_documents"] is False
             if payload["query"] == SECTION_QUERY and docs != [SECTION_PARTS[1]]:
                 return self.send_error(422, "expanded evidence sent to reranker")
-            result = {"results": [
-                {"index": i, "relevance_score": 0.9 if "上海仓库" in s or "巴黎" in s else 0.2}
-                for i, s in enumerate(docs)
-            ], "meta": {"tokens": {"input_tokens": 11}}}
+            result = {
+                "results": [
+                    {"index": i, "relevance_score": 0.9 if "上海仓库" in s or "巴黎" in s else 0.2}
+                    for i, s in enumerate(docs)
+                ],
+                "meta": {"tokens": {"input_tokens": 11}},
+            }
         elif self.path == "/v1/chat/completions":
             system = payload["messages"][0]["content"]
-            if payload["messages"][-1]["content"] == SECTION_QUERY:
+            latest = payload["messages"][-1]["content"]
+            if latest in (FOLLOWUP_QUERY, SWITCH_QUERY):
+                last_name = payload["messages"][-1].get("name")
+                has_topic = any(
+                    m["role"] == "user"
+                    and m["content"] == FOLLOWUP_PARENT
+                    and m.get("name") == last_name
+                    for m in payload["messages"][:-1]
+                )
+                selected = PRO if latest == FOLLOWUP_QUERY and has_topic else STANDARD
+                other = STANDARD if selected == PRO else PRO
+                if selected not in system or other in system:
+                    return self.send_error(
+                        422, "answer model did not receive the applicable policy"
+                    )
+            elif latest == SECTION_QUERY:
                 if OTHER_SECTION in system or not all(part in system for part in SECTION_PARTS):
                     return self.send_error(422, "missing or unrelated policy clause")
             elif EVIDENCE not in system:
@@ -494,6 +526,161 @@ def smoke_section_context(client, provider, persona, headers, route):
     exhausted = request(client, "POST", preview, json=question)
     assert exhausted["citations"] == [] and exhausted["context_budget_tokens"] == 0
     print("Published section evidence: chat/SSE received all 3 clauses, rerank only the hit.")
+    smoke_followup(client, provider, persona, headers, route)
+
+
+def smoke_followup(client, provider, persona, headers, route):
+    kb = request(
+        client,
+        "POST",
+        "/knowledge-bases",
+        json={
+            "name": "追问对照",
+            "embedding_source": "byok",
+            "embedding_provider_id": provider["id"],
+            "embedding_model_name": "fixture-1536",
+            "retrieval_top_k": 1,
+            "retrieval_score_threshold": 0.15,
+        },
+    )
+    base = "/knowledge-bases/" + kb["id"]
+    for name, clause in (("standard", STANDARD), ("pro", PRO)):
+        doc = request(
+            client,
+            "POST",
+            base + "/documents/upload",
+            files={"file": (name + ".md", clause.encode(), "text/markdown")},
+        )
+        wait_ready(
+            lambda doc_id=doc["id"]: next(
+                d["status"]
+                for d in request(client, "GET", base + "/documents")
+                if d["id"] == doc_id
+            )
+        )
+    versions = base + "/index-versions"
+    generation = request(client, "GET", versions)["generation"]
+    release = request(
+        client,
+        "POST",
+        versions,
+        json={
+            "request_key": uuid4().hex,
+            "expected_generation": generation,
+            "config": {"parser_version": "structured_v1"},
+        },
+    )
+    path = versions + "/" + release["id"]
+    wait_ready(lambda: request(client, "GET", path)["status"])
+    request(client, "POST", path + "/publish", json={"expected_generation": generation})
+    path = "/personas/" + persona["id"]
+    saved = request(
+        client,
+        "PATCH",
+        path,
+        json={
+            "knowledge_base_ids": [kb["id"]],
+            "model_context_window": 8192,
+            "knowledge_context_tokens": 4096,
+        },
+    )
+    assert saved["knowledge_query_mode"] == "latest_only"
+    history = [
+        {"role": "user", "content": FOLLOWUP_PARENT},
+        {"role": "assistant", "content": "请问还需要了解什么？"},
+    ]
+    data = {"history": history, "query": FOLLOWUP_QUERY}
+    preview = path + "/knowledge-search"
+    raw = request(client, "POST", preview, json=data)
+    assert raw["citations"][0]["snippet"] == STANDARD and "query_rewrite" not in raw
+    request(client, "PATCH", path, json={"knowledge_query_mode": "followup_local_v1"})
+    request(
+        client, "PUT", path + "/knowledge-rerank", json={**route, "knowledge_base_ids": [kb["id"]]}
+    )
+    result = request(client, "POST", preview, json=data)
+    hit = result["citations"][0]
+    assert hit["snippet"] == PRO and hit["followup_query_rank"] == 1, result
+    assert hit["context_passages"][0]["text"] == PRO and hit["index_release_id"] == release["id"]
+    assert (
+        result["query_rewrite"]["status"] == "applied"
+        and FOLLOWUP_PARENT in result["followup_query"]
+    )
+
+    def counts():
+        usage = request(client, "GET", base + "/usage")
+        return usage["embedding_requests"], usage["retrieval_requests"]
+
+    def chat(query, messages, extra_headers=None, *, identity=None, speaker_name=None):
+        return request(
+            client,
+            "POST",
+            "/v1/chat/completions",
+            headers={**headers, **(extra_headers or {})},
+            json={
+                **(identity or {}),
+                "model": persona["slug"],
+                "messages": [
+                    *messages,
+                    {
+                        "role": "user",
+                        "content": query,
+                        **({"name": speaker_name} if speaker_name else {}),
+                    },
+                ],
+            },
+        )
+
+    before = counts()
+    key = {"Idempotency-Key": uuid4().hex}
+    normal = chat(FOLLOWUP_QUERY, history, key)
+    assert normal["supernova"] == {
+        "citations": result["citations"],
+        "query_rewrite": result["query_rewrite"],
+    }
+    assert FOLLOWUP_PARENT not in json.dumps(normal["supernova"], ensure_ascii=False)
+    assert chat(FOLLOWUP_QUERY, history, key) == normal
+    assert counts() == tuple(n + 1 for n in before)
+    stream = client.post(
+        "/v1/chat/completions",
+        headers=headers,
+        json={
+            "model": persona["slug"],
+            "messages": [*history, {"role": "user", "content": FOLLOWUP_QUERY}],
+            "stream": True,
+        },
+    )
+    stream.raise_for_status()
+    frames = [line[6:] for line in stream.text.splitlines() if line.startswith("data: ")]
+    assert frames[-1] == "[DONE]" and json.loads(frames[-2])["supernova"] == normal["supernova"]
+    for query, messages, status in (
+        (SWITCH_QUERY, history, "standalone"),
+        (FOLLOWUP_QUERY, [], "no_history"),
+    ):
+        out = chat(query, messages)["supernova"]
+        assert (
+            out["query_rewrite"]["status"] == status and out["citations"][0]["snippet"] == STANDARD
+        )
+    group = {
+        "account_wxid": "fixture-account-one",
+        "user": "fixture@chatroom",
+        "sender_profile": {"wxid": "buyer-b"},
+    }
+    different = chat(
+        FOLLOWUP_QUERY,
+        [{"role": "user", "content": FOLLOWUP_PARENT, "name": "buyer-a"}],
+        identity=group,
+        speaker_name="buyer-b",
+    )["supernova"]
+    assert different["query_rewrite"]["status"] == "history_boundary"
+    assert different["citations"][0]["snippet"] == STANDARD
+    second = chat(
+        FOLLOWUP_QUERY,
+        [],
+        identity={**group, "account_wxid": "fixture-account-two"},
+        speaker_name="buyer-b",
+    )["supernova"]
+    assert second["query_rewrite"]["status"] == "no_history"
+    print("Follow-up retrieval: published policy, raw fallback, HTTP/SSE and replay usage passed.")
 
 
 if __name__ == "__main__":

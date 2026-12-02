@@ -1,13 +1,27 @@
 from __future__ import annotations
 
 import math
+import re
 import time
 from collections import defaultdict
 from dataclasses import dataclass
 from functools import partial
 from uuid import UUID, uuid4
 
-from sqlalchemy import Uuid, and_, case, func, insert, literal, or_, select, union_all
+from sqlalchemy import (
+    Uuid,
+    and_,
+    case,
+    func,
+    insert,
+    literal,
+    literal_column,
+    or_,
+    select,
+    text,
+    union_all,
+)
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, defer
 
 from app.knowledge import rerank
@@ -33,6 +47,8 @@ from app.knowledge.evidence import (
     matched_context,
     neighbors,
 )
+from app.knowledge.followup import MAX_BASES, FollowupSearch, fuse_followup, subject_family
+from app.knowledge.followup import MODE as FOLLOWUP_MODE
 from app.knowledge.fusion import RRF_K, fuse_spaces, include_fallback
 from app.knowledge.observations import observe_embedding_calls
 from app.models.catalog import KnowledgeBase, Persona, PersonaKnowledgeBase
@@ -588,7 +604,7 @@ def _rank_snapshot(db, tenant_id, persona_id, query, sources, vectors, widen, si
     return fallback, pool, limits, visits
 
 
-def _pool_is_current(db, tenant_id, persona_id, candidates):
+def _pool_is_current(db, tenant_id, persona_id, candidates, before_query=None):
     by_source = defaultdict(dict)
     for hit in candidates:
         release = hit["metadata"].get("index_release_id")
@@ -596,6 +612,8 @@ def _pool_is_current(db, tenant_id, persona_id, candidates):
             hit["chunk_id"]
         ] = hit["content"]
     for (kb_id, release_id), expected in by_source.items():
+        if before_query is not None:
+            before_query()
         chunk, _, scope, _ = _active_chunk_scope(tenant_id, kb_id, release_id, persona_id)
         rows = db.execute(scope.add_columns(chunk.content).where(chunk.id.in_(expected))
                           .with_for_update(read=True, of=(KnowledgeDocument, chunk)))
@@ -639,26 +657,205 @@ def _binding_versions(db, tenant_id, persona_id, kb_ids=None, *, lock=False):
 
 
 def _ranking_current(db, tenant_id, persona_id, scope, bindings, evidence):
-    return (
-        _binding_versions(db, tenant_id, persona_id, scope, lock=True) == bindings
-        and _pool_is_current(db, tenant_id, persona_id, evidence)
+    return _binding_versions(
+        db, tenant_id, persona_id, scope, lock=True
+    ) == bindings and _pool_is_current(db, tenant_id, persona_id, evidence)
+
+
+def _source_contains(source, term):
+    if term[0].isdigit() and not re.search(r"[a-z]", term):
+        parts = re.fullmatch(r"([\d.]+)\s*([^\d\s].*)", term)
+        pattern = re.escape(term)
+        if parts:
+            pattern = re.escape(parts[1]) + r"\s*" + re.escape(parts[2])
+        return source.regexp_match(r"(?<![0-9.])" + pattern + r"(?![0-9])")
+    if term.isascii() and any(c.isalnum() for c in term):
+        # AX-1 must not match AX-10 or AX-1-Pro.
+        return source.regexp_match(
+            r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9]|[-_./+][a-z0-9])"
+        )
+    return func.strpos(source, term) > 0
+
+
+def _scoped_subject(content, heading, filename, term):
+    family = subject_family(term)
+    if not family:
+        return _source_contains(func.concat_ws(" ", filename, heading, content), term)
+
+    # A combined manual title cannot assign its unspecified passages to either edition.
+    def unique_label(label):
+        rest = func.regexp_replace(label, re.escape(term), "", "g")
+        return and_(_source_contains(label, term), ~rest.regexp_match(family))
+
+    return or_(
+        _source_contains(content, term),
+        and_(
+            ~content.regexp_match(family),
+            or_(
+                unique_label(heading),
+                and_(~heading.regexp_match(family), unique_label(filename)),
+            ),
+        ),
     )
 
 
-def _finish_ranking(db, ranked, visits, status=None):
+def _normalized_source(value):
+    return func.lower(func.normalize(func.coalesce(value, ""), literal_column("NFKC")))
+
+
+def _followup_rows(db, tenant_id, persona_id, plan, sources):
+    # One local statement reads only current, bound documents in the ranking snapshot.
+    arms = []
+    for kb, profile in sources:
+        chunk, _, scope, _ = _active_chunk_scope(tenant_id, kb.id, profile.release_id, persona_id)
+        heading = _normalized_source(chunk.metadata_json["index_prefix"].as_string())
+        content = _normalized_source(chunk.content)
+        filename = _normalized_source(KnowledgeDocument.original_filename)
+        body = func.concat_ws(" ", heading, content)
+        score = func.word_similarity(plan.query, func.concat_ws(" ", filename, body))
+
+        arms.append(
+            scope.add_columns(
+                chunk.knowledge_base_id,
+                literal(kb.name).label("knowledge_base_name"),
+                chunk.document_id,
+                chunk.chunk_index,
+                chunk.content,
+                chunk.metadata_json.label("metadata"),
+                literal(profile.release_id, Uuid).label("release_id"),
+                KnowledgeDocument.active_index_version.label("document_index_version"),
+                KnowledgeDocument.original_filename.label("document_name"),
+                KnowledgeDocument.source_url,
+                KnowledgeDocument.source_type,
+                score.label("score"),
+            )
+            .where(
+                *(_scoped_subject(content, heading, filename, s) for s in plan.subjects),
+                or_(*(func.strpos(body, term) > 0 for term in plan.focus)),
+                score >= kb.retrieval_score_threshold,
+            )
+            .order_by(score.desc(), chunk.id)
+            .limit(min(20, kb.retrieval_top_k * 2))
+        )
+    candidates = union_all(*arms).subquery()
+    rows = db.execute(
+        select(candidates).order_by(candidates.c.score.desc(), candidates.c.chunk_id).limit(40)
+    ).mappings()
+    hits = []
+    for row in rows:
+        meta = dict(row["metadata"] or {})
+        if row.release_id is not None:
+            meta["index_release_id"] = str(row.release_id)
+        hits.append(
+            {
+                **row,
+                "metadata": meta,
+                "snippet": row.content[:700],
+                **{k: meta.get(k) for k in ("page_number", "sheet_name", "slide_number")},
+            }
+        )
+    return hits
+
+
+def _timed_followup_read(db, plan, read):
+    """Run optional SQL under the remaining total budget, preserving the original transaction."""
+    started = time.monotonic()
+    try:
+        with db.begin_nested():
+            previous = int(
+                db.scalar(text("SELECT setting FROM pg_settings WHERE name = 'statement_timeout'"))
+            )
+
+            def limit_statement():
+                elapsed = plan.spent_ms + (time.monotonic() - started) * 1000
+                remaining = int(plan.timeout_ms - elapsed)
+                if remaining < 1:
+                    raise TimeoutError
+                timeout = min(previous, remaining) if previous else remaining
+                db.execute(select(func.set_config("statement_timeout", str(timeout), True)))
+
+            limit_statement()
+            result = read(limit_statement)
+            db.execute(select(func.set_config("statement_timeout", str(previous), True)))
+    except TimeoutError:
+        plan.status = "timeout"
+        return None
+    except DBAPIError as exc:
+        if exc.connection_invalidated:
+            raise
+        plan.status = "timeout" if getattr(exc.orig, "sqlstate", None) == "57014" else "unavailable"
+        return None
+    finally:
+        plan.spent_ms += (time.monotonic() - started) * 1000
+    if plan.spent_ms > plan.timeout_ms:
+        plan.status = "timeout"
+        return None
+    return result
+
+
+def _local_followup(db, tenant_id, persona_id, plan, sources):
+    plan.candidate_count = 0
+    if not sources:
+        plan.status = "no_match"
+        return []
+    if len(sources) > MAX_BASES:
+        plan.status = "budget_exceeded"
+        return []
+    hits = _timed_followup_read(
+        db, plan, lambda _: _followup_rows(db, tenant_id, persona_id, plan, sources)
+    )
+    if hits is None:
+        return []
+    plan.candidate_count = len(hits)
+    plan.status = "applied" if hits else "no_match"
+    return hits
+
+
+def _check_followup(db, tenant_id, persona_id, plan, supplemental, before_query):
+    # The final transaction holds the Persona read lock while rechecking the local results.
+    enabled = db.scalar(
+        select(Persona.id).where(
+            Persona.tenant_id == tenant_id,
+            Persona.id == persona_id,
+            Persona.enabled.is_(True),
+            Persona.knowledge_query_mode == FOLLOWUP_MODE,
+            Persona.knowledge_query_history_tokens == plan.history_tokens,
+            Persona.knowledge_query_timeout_ms == plan.timeout_ms,
+        )
+    )
+    if not enabled:
+        return "policy_changed"
+    if not _pool_is_current(db, tenant_id, persona_id, supplemental, before_query):
+        return "source_changed"
+    return "applied"
+
+
+def _finish_ranking(
+    db, ranked, visits, status=None, *, followup=None, supplemental=(), limits=None
+):
+    if status:
+        for hit in ranked:
+            hit["rerank_status"] = status
+    if supplemental:
+        tenant_id, persona_id, plan = followup
+        valid = _timed_followup_read(
+            db, plan, partial(_check_followup, db, tenant_id, persona_id, plan, supplemental)
+        )
+        if valid == "applied":
+            ranked = fuse_followup(ranked, supplemental, limits)
+        else:
+            plan.status, plan.candidate_count = valid or plan.status, 0
     for hit in ranked:
         visits[hit["knowledge_base_id"]].chunk_count += 1
-        if status:
-            hit["rerank_status"] = status
     db.add_all(visits.values())
     return ranked
 
 
-def _cross_kb_hits(db, tenant_id, persona_id, query, kb_ids, revision=None):
+def _cross_kb_hits(db, tenant_id, persona_id, query, kb_ids, revision=None, followup=None):
     vectors = {}
     spent = False
     # Legacy single-KB and multi-KB ranking have different tie and scoring semantics.
-    single = revision is not None and len(kb_ids) == 1
+    single = (revision is not None or followup is not None) and len(kb_ids) == 1
     for _attempt in range(2):
         if revision is not None:
             kb_ids = [row[0] for row in _binding_versions(db, tenant_id, persona_id)]
@@ -682,10 +879,29 @@ def _cross_kb_hits(db, tenant_id, persona_id, query, kb_ids, revision=None):
             if any(profile.space not in vectors for _, profile in sources):
                 continue
             ranked, pool, limits, visits = _rank_snapshot(
-                db, tenant_id, persona_id, query, sources, vectors, revision is not None,
+                db,
+                tenant_id,
+                persona_id,
+                query,
+                sources,
+                vectors,
+                revision is not None,
                 single and len(kb_ids) == 1,
             )
+            supplemental = (
+                _local_followup(db, tenant_id, persona_id, followup, sources) if followup else []
+            )
         evidence = pool + ranked if revision is not None else []
+        if followup and revision is None:
+            evidence = ranked
+        finish = partial(
+            _finish_ranking,
+            db,
+            visits=visits,
+            followup=(tenant_id, persona_id, followup),
+            supplemental=supplemental,
+            limits=limits,
+        )
         scope = {hit["knowledge_base_id"] for hit in pool}
 
         current = partial(
@@ -694,13 +910,13 @@ def _cross_kb_hits(db, tenant_id, persona_id, query, kb_ids, revision=None):
         with db.begin():
             if not current():
                 continue
-            if not pool:
-                return _finish_ranking(db, ranked, visits)
+            if revision is None or not pool:
+                return finish(ranked)
             if spent:
-                return _finish_ranking(db, ranked, visits, "configuration_changed")
+                return finish(ranked, status="configuration_changed")
             route, reason = rerank.authorized_route(db, tenant_id, persona_id, revision, scope)
             if route is None:
-                return _finish_ranking(db, ranked, visits, reason)
+                return finish(ranked, status=reason)
             attempt = rerank.start_attempt(db, tenant_id, persona_id, route, "retrieval", len(pool))
         spent = True
         outcome, _ = rerank.finish_attempt(db, attempt, route, query, [h["content"] for h in pool])
@@ -709,10 +925,10 @@ def _cross_kb_hits(db, tenant_id, persona_id, query, kb_ids, revision=None):
                 continue
             active, reason = rerank.authorized_route(db, tenant_id, persona_id, revision, scope)
             if active != route:
-                return _finish_ranking(db, ranked, visits, reason or "configuration_changed")
+                return finish(ranked, status=reason or "configuration_changed")
             if outcome.scores:
                 ranked = _select_reranked(pool, outcome.scores, limits)
-            return _finish_ranking(db, ranked, visits, outcome.status)
+            return finish(ranked, status=outcome.status)
     raise RuntimeError("knowledge_retrieval_configuration_changed")
 
 
@@ -835,18 +1051,24 @@ def retrieve_persona_context(
     query: str,
     max_context_chars: int = 14000,
     context_token_budget: int | None = None,
+    followup: FollowupSearch | None = None,
 ) -> tuple[str, list[dict]]:
     if context_token_budget is not None and context_token_budget <= MIN_CONTEXT_TOKENS:
+        if followup:
+            followup.status = "budget_exceeded"
         return "", []
     readable = _readable_bases(tenant_id, persona_id)
     knowledge_bases = db.scalars(readable.order_by(KnowledgeBase.id)).all()
     if not knowledge_bases:
+        if followup:
+            followup.status = "no_match"
         return "", []
     policy = db.get(PersonaRerankConfig, (tenant_id, persona_id), populate_existing=True)
-    if len(knowledge_bases) > 1 or policy is not None:
+    if len(knowledge_bases) > 1 or policy is not None or followup:
         candidates = _cross_kb_hits(
             db, tenant_id, persona_id, query, [kb.id for kb in knowledge_bases],
             policy.revision if policy is not None else None,
+            followup=followup,
         )
     else:
         knowledge_base = knowledge_bases[0]

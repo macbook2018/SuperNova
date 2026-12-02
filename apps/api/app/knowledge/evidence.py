@@ -115,7 +115,14 @@ def citation(hit, index):
         for key in ("lexical_method", "bm25_score", "rrf_score"):
             if key in metadata:
                 result[key] = metadata[key]
-    for key in ("rerank_status", "rerank_score", "retrieval_rank"):
+    for key in (
+        "rerank_status",
+        "rerank_score",
+        "retrieval_rank",
+        "query_lanes",
+        "original_query_rank",
+        "followup_query_rank",
+    ):
         if key in hit:
             result[key] = hit[key]
     if "ranking_mode" in hit:
