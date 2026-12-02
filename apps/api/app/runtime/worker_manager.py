@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import structlog
+from docker.errors import NotFound
 from sqlalchemy import func, or_, select
 
 from app.core.config import get_settings
@@ -68,6 +69,11 @@ def claim_command() -> UUID | None:
             command.worker_id = None
             command.lease_expires_at = None
             command.completed_at = now
+            bot = db.get(BotInstance, command.bot_instance_id)
+            if bot is not None:
+                bot.actual_state = "failed"
+                bot.last_error_code = command.error_code
+                _write_event(db, bot, "runtime.error", {"error_code": command.error_code})
             db.commit()
             return None
         command.status = "leased"
@@ -83,11 +89,15 @@ def _issue_runtime_config(db, bot: BotInstance, persona: Persona) -> dict:
 
     settings = get_settings()
     _revoke_credentials(db, bot)
-    credentials = {
-        scope: issue_runtime_token(db, bot, scope)
-        for scope in ("chat.completions", "runtime.heartbeat", "runtime.events")
-    }
-    db.flush()
+    # Persist replacements before atomically publishing their file. The outer
+    # transaction holds a NO KEY UPDATE lock, compatible with the credential
+    # FK check; old tokens remain valid until publication and outer commit.
+    with SessionLocal() as issuer:
+        credentials = {
+            scope: issue_runtime_token(issuer, bot, scope)
+            for scope in ("chat.completions", "runtime.heartbeat", "runtime.events")
+        }
+        issuer.commit()
     return {
         "config": {
             "schema_version": 1,
@@ -168,7 +178,7 @@ def _process(command_id: UUID, provider: DockerRuntimeProvider) -> None:
                 BotInstance.id == command.bot_instance_id,
                 BotInstance.tenant_id == command.tenant_id,
             )
-            .with_for_update()
+            .with_for_update(key_share=True)
         )
         if bot is None:
             command.status = "failed"
@@ -189,7 +199,17 @@ def _process(command_id: UUID, provider: DockerRuntimeProvider) -> None:
                 command.worker_id = None
                 db.commit()
                 return
-            if action == "update_config" and bot.desired_state != "running":
+            already_started = False
+            if action == "start" and bot.runtime_resource_id and bot.actual_state in {
+                "starting", "running"
+            }:
+                try:
+                    already_started = provider.inspect(bot.runtime_resource_id)["running"]
+                except NotFound:
+                    pass
+            if already_started:
+                pass  # A different idempotency key can refer to the same desired state.
+            elif action == "update_config" and bot.desired_state != "running":
                 _revoke_credentials(db, bot)
                 _write_event(db, bot, "runtime.config_updated", {"state": bot.desired_state})
             elif action in {"start", "restart", "update_config"}:
@@ -307,7 +327,7 @@ def _process(command_id: UUID, provider: DockerRuntimeProvider) -> None:
             )
 
 
-def _refresh_due_credentials(provider: DockerRuntimeProvider) -> None:
+def _refresh_due_credentials(provider: DockerRuntimeProvider, *, force: bool = False) -> None:
     now = datetime.now(UTC)
     refresh_before = now + timedelta(seconds=180)
     with SessionLocal() as db:
@@ -326,7 +346,7 @@ def _refresh_due_credentials(provider: DockerRuntimeProvider) -> None:
                     BotInstance.desired_state == "running",
                     BotInstance.actual_state.in_(("running", "starting", "unhealthy")),
                 )
-                .with_for_update(skip_locked=True)
+                .with_for_update(skip_locked=True, key_share=True)
             )
             if bot is None or (
                 bot.actual_state == "unhealthy"
@@ -343,7 +363,7 @@ def _refresh_due_credentials(provider: DockerRuntimeProvider) -> None:
             if expires_at is not None:
                 if expires_at.tzinfo is None:
                     expires_at = expires_at.replace(tzinfo=UTC)
-                if expires_at > refresh_before:
+                if expires_at > refresh_before and not force and bot.actual_state != "unhealthy":
                     continue
             persona = db.scalar(
                 select(Persona).where(
@@ -361,7 +381,13 @@ def _refresh_due_credentials(provider: DockerRuntimeProvider) -> None:
                     bot_instance_id=bot.id,
                     runtime_config=config,
                 )
-                provider.start(resource_id)
+                if bot.actual_state == "unhealthy":
+                    provider.restart(resource_id)
+                    bot.actual_state = "starting"
+                    bot.last_heartbeat_at = None
+                    bot.last_error_code = "runtime_recovery_started"
+                else:
+                    provider.start(resource_id)
                 db.commit()
             except Exception as exc:
                 db.rollback()
@@ -425,7 +451,7 @@ def _enforce_disk_quotas(provider: DockerRuntimeProvider) -> None:
         db.commit()
 
 
-def _mark_heartbeat_timeouts() -> None:
+def _mark_heartbeat_timeouts(provider: DockerRuntimeProvider) -> None:
     settings = get_settings()
     cutoff = datetime.now(UTC) - timedelta(seconds=settings.runtime_heartbeat_timeout_seconds)
     with SessionLocal() as db:
@@ -441,8 +467,19 @@ def _mark_heartbeat_timeouts() -> None:
                 reference_time = reference_time.replace(tzinfo=UTC)
             if reference_time > cutoff:
                 continue
-            bot.actual_state = "unhealthy"
-            bot.last_error_code = "runtime_heartbeat_timeout"
+            if bot.last_error_code == "runtime_recovery_started":
+                # A recovered process had a full heartbeat window. Leave
+                # further restarts to an explicit console command.
+                try:
+                    provider.stop(bot.runtime_resource_id)
+                    bot.last_error_code = "runtime_heartbeat_recovery_exhausted"
+                except Exception:
+                    bot.last_error_code = "runtime_heartbeat_stop_failed"
+                _revoke_credentials(db, bot)
+                bot.actual_state = "failed"
+            else:
+                bot.actual_state = "unhealthy"
+                bot.last_error_code = "runtime_heartbeat_timeout"
             _write_event(
                 db,
                 bot,
@@ -450,7 +487,7 @@ def _mark_heartbeat_timeouts() -> None:
                 {
                     "level": "error",
                     "component": "heartbeat-monitor",
-                    "error_code": "runtime_heartbeat_timeout",
+                    "error_code": bot.last_error_code,
                 },
             )
         db.commit()
@@ -464,8 +501,8 @@ def run_forever() -> None:
     while True:
         now = time.monotonic()
         if now >= next_maintenance:
-            _refresh_due_credentials(provider)
-            _mark_heartbeat_timeouts()
+            _refresh_due_credentials(provider, force=not next_maintenance)
+            _mark_heartbeat_timeouts(provider)
             _enforce_disk_quotas(provider)
             next_maintenance = now + 30.0
         command_id = claim_command()

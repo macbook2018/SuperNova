@@ -135,7 +135,7 @@ Before enabling deployment, verify GitHub Actions can actually allocate hosted r
 
 ### Phase 7 acceptance
 
-The first Phase 7 deployment on Alibaba Cloud runs `python3 ./accept-phase7.py <deployed-sha>` in the staging deployment directory. Dispatch CI on the integrated release branch to repeat the check. The SSH job records sanitized results in the workflow summary. Its deployment step and two-tenant acceptance step report separately. A missing BYOK fixture leaves acceptance incomplete. The runtime signing key is generated once on existing Phase 6 hosts and stored in the mode-600 server environment file.
+Each Phase 7 deployment on Alibaba Cloud runs the deployed Console in two isolated Chrome sessions. The driver exchanges commands privately with `python3 ./accept-phase7.py <deployed-sha> --browser` on the staging host. Dispatch CI on the integrated release branch to repeat the check. The SSH job records sanitized results in the workflow summary. Its deployment step and two-tenant acceptance step report separately. A missing BYOK fixture leaves acceptance incomplete. The runtime signing key is generated once on existing Phase 6 hosts and stored in the mode-600 server environment file.
 
 ## Resource monitoring
 

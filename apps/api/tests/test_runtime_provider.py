@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -39,10 +40,12 @@ class FakeContainers:
         raise NotFound("missing")
 
     def list(self, *, filters):
-        assert filters == {"label": [
-            "com.docker.compose.service=api",
-            "com.docker.compose.project=supernova",
-        ]}
+        assert filters == {
+            "label": [
+                "com.docker.compose.service=api",
+                "com.docker.compose.project=supernova",
+            ]
+        }
         return [self.api]
 
     def create(self, **kwargs):
@@ -127,7 +130,45 @@ def test_docker_provider_writes_credentials_outside_runtime_config(
     assert client.containers.created["pids_limit"] == 128
     assert client.containers.created["volumes"][str(config_dir)]["mode"] == "ro"
     data_dir = tmp_path / tenant_id.hex / bot_id.hex / "data"
-    assert client.containers.created["volumes"][str(data_dir)]["bind"] == "/var/lib/astrbot"
+    args = client.containers.created
+    assert args["volumes"][str(data_dir)] == {"bind": "/var/lib/astrbot", "mode": "ro"}
+    assert args["mem_limit"] == args["memswap_limit"] == "512m"
+    assert args["nano_cpus"] == 1_000_000_000 and args["user"] == "10001:10001"
+    assert args["security_opt"] == ["no-new-privileges:true"] and "ports" not in args
+    assert "size=134217728" in args["tmpfs"]["/tmp"]
+
+
+def test_existing_instance_reconnects_replaced_gateway_then_deletes_only_its_network(
+    tmp_path, monkeypatch
+):
+    client = FakeDockerClient()
+    monkeypatch.setattr(runtime_provider.os, "chown", lambda *args: None)
+    monkeypatch.setattr(runtime_provider.docker, "from_env", lambda **_kwargs: client)
+    digest = "example/astrbot@sha256:" + "a" * 64
+    provider = runtime_provider.DockerRuntimeProvider(image=digest, runtime_root=str(tmp_path))
+    tenant_id, bot_id, other_id = uuid4(), uuid4(), uuid4()
+    name = provider.resource_name(bot_id)
+    labels = {
+        "com.supernova.bot_instance_id": str(bot_id),
+        "com.supernova.tenant_id": str(tenant_id),
+        "com.supernova.managed": "true",
+    }
+    container = Mock(labels=labels, attrs={"Config": {"Image": digest}})
+    network = Mock(attrs={"Labels": labels, "Containers": {}})
+    client.containers.get = Mock(return_value=container)
+    client.networks.get = Mock(return_value=network)
+    assert (
+        provider.provision(tenant_id=tenant_id, bot_instance_id=bot_id, runtime_config={}) == name
+    )
+    network.connect.assert_called_once_with(client.containers.api, aliases=["api"])
+    assert client.containers.created is None
+    other_root = tmp_path / tenant_id.hex / other_id.hex
+    other_root.mkdir()
+    network.attrs["Containers"] = {client.containers.api.id: {"Name": "api"}}
+    provider.delete(name)
+    network.disconnect.assert_called_once_with(client.containers.api.id, force=True)
+    network.remove.assert_called_once()
+    assert other_root.exists() and not (tmp_path / tenant_id.hex / bot_id.hex).exists()
 
 
 def test_directory_size_counts_only_instance_files(tmp_path: Path) -> None:

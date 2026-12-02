@@ -185,7 +185,7 @@ async function loadEvents(bot: Instance) {
     <p v-else-if="!instances.length && !loadError">当前工作空间还没有机器人实例。</p>
     <template v-if="selected">
       <div class="instances" aria-label="选择实例">
-        <button v-for="bot in instances" :key="bot.id" class="choice" :aria-pressed="selectedId === bot.id"
+        <button v-for="bot in instances" :key="bot.id" class="choice" :data-bot-id="bot.id" :aria-pressed="selectedId === bot.id"
           :disabled="busy" @click="selectedId = bot.id; notice = ''">
           <b>{{ bot.name }}</b><small>{{ states[bot.actual_state] }}</small>
         </button>

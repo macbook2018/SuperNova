@@ -79,8 +79,8 @@ def console_app(context, credential_path: Path) -> web.Application:
 async def main() -> None:
     # The standard launcher fetches Dashboard assets even with dashboard disabled.
     # Initialize the same pinned core without a dashboard or outbound downloads.
-    from main import LogBroker, LogManager, check_env, db_helper, logger
     from astrbot.core.core_lifecycle import AstrBotCoreLifecycle
+    from main import LogBroker, LogManager, check_env, db_helper, logger
 
     check_env()
     log_broker = LogBroker()

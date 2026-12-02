@@ -17,7 +17,7 @@ This document is the shared control-plane/runtime contract. Phase 8 may build ag
 - Runtime credentials are bound to tenant_id + bot_instance_id + persona_id + config_version.
 - A runtime process never chooses or overrides tenant_id or persona_id.
 - Runtime containers do not receive a Docker socket, database credentials, provider API keys, or the user's full SuperNova API Key.
-- Runtime conversation/session data is local to the BotInstance volume and must follow the retention policy in the runtime deployment contract. Phase 6 chat-import source files and analysis inputs are never copied into AstrBot.
+- The runtime stores AstrBot conversation/session data under its private tmpfs, which Docker discards when the container stops. Separately, the existing gateway stores the completion and its citations in the billing reservation for idempotent response replay. Phase 6 chat-import source files and analysis inputs are never copied into AstrBot.
 
 ## 2. BotInstance resource
 

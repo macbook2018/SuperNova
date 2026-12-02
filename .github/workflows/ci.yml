@@ -284,23 +284,26 @@ jobs:
     permissions:
       contents: read
     env:
-      STAGING_HOST: ${{ secrets.ALIYUN_STAGING_HOST }}
-      STAGING_USER: ${{ secrets.ALIYUN_STAGING_USER }}
-      STAGING_SSH_PORT: ${{ secrets.ALIYUN_STAGING_SSH_PORT || '22' }}
-      STAGING_SSH_PRIVATE_KEY: ${{ secrets.ALIYUN_STAGING_SSH_PRIVATE_KEY }}
-      STAGING_SSH_KNOWN_HOSTS: ${{ secrets.ALIYUN_STAGING_SSH_KNOWN_HOSTS }}
       STAGING_DEPLOY_PATH: ${{ vars.STAGING_DEPLOY_PATH || '/opt/supernova-staging' }}
       STAGING_API_BASE_URL: ${{ needs.staging-images.outputs.api_origin }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Prepare browser driver before loading deployment credentials
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install browser driver
+        run: |
+          npm install --prefix apps/console --ignore-scripts --no-audit --no-fund
+          command -v google-chrome
+
       - name: Verify deployment target before opening SSH
+        env:
+          STAGING_HOST: ${{ secrets.ALIYUN_STAGING_HOST }}
         run: |
           test -n "$STAGING_HOST"
-          test -n "$STAGING_USER"
-          test -n "$STAGING_SSH_PRIVATE_KEY"
-          test -n "$STAGING_SSH_KNOWN_HOSTS"
           python3 - <<'PY'
           import os
           import socket
@@ -316,7 +319,15 @@ jobs:
           PY
 
       - name: Configure SSH
+        env:
+          STAGING_HOST: ${{ secrets.ALIYUN_STAGING_HOST }}
+          STAGING_USER: ${{ secrets.ALIYUN_STAGING_USER }}
+          STAGING_SSH_PORT: ${{ secrets.ALIYUN_STAGING_SSH_PORT || '22' }}
+          STAGING_SSH_PRIVATE_KEY: ${{ secrets.ALIYUN_STAGING_SSH_PRIVATE_KEY }}
+          STAGING_SSH_KNOWN_HOSTS: ${{ secrets.ALIYUN_STAGING_SSH_KNOWN_HOSTS }}
         run: |
+          test -n "$STAGING_USER" && test -n "$STAGING_SSH_PRIVATE_KEY" && test -n "$STAGING_SSH_KNOWN_HOSTS"
+          printf 'STAGING_HOST=%s\nSTAGING_USER=%s\nSTAGING_SSH_PORT=%s\n' "$STAGING_HOST" "$STAGING_USER" "$STAGING_SSH_PORT" >> "$GITHUB_ENV"
           install -m 700 -d ~/.ssh
           printf '%s\n' "$STAGING_SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
@@ -382,19 +393,15 @@ jobs:
              cd '$STAGING_DEPLOY_PATH'
              ./deploy-staging.sh '$GITHUB_SHA' '$API_DIGEST' '$CONSOLE_DIGEST' '$ASTRBOT_DIGEST'"
 
-      - name: Run two-tenant AstrBot acceptance on the deployed revision
+      - name: Run two-tenant acceptance through the deployed Console
         if: steps.bootstrap.outputs.ready == 'true' && steps.latest.outputs.is_current == 'true'
         shell: bash
         run: |
-          ssh -p "$STAGING_SSH_PORT" "$STAGING_USER@$STAGING_HOST" \
-            "set -eu
-             cd '$STAGING_DEPLOY_PATH'
-             if test -f .phase7-acceptance-attempt && test '$GITHUB_EVENT_NAME' != workflow_dispatch; then
-               echo 'Two-tenant acceptance was previously attempted. Dispatch CI to repeat on this SHA.'
-               exit 0
-             fi
-             printf '%s\n' '$GITHUB_SHA' > .phase7-acceptance-attempt
-             python3 ./accept-phase7.py '$GITHUB_SHA'" | tee -a "$GITHUB_STEP_SUMMARY"
+          CHROME_BIN="$(command -v google-chrome)" node apps/console/scripts/accept-runtime-staging.mjs \
+            ssh -T -p "$STAGING_SSH_PORT" "$STAGING_USER@$STAGING_HOST" \
+              "set -eu
+               cd '$STAGING_DEPLOY_PATH'
+               python3 ./accept-phase7.py '$GITHUB_SHA' --browser" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Report first-time server bootstrap
         if: steps.bootstrap.outputs.ready != 'true'

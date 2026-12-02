@@ -1,4 +1,6 @@
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from uuid import UUID, uuid4
 
 import pytest
@@ -16,6 +18,7 @@ from pydantic import ValidationError
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
+from test_metering_postgres import postgres_session_factory as postgres_db  # noqa: F401
 
 
 @pytest.fixture
@@ -149,7 +152,16 @@ def test_start_command_is_idempotent_and_deduplicated(client: TestClient) -> Non
     assert second.status_code == 202, second.text
     assert third.status_code == 202, third.text
     assert first.json()["command"]["id"] == second.json()["command"]["id"]
-    assert first.json()["command"]["id"] == third.json()["command"]["id"]
+    assert first.json()["command"]["id"] != third.json()["command"]["id"]
+    retry = client.post(
+        f"/bot-instances/{bot['id']}/start", headers=headers(auth, "start-bot-retry")
+    )
+    assert retry.json()["command"]["id"] == third.json()["command"]["id"]
+    unkeyed = client.post(f"/bot-instances/{bot['id']}/start", headers=headers(auth))
+    assert unkeyed.json()["command"]["id"] in {
+        first.json()["command"]["id"],
+        third.json()["command"]["id"],
+    }
     assert first.json()["desired_state"] == "running"
 
 
@@ -188,7 +200,13 @@ def test_command_replay_preserves_newer_intent(client: TestClient) -> None:
     persona = create_persona(client, owner)
     bot = create_bot(client, owner, persona["id"])
     route = f"/bot-instances/{bot['id']}"
+    noop = client.post(route + "/stop", headers=headers(owner, "initial-stop"))
+    assert noop.json()["already_satisfied"]
     first = client.post(route + "/start", headers=headers(owner, "first"))
+    assert (
+        client.post(route + "/stop", headers=headers(owner, "initial-stop")).json()["desired_state"]
+        == "running"
+    )
     client.post(route + "/stop", headers=headers(owner, "next"))
     replay = client.post(route + "/start", headers=headers(owner, "first"))
     assert replay.json()["command"]["id"] == first.json()["command"]["id"]
@@ -236,6 +254,16 @@ def test_runtime_events_validate_ownership_binding_and_deduplicate(
         "duplicate": False,
     }
     assert client.post(url, headers=auth, json=event).json()["duplicate"]
+    rejected = {**event, "event_id": str(uuid4()), "payload": {"error_code": "chat text here"}}
+    assert client.post(url, headers=auth, json=rejected).status_code == 422
+    logs_url = f"/bot-instances/{bot['id']}/logs"
+    log_items = client.get(logs_url, headers=headers(owner)).json()["items"]
+    assert [item["payload"] for item in log_items] == [{"component": "bridge"}]
+    other = register(client, "foreign-log-reader@example.com")
+    assert client.get(logs_url, headers=headers(other)).status_code == 404
+    assert (
+        client.get(f"/bot-instances/{bot['id']}/status", headers=headers(other)).status_code == 404
+    )
     assert client.post(url, headers=auth, json={**event, "payload": {}}).status_code == 409
     # The server is the only source of a channel and its logged-in source account.
     binding = RuntimePlatformBinding(
@@ -269,3 +297,32 @@ def test_runtime_events_validate_ownership_binding_and_deduplicate(
     )
     assert client.delete(f"/bot-instances/{bot['id']}", headers=headers(owner)).status_code == 202
     assert client.post(url, headers=auth, json=event).status_code == 401
+
+
+def test_postgres_lifecycle_key_serialized_across_sibling_bots(request, monkeypatch):
+    sessions = request.getfixturevalue("postgres_db")
+
+    def override_get_db():
+        with sessions() as db:
+            yield db
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, override_get_db)
+    with TestClient(app) as http:
+        owner = register(http, "concurrent-lifecycle@example.com")
+        persona = create_persona(http, owner)
+        bots = [create_bot(http, owner, persona["id"]) for _ in range(2)]
+        barrier = Barrier(2)
+
+        def start(bot):
+            barrier.wait(timeout=10)
+            return http.post(
+                f"/bot-instances/{bot['id']}/start", headers=headers(owner, "tenant-wide-key")
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(start, bots))
+        assert sorted(r.status_code for r in responses) == [202, 409]
+        rejected = next(r for r in responses if r.status_code == 409)
+        assert rejected.json()["detail"]["code"] == "runtime_idempotency_conflict"
+        states = http.get("/bot-instances", headers=headers(owner)).json()
+        assert sorted(bot["desired_state"] for bot in states) == ["running", "stopped"]

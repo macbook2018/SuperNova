@@ -64,6 +64,7 @@ test('tenant console manages an instance and retries the same chat delivery safe
     const key = req.headers()['idempotency-key']
     assert.match(key, /^[a-f0-9-]{36}$/)
     if (path === '/bot-instances/demo/chat') {
+      assert.equal(req.headers()['x-request-id'], key)
       deliveries.push(key)
       runtimeBodies.push(req.postDataJSON())
       if (deliveries.length === 1) return ok({ detail: { message: '连接中断' } }, 503)

@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Header, HTTPException, Query, status
@@ -85,10 +86,10 @@ def _existing_command(
 
 def _enqueue_command(
     db: Session, bot: BotInstance, command: str, idempotency_key: str | None,
-    *, dedupe_pending: bool = True,
+    *, dedupe_pending: bool = True, already_satisfied: bool = False,
 ) -> BotRuntimeCommand:
     key = idempotency_key.strip() if idempotency_key else uuid4().hex
-    if dedupe_pending:
+    if idempotency_key is None and dedupe_pending:
         pending = db.scalar(
             select(BotRuntimeCommand)
             .where(
@@ -109,7 +110,8 @@ def _enqueue_command(
         bot_instance_id=bot.id,
         command=command,
         idempotency_key=key,
-        status="queued",
+        status="succeeded" if already_satisfied else "queued",
+        completed_at=datetime.now(UTC) if already_satisfied else None,
         attempts=0,
         max_attempts=5,
     )
@@ -307,15 +309,21 @@ def _lifecycle_command(
             detail={"code": "bot_deleting", "message": "正在删除的机器人不能执行生命周期命令"},
         )
 
-    if command_name == "start" and bot.actual_state == "running" and bot.desired_state == "running":
-        return _command_response(bot, None, already_satisfied=True)
-    if (
+    satisfied = (
+        command_name == "start" and bot.actual_state == "running" and bot.desired_state == "running"
+    ) or (
         command_name == "stop"
         and bot.actual_state in {"pending", "stopped"}
         and bot.desired_state == "stopped"
-        and not bot.runtime_resource_id
-    ):
-        return _command_response(bot, None, already_satisfied=True)
+    )
+    if satisfied:
+        if idempotency_key is None:
+            return _command_response(bot, None, already_satisfied=True)
+        # Persist even an already-satisfied keyed operation. Its retry must not
+        # change intent after an intervening stop/start request.
+        command = _enqueue_command(db, bot, command_name, idempotency_key, already_satisfied=True)
+        db.commit()
+        return _command_response(bot, command, already_satisfied=True)
 
     previous_desired = bot.desired_state
     bot.desired_state = desired_state

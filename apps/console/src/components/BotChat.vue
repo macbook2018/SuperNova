@@ -26,7 +26,7 @@ async function send() {
   try {
     const response = await apiRequest<ChatReply>(`/bot-instances/${props.botId}/chat`, {
       method: 'POST',
-      headers: { 'Idempotency-Key': pending.key },
+      headers: { 'Idempotency-Key': pending.key, 'X-Request-ID': pending.key },
       body: JSON.stringify({ message: text }),
     })
     if (!response.reply || response.request_id !== pending.key) throw new Error('实例回复与本次请求不匹配')

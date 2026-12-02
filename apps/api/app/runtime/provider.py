@@ -127,7 +127,11 @@ class DockerRuntimeProvider:
             container = self.client.containers.get(name)
             if any(container.labels.get(key) != value for key, value in labels.items()):
                 raise RuntimeError("runtime_resource_label_mismatch")
-            return name
+            if container.attrs.get("Config", {}).get("Image") == self.image:
+                return name
+            # The server has deployed another immutable build of the same
+            # pinned AstrBot version. Recreate only this managed container.
+            container.remove(force=True, v=True)
         except NotFound:
             pass
 
