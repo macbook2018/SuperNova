@@ -3,12 +3,15 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi.responses import PlainTextResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import CurrentPrincipal, DatabaseSession, Principal
 from app.api.platform_admin import record_platform_audit, require_platform_permission
 from app.billing import commercial, finance, payments
+from app.billing.alipay_checkout import get_alipay_provider
+from app.billing.alipay_wire import _form
 from app.billing.money import currency_minor_unit_exponent
 from app.billing.payment_journal import pending_topup_refunds_minor, wallet_balance_minor
 from app.billing.payment_provider import ProviderEvent, simulator_enabled, wallet_mode
@@ -177,6 +180,35 @@ def wechat_notify(request: Request, db: DatabaseSession,
     db.commit()
 
 
+@router.post("/billing/orders/{order_id}/alipay-page")
+def alipay_checkout(order_id: UUID, principal: BillingManager, db: DatabaseSession):
+    provider = get_alipay_provider()
+    order = payments._locked_order(db, principal.tenant.id, order_id)
+    return provider.checkout(order)
+
+
+@router.post("/billing/payments/alipay/notify", response_class=PlainTextResponse)
+def alipay_notify(db: DatabaseSession, raw: Annotated[bytes, Depends(callback_body)]):
+    provider = get_alipay_provider()
+    try:
+        order_id = UUID(hex=_form(raw)["out_trade_no"])
+        # Read the immutable amount first. A valid signature is required before taking any lock.
+        row = db.execute(select(PaymentOrder.tenant_id, PaymentOrder.amount_minor).where(
+            PaymentOrder.id == order_id, PaymentOrder.provider == provider.name,
+        )).one_or_none()
+        if row is None:
+            raise ValueError("unknown payment")
+        event = provider.wire.verify_payment(
+            raw, expected_order_id=order_id, expected_amount_minor=row.amount_minor,
+        )
+    except (KeyError, ValueError, TypeError):
+        raise HTTPException(400, detail="支付宝通知核验失败") from None
+    order = payments._locked_order(db, row.tenant_id, order_id)
+    payments._apply_event(db, order, event, provider)
+    db.commit()
+    return "success"
+
+
 def _policy(db: DatabaseSession, tenant_id: UUID) -> PolicyRead:
     policy = db.get(TenantBillingPolicy, tenant_id)
     currency = policy.currency if policy else "CNY"
@@ -191,6 +223,7 @@ def _policy(db: DatabaseSession, tenant_id: UUID) -> PolicyRead:
         overage_effective_at=policy.overage_effective_at if policy else None,
         overage_collection_available=commercial.overage_collection_available(),
         simulator_enabled=simulator_enabled(),
+        alipay_page_enabled=get_settings().alipay_page_enabled,
         wechat_native_enabled=get_settings().wechat_native_enabled,
         last_subscription_term=commercial.latest_subscription_term(
             db, tenant_id, datetime.now(UTC)

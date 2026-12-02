@@ -93,6 +93,7 @@ export interface Statement {
 }
 export interface PaymentPolicy {
   currency_exponent?: number
+  alipay_page_enabled: boolean
   wechat_native_enabled: boolean
   simulator_enabled: boolean
   last_subscription_term: { id: string; plan_id: string; status: string; current_period_end: string; cancel_at_period_end: boolean } | null

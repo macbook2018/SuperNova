@@ -47,7 +47,7 @@ def _key_pair(private: bytes, public_key) -> None:
         raise ConfigError("merchant key pair mismatch")
 
 
-def alipay_check(env: Mapping[str, str]) -> None:
+def alipay_check(env: Mapping[str, str]) -> AlipayPagePay:
     private = _file(env, "ALIPAY_PRIVATE_KEY_FILE")
     registered = serialization.load_pem_public_key(_file(env, "ALIPAY_APP_PUBLIC_KEY_FILE"))
     _key_pair(private, registered)
@@ -58,7 +58,7 @@ def alipay_check(env: Mapping[str, str]) -> None:
         verifier.public_numbers() == registered.public_numbers()
     ):
         raise ConfigError("expected the Alipay platform verification key")
-    AlipayPagePay(
+    return AlipayPagePay(
         _required(env, "ALIPAY_APP_ID"),
         _required(env, "ALIPAY_SELLER_ID"),
         private,

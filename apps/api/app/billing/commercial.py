@@ -40,7 +40,7 @@ def _error(status: int, code: str, message: str) -> HTTPException:
 def current_subscription_statuses() -> tuple[str, ...]:
     if simulator_enabled():
         return ("active", "trialing", "sandbox")
-    return ("active", "trialing", "wechat_paid")
+    return ("active", "trialing", "wechat_paid", "alipay_paid")
 
 
 def _lock_tenant(db: Session, tenant_id: UUID):
@@ -98,7 +98,8 @@ def quote_subscription(db: Session, tenant_id: UUID, kind: str, plan_id: UUID):
         if last:
             raise _error(409, "subscription_exists", "已有已付套餐，请选择续费或变更套餐")
     elif kind in {"renew", "upgrade", "downgrade"}:
-        if not last or last.status != ("wechat_paid" if wallet_mode() == "live" else "sandbox"):
+        valid = {"wechat_paid", "alipay_paid"} if wallet_mode() == "live" else {"sandbox"}
+        if not last or last.status not in valid:
             raise _error(409, "sandbox_subscription_required", "请先购买当前渠道的套餐")
         previous = db.get(BillingPlan, last.plan_id)
         old_months = 12 if previous.billing_interval == "year" else 1
@@ -136,13 +137,17 @@ def apply_subscription_payment(db: Session, order):
     now = datetime.now(UTC)
     snap = order.pricing_snapshot
     last = latest_subscription_term(db, order.tenant_id, now)
-    paid_status = "wechat_paid" if getattr(order, "provider", "") == "wechat_native" else "sandbox"
+    paid_status = {"wechat_native": "wechat_paid", "alipay_page": "alipay_paid"}.get(
+        getattr(order, "provider", ""), "sandbox"
+    )
     anchor = snap.get("previous_term_id")
     if anchor:
         previous = db.get(TenantSubscription, UUID(anchor))
         stale = (
             previous is None
-            or previous.status != paid_status
+            or previous.status not in (
+                {"sandbox"} if paid_status == "sandbox" else {"wechat_paid", "alipay_paid"}
+            )
             or (last is not None and last.id != previous.id)
         )
     else:
@@ -212,7 +217,7 @@ def cancel_subscription(db: Session, tenant_id: UUID, *, actor_user_id: UUID) ->
 
 def overage_collection_available() -> bool:
     settings = get_settings()
-    if settings.wechat_native_enabled:
+    if settings.wechat_native_enabled or settings.alipay_page_enabled:
         return True
     start = settings.billing_sandbox_overage_effective_at
     return (
@@ -303,7 +308,7 @@ def prepaid_resource_allowed(policy, subscription, entitlement) -> bool:
         and policy.overage_wallet_mode == wallet_mode()
         and (
             subscription.status == "sandbox" and wallet_mode() == "sandbox"
-            or subscription.status in {"wechat_paid", "active", "trialing"}
+            or subscription.status in {"wechat_paid", "alipay_paid", "active", "trialing"}
             and wallet_mode() == "live" and entitlement.resource_code == "ai_points"
         )
         and policy.overage_enabled

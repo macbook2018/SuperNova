@@ -54,7 +54,7 @@ class PaymentProvider(Protocol):
 
 def wallet_mode() -> str:
     settings = get_settings()
-    if settings.wechat_native_enabled or settings.environment.lower() in {"prod", "production"}:
+    if settings.alipay_page_enabled or settings.wechat_native_enabled or settings.environment.lower() in {"prod", "production"}:
         return "live"
     return "sandbox"
 
@@ -62,7 +62,8 @@ def wallet_mode() -> str:
 def simulator_enabled() -> bool:
     settings = get_settings()
     return bool(
-        not settings.wechat_native_enabled
+        not settings.alipay_page_enabled
+        and not settings.wechat_native_enabled
         and settings.payment_simulator_enabled
         and settings.environment.lower() in {"development", "test", "local"}
         and len(settings.payment_simulator_secret) >= 32
@@ -174,8 +175,15 @@ def _simulator() -> SimulatorProvider:
     )
 
 
-def get_payment_provider() -> PaymentProvider:
-    if get_settings().wechat_native_enabled:
+def get_payment_provider(channel: str | None = None) -> PaymentProvider:
+    settings = get_settings()
+    if channel == "alipay_page" or (
+        channel is None and settings.alipay_page_enabled and not settings.wechat_native_enabled
+    ):
+        from app.billing.alipay_checkout import get_alipay_provider
+
+        return get_alipay_provider()
+    if channel == "wechat_native" or (channel is None and settings.wechat_native_enabled):
         from app.billing.wechat_native import get_native_provider
 
         return get_native_provider()

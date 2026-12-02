@@ -19,6 +19,7 @@ class BillingInput(BaseModel):
 
 
 class OrderCreate(BillingInput):
+    channel: Literal["alipay_page", "wechat_native"] | None = None
     kind: Literal["purchase", "renew", "upgrade", "downgrade", "topup"]
     plan_id: UUID | None = None
     amount_minor: PositiveMinor | None = None
@@ -34,6 +35,7 @@ class OrderCreate(BillingInput):
 
 
 class OrderRead(BaseModel):
+    provider: str
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
@@ -88,6 +90,7 @@ class SubscriptionTermRead(BaseModel):
 
 
 class PolicyRead(PolicyUpdate):
+    alipay_page_enabled: bool
     wechat_native_enabled: bool
     simulator_enabled: bool
     last_subscription_term: SubscriptionTermRead | None
