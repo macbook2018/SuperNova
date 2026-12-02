@@ -39,10 +39,12 @@ npm run build --prefix apps/console
 
 实测空库和已应用 `0020_persona_followup` 的库分别升级到 `0023_payment_finance`，Alembic 返回一个 head。升级前放入一笔历史 JPY shadow 交易；升级后仍为原交易的 -73、+73 两条分录，JPY 套餐精度为 0，原售价 2100。升级没有为该租户创建支付订单。
 
+Phase 7 集成提交 `7c041599974f8a29cb2ae89090bea81728b06262` 已同步。合并迁移 `0024_merge_finance_runtime` 的两个父版本分别为 `0023_payment_finance` 和 `0021_merge_bot_runtime`。PostgreSQL 空库、上述两个单头版本均已实际向前升级，当前只有一个 head。Phase 8 合入后再复验。
+
 ## 暂停、恢复及总控交接
 
 1. 暂停新增超额时关闭 `SUPERNOVA_BILLING_SANDBOX_OVERAGE_ENABLED`，使配置在所有 API 副本生效。要暂停整个测试商户，同时关闭 `SUPERNOVA_PAYMENT_SIMULATOR_ENABLED`。保留数据库、支付通知、预留、发票申请及对账历史。
 2. 用租户账单、未决预留、已有渠道流水和最近一份对账报告核对切换边界。记录待查订单、待退金额和 unknown 用量，等待可信结果。恢复时使用相同测试商户标识和部署密钥，查单或重送原签名事件，按原交易日重跑对账。
 3. 如需恢复测试超额，设定新的含时区生效时间 `SUPERNOVA_BILLING_SANDBOX_OVERAGE_EFFECTIVE_AT`，再打开超额开关。复核租户预算与授权资源，验证新请求、旧请求重放及待核对预留。历史 shadow 分录不转应收。操作回退优先关开关，保留账本。
 4. Phase 8 合入集成分支后记录新 SHA、同步本分支、检查单一 head，并在空库及上一阶段版本副本上复跑迁移和订单全流程。共用 staging 由总控按 **7 → 8 → 5D** 串行部署。
-5. 正式渠道由负责人选择。测试商户密钥通过部署密钥配置，真实收款须另行确认商户、价格、生效时间及租户范围。正式渠道验签、主动查单、退款及独立账单通过后，再按授权做小额实单。模拟器仅允许专用本地或测试环境；本次交付的程序没有生产支付驱动。
+5. 正式渠道选用支付宝电脑网站支付和微信 Native。服务器使用部署密钥，渠道参数按商户模式确认。支付宝使用独立沙箱应用联调；正式渠道小额收款、退款及出账后的对账需另行确认商户、价格、生效时间和租户范围。详见[商户参数和离线检查](runbooks/merchant-payment-credentials.md)。
