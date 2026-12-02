@@ -32,7 +32,11 @@ def report(test, **facts):
 
 
 def command(args, stdin=None):
-    result = subprocess.run(args, check=False, input=stdin, text=True, capture_output=True, timeout=120)
+    # The Aliyun host runs this script with its system Python 3.6.8.
+    result = subprocess.run(
+        args, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        encoding="utf-8", timeout=120,
+    )
     check(result.returncode == 0, f"{args[0]} command failed")
     return result.stdout.strip()
 

@@ -107,7 +107,7 @@ jobs:
           bash -n deploy/scripts/bootstrap-staging.sh
           bash -n deploy/scripts/deploy-staging.sh
           bash -n deploy/scripts/rollback-staging.sh
-          python3 -m unittest discover -s deploy/tests -p 'test_staging_image_manifest.py'
+          python3 -m unittest discover -s deploy/tests
           docker compose --project-name supernova-staging -f deploy/docker/compose.staging.yaml config --quiet
 
       - name: Test bootstrap with punctuation in MinIO secret
