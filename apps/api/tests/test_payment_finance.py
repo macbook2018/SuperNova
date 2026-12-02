@@ -63,7 +63,9 @@ def test_detects_balanced_but_incorrect_postings_against_an_independent_statemen
     ).all()
     for posting in postings:
         posting.amount_minor *= -1
-    event = db.scalar(select(SimulatorRecord))
+    event = db.scalars(select(SimulatorRecord).where(
+        SimulatorRecord.order_id == order.id, SimulatorRecord.kind == "payment.succeeded"
+    )).one()
     event.amount_minor = 399
     db.commit()
 

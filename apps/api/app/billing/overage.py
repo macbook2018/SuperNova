@@ -62,9 +62,11 @@ def reserve_resource(*, policy, subscription, entitlement, price, used, held, un
 def reserve_money(db, reservation, subscription, policy, snapshot):
     if not snapshot:
         return
+    # A token tariff includes the platform request. An authorized model-request
+    # tariff similarly includes the generic API request when both are exceeded.
     if reservation.model_source == "platform":
         has_token_tariff = any(
-            row["rate"] != "0" and Decimal(row["rate"]) > 0
+            Decimal(row["rate"]) > 0
             for code, row in snapshot.items()
             if code.endswith("_tokens")
         )
@@ -99,8 +101,6 @@ def reserve_money(db, reservation, subscription, policy, snapshot):
     )
     if hold > available:
         raise _error(402, "wallet_balance_insufficient", "测试钱包可用余额不足")
-    # A token tariff includes the platform request. An authorized model-request
-    # tariff similarly includes the generic API request when both are exceeded.
     reservation.overage_authorized_at = datetime.now(UTC)
     reservation.overage_snapshot = snapshot
     reservation.overage_currency = currency

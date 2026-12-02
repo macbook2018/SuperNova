@@ -232,6 +232,22 @@ def set_overage_policy(
         codes,
     ):
         return policy
+    if enabled:
+        committed = db.execute(
+            select(
+                BillingReservation.subscription_id,
+                func.sum(
+                    BillingReservation.overage_charged_minor + BillingReservation.overage_hold_minor
+                ),
+            )
+            .where(
+                BillingReservation.tenant_id == tenant_id,
+                BillingReservation.period_end > datetime.now(UTC),
+            )
+            .group_by(BillingReservation.subscription_id)
+        )
+        if any(total > budget_minor for _, total in committed):
+            raise _error(409, "overage_cap_below_committed", "新上限低于本期已扣和已预留金额")
     policy.overage_enabled = enabled
     policy.overage_budget_minor = budget_minor
     policy.overage_resource_codes = codes

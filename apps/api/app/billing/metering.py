@@ -94,6 +94,7 @@ def _current_subscription_for_update(
         )
         .order_by(TenantSubscription.created_at.desc())
         .with_for_update(of=TenantSubscription)
+        .execution_options(populate_existing=True)
     ).first()
     return (row[0], row[1]) if row else None
 
@@ -220,12 +221,12 @@ def reserve_gateway_request(
     Unique constraints remain the final race guard. SQLite ignores FOR UPDATE,
     so concurrency guarantees are verified against PostgreSQL in integration CI.
     """
-    now = datetime.now(UTC)
     tenant = db.scalar(
         select(Tenant).where(Tenant.id == tenant_id).with_for_update(key_share=True)
     )
     if tenant is None:
         raise HTTPException(status_code=404, detail="工作空间不存在")
+    now = datetime.now(UTC)
 
     existing = db.scalar(
         select(BillingReservation)
@@ -242,6 +243,7 @@ def reserve_gateway_request(
         select(TenantBillingPolicy)
         .where(TenantBillingPolicy.tenant_id == tenant_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     current = _current_subscription_for_update(db, tenant_id, now)
     legacy_byok = (policy is None or policy.legacy_byok_compatible) and model_source == "byok"
