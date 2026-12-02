@@ -15,6 +15,9 @@ STAGING_REVISION = "0020_persona_followup"
 DRAFT_REVISION = "0012_bot_runtime"
 RUNTIME_HEAD = "0021_merge_bot_runtime"
 CHANNEL_HEAD = "0023_wecom_kf"
+FINANCE_REVISION = "0023_payment_finance"
+FINANCE_HEAD = "0024_merge_finance_runtime"
+PHASE8_HEAD = "0024_merge_phase7_channels"
 
 
 def test_runtime_branches_converge():
@@ -28,6 +31,9 @@ def test_runtime_branches_converge():
         "0012_platform_rbac",
         RUNTIME_HEAD,
         CHANNEL_HEAD,
+        FINANCE_REVISION,
+        FINANCE_HEAD,
+        PHASE8_HEAD,
     } <= ancestors
 
 
@@ -53,7 +59,17 @@ def empty_database():
 
 
 @pytest.mark.parametrize(
-    "previous", (None, STAGING_REVISION, DRAFT_REVISION, RUNTIME_HEAD, CHANNEL_HEAD)
+    "previous",
+    (
+        None,
+        STAGING_REVISION,
+        DRAFT_REVISION,
+        RUNTIME_HEAD,
+        CHANNEL_HEAD,
+        FINANCE_REVISION,
+        FINANCE_HEAD,
+        PHASE8_HEAD,
+    ),
 )
 def test_runtime_upgrade_preserves_existing_data(empty_database, previous):
     engine = create_engine(empty_database)
@@ -78,6 +94,8 @@ def test_runtime_upgrade_preserves_existing_data(empty_database, previous):
                 "bot_instances",
                 "bot_runtime_credentials",
                 "platform_roles",
+                "billing_payment_orders",
+                "billing_invoice_requests",
                 "channel_accounts",
                 "wecom_kf_messages",
             } <= tables

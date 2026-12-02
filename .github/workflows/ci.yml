@@ -10,6 +10,9 @@ on:
 permissions:
   contents: read
 
+env:
+  VITE_BOT_INSTANCES_UI: "false"
+
 jobs:
   console:
     name: Console typecheck and production build
@@ -266,6 +269,7 @@ jobs:
         with:
           context: .
           file: apps/console/Dockerfile
+          build-args: VITE_BOT_INSTANCES_UI=${{ env.VITE_BOT_INSTANCES_UI }}
           push: true
           tags: macbook201808/supernova:console-${{ github.sha }}
           cache-from: type=gha,scope=supernova-console
@@ -402,8 +406,27 @@ jobs:
              cd '$STAGING_DEPLOY_PATH'
              ./deploy-staging.sh '$GITHUB_SHA'"
 
-      - name: Run two-tenant acceptance through the deployed Console
+      - name: Verify deployed billing routes
         if: steps.bootstrap.outputs.ready == 'true' && steps.latest.outputs.is_current == 'true'
+        run: |
+          curl --fail --silent --show-error --max-time 20 "$STAGING_API_BASE_URL/openapi.json" > "$RUNNER_TEMP/staging-openapi.json"
+          python3 - "$RUNNER_TEMP/staging-openapi.json" <<'PYTHON'
+          import json
+          import sys
+          with open(sys.argv[1]) as stream:
+              paths = json.load(stream)["paths"]
+          for path, method in [
+              ("/billing/plans", "get"),
+              ("/billing/orders", "post"),
+              ("/billing/orders/{order_id}/refunds", "post"),
+              ("/admin/billing/payment-reconciliations", "get"),
+          ]:
+              if method not in paths.get(path, {}):
+                  raise SystemExit(f"Missing deployed billing operation: {method} {path}")
+          PYTHON
+
+      - name: Run two-tenant acceptance through the deployed robot instance UI
+        if: env.VITE_BOT_INSTANCES_UI == 'true' && steps.bootstrap.outputs.ready == 'true' && steps.latest.outputs.is_current == 'true'
         shell: bash
         run: |
           CHROME_BIN="$(command -v google-chrome)" node apps/console/scripts/accept-runtime-staging.mjs \

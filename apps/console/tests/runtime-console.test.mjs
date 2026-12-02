@@ -7,7 +7,10 @@ import { createServer } from 'vite'
 test('tenant console manages an instance and retries the same chat delivery safely', async t => {
   const server = await createServer({
     server: { host: '127.0.0.1', port: 0 },
-    define: { 'import.meta.env.VITE_API_BASE_URL': JSON.stringify('/test-api') },
+    define: {
+      'import.meta.env.VITE_API_BASE_URL': JSON.stringify('/test-api'),
+      'import.meta.env.VITE_BOT_INSTANCES_UI': JSON.stringify('true'),
+    },
   })
   await server.listen()
   t.after(() => server.close())

@@ -1,8 +1,4 @@
-"""Idempotent quota reservation, usage rating and shadow-ledger services.
-
-This module deliberately writes shadow accounting only. It never debits a wallet,
-changes a cash balance, or enables real overage collection.
-"""
+"""Idempotent quota metering, shadow ratings and authorized sandbox overage settlement."""
 
 from __future__ import annotations
 
@@ -18,11 +14,13 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.billing.commercial import current_subscription_statuses
 from app.billing.entitlements import (
     _effective_limit,
     _entitlement_map,
     _period_usage,
 )
+from app.billing.overage import reserve_money, reserve_resource, settle_money
 from app.models.billing import (
     BillingAuditEvent,
     BillingLedgerAccount,
@@ -90,12 +88,13 @@ def _current_subscription_for_update(
         .join(BillingPlan, BillingPlan.id == TenantSubscription.plan_id)
         .where(
             TenantSubscription.tenant_id == tenant_id,
-            TenantSubscription.status.in_(("active", "trialing")),
+            TenantSubscription.status.in_(current_subscription_statuses()),
             TenantSubscription.current_period_start <= now,
             TenantSubscription.current_period_end > now,
         )
         .order_by(TenantSubscription.created_at.desc())
         .with_for_update(of=TenantSubscription)
+        .execution_options(populate_existing=True)
     ).first()
     return (row[0], row[1]) if row else None
 
@@ -222,12 +221,12 @@ def reserve_gateway_request(
     Unique constraints remain the final race guard. SQLite ignores FOR UPDATE,
     so concurrency guarantees are verified against PostgreSQL in integration CI.
     """
-    now = datetime.now(UTC)
     tenant = db.scalar(
-        select(Tenant).where(Tenant.id == tenant_id).with_for_update()
+        select(Tenant).where(Tenant.id == tenant_id).with_for_update(key_share=True)
     )
     if tenant is None:
         raise HTTPException(status_code=404, detail="工作空间不存在")
+    now = datetime.now(UTC)
 
     existing = db.scalar(
         select(BillingReservation)
@@ -244,9 +243,10 @@ def reserve_gateway_request(
         select(TenantBillingPolicy)
         .where(TenantBillingPolicy.tenant_id == tenant_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     current = _current_subscription_for_update(db, tenant_id, now)
-    legacy_byok = policy is None and model_source == "byok"
+    legacy_byok = (policy is None or policy.legacy_byok_compatible) and model_source == "byok"
     if current is None and require_active_subscription and not legacy_byok:
         raise HTTPException(
             status_code=403,
@@ -282,6 +282,12 @@ def reserve_gateway_request(
                 }
             )
 
+    _, price = _currency_and_price(
+        db,
+        policy=policy,
+        price_version_id=price_version_id,
+    )
+    overage_resources = {}
     if subscription is not None and plan is not None:
         for resource_code, units in requested.items():
             entitlement = entitlements.get(resource_code)
@@ -299,6 +305,7 @@ def reserve_gateway_request(
                 subscription.current_period_start,
                 subscription.current_period_end,
                 resource_code,
+                sandbox_term=subscription.id if subscription.status == "sandbox" else None,
             )
             held = _held_units(
                 db,
@@ -310,22 +317,11 @@ def reserve_gateway_request(
             )
             limit = _effective_limit(entitlement)
             if used + held + units > limit:
-                raise HTTPException(
-                    status_code=429,
-                    detail={
-                        "code": "quota_exceeded",
-                        "message": (
-                            f"套餐资源额度不足：{resource_code}。"
-                            "请求尚未发送到模型供应商，未产生模型 Token 费用"
-                        ),
-                    },
+                overage_resources[resource_code] = reserve_resource(
+                    policy=policy, subscription=subscription, entitlement=entitlement,
+                    price=price, used=used, held=held, units=units,
                 )
 
-    _, price = _currency_and_price(
-        db,
-        policy=policy,
-        price_version_id=price_version_id,
-    )
     reservation = BillingReservation(
         id=uuid4(),
         tenant_id=tenant_id,
@@ -345,6 +341,7 @@ def reserve_gateway_request(
         state="held",
         expires_at=now + timedelta(minutes=5),
     )
+    reserve_money(db, reservation, subscription, policy, overage_resources)
     db.add(reservation)
     db.flush()
     db.add_all(
@@ -599,12 +596,13 @@ def finalize_gateway_request(
     db.scalar(
         select(Tenant)
         .where(Tenant.id == reservation_ref.tenant_id)
-        .with_for_update()
+        .with_for_update(key_share=True)
     )
     reservation = db.scalar(
         select(BillingReservation)
         .where(BillingReservation.id == reservation_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if reservation is None:
         raise RuntimeError("billing reservation not found")
@@ -613,6 +611,8 @@ def finalize_gateway_request(
     was_unknown = reservation.state == "unknown"
     was_released = reservation.state == "released"
 
+    # Acquire the tenant lock before inserting the usage row and its foreign keys.
+    db.add(usage_record)
     db.flush()
     policy = db.get(TenantBillingPolicy, reservation.tenant_id)
     currency, price = _currency_and_price(
@@ -764,6 +764,7 @@ def finalize_gateway_request(
         if was_released and trusted_usage is None
         else "settled"
     )
+    settle_money(db, reservation, usage_record, trusted_usage, was_released=was_released)
     reservation.settled_at = None if unknown_items else datetime.now(UTC)
     if was_released and trusted_usage is not None:
         db.add(
@@ -1080,7 +1081,7 @@ def settle_unknown_reservation_with_usage(
             detail={"code": "reservation_not_found", "message": "预留记录不存在"},
         )
     db.scalar(
-        select(Tenant).where(Tenant.id == reference.tenant_id).with_for_update()
+        select(Tenant).where(Tenant.id == reference.tenant_id).with_for_update(key_share=True)
     )
     reservation = db.scalar(
         select(BillingReservation)
@@ -1203,6 +1204,7 @@ def release_unknown_reservation(
         item.state = "released"
         item.consumed_units = 0
     reservation.state = "released"
+    reservation.overage_hold_minor = 0
     reservation.settled_at = datetime.now(UTC)
     db.add(
         BillingAuditEvent(

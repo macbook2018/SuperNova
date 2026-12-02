@@ -1,0 +1,71 @@
+{
+  "business_date": "2026-12-02",
+  "channel": "simulator",
+  "database": "postgres",
+  "differences": [],
+  "invoice_request": "8e9918dd-af46-495d-9967-019ac7ab52c6",
+  "order": "7953c8d5-aeea-4e21-bc35-2f60aa71dafa",
+  "payment_event": "sim:payment.succeeded:7953c8d5-aeea-4e21-bc35-2f60aa71dafa",
+  "payment_reference": "sim-pay-7953c8d5aeea4e21bc352f60aa71dafa",
+  "payment_tx": "15dfde00-48a2-4f31-a8ae-20e3a9d3886e",
+  "plan_version": "63867809-c1e1-43df-a236-2227ffe38862",
+  "postings": {
+    "15dfde00-48a2-4f31-a8ae-20e3a9d3886e": [
+      -9900,
+      9900
+    ],
+    "8a02ad39-970e-40c5-bec2-f0bbe29967f4": [
+      -3300,
+      3300
+    ],
+    "afdada30-edec-4510-a363-8baa59a70b3c": [
+      -6600,
+      6600
+    ]
+  },
+  "reconciliation": "32396813-b647-4312-b57c-90388400483a",
+  "refund_txs": [
+    {
+      "refund": "385af8a2-b4cf-4ed8-93eb-e6e4ac99b75c",
+      "tx": "8a02ad39-970e-40c5-bec2-f0bbe29967f4"
+    },
+    {
+      "refund": "9c55ebd2-412c-4231-90d0-e9750f565bd1",
+      "tx": "afdada30-edec-4510-a363-8baa59a70b3c"
+    }
+  ],
+  "refunds": [
+    {
+      "event": "sim:refund.succeeded:385af8a2-b4cf-4ed8-93eb-e6e4ac99b75c",
+      "id": "385af8a2-b4cf-4ed8-93eb-e6e4ac99b75c",
+      "minor": 3300,
+      "reference": "sim-refund-385af8a2b4cf4ed893ebe6e4ac99b75c"
+    },
+    {
+      "event": "sim:refund.succeeded:9c55ebd2-412c-4231-90d0-e9750f565bd1",
+      "id": "9c55ebd2-412c-4231-90d0-e9750f565bd1",
+      "minor": 6600,
+      "reference": "sim-refund-9c55ebd2412c423190d0e9750f565bd1"
+    }
+  ],
+  "subscription": "f0a5e73a-05e4-43e1-bef6-e9781e305646",
+  "totals": {
+    "local_received_minor": 9900,
+    "local_refunded_minor": 9900,
+    "provider_received_minor": 9900,
+    "provider_refunded_minor": 9900
+  },
+  "usage": {
+    "rated_event_ids": [
+      "8d879ffd-96a5-48c3-ab2e-625d2b194620",
+      "4aaeab46-5a1f-4b3e-919b-7c34cf7c7935",
+      "0d4d4146-5d4c-41e7-875e-fe6a6cfc4495"
+    ],
+    "reservation": "4dc61a89-0ecd-4664-8ce9-7cee717134fd",
+    "source": "byok",
+    "token_charge_minor": 0,
+    "total_tokens": 11,
+    "usage_record": "14f2a888-c68d-4e96-a922-bd94ad3732cc"
+  },
+  "wallet_balance_minor": 0
+}

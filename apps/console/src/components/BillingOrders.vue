@@ -1,0 +1,242 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+import { apiRequest, type BillingEntitlements, type BillingPlan, type Tenant } from '../lib/api'
+import { amountLabel, currencyDigits, orderNames, positiveMinor, resourceNames, stateLabel, submitPayment,
+  type OrderKind, type PaymentOrder, type PaymentPolicy, type Statement } from '../lib/billing'
+
+const props = defineProps<{ tenant: Tenant; plans: BillingPlan[]; entitlements: BillingEntitlements | null }>()
+const emit = defineEmits<{ changed: [] }>()
+const owner = computed(() => ['owner', 'admin'].includes(props.tenant.role))
+const kind = ref<OrderKind>('topup')
+const planId = ref('')
+const topup = ref('')
+const busy = ref(false)
+const error = ref('')
+const notice = ref('')
+const statement = ref<Statement | null>(null)
+const policy = ref<PaymentPolicy | null>(null)
+const digits = computed(() => policy.value?.currency_exponent ?? currencyDigits(policy.value?.currency ?? 'CNY'))
+const entryNames: Record<string, string> = {
+  payment: '收款', refund: '退款', overage: '超额扣费', wallet: '余额', subscription: '订阅',
+}
+const enabled = ref(false)
+const budget = ref('')
+const resources = ref<string[]>([])
+const offset = ref(0)
+const limit = 20
+const selectedOrderId = ref('')
+const action = ref<'refund' | 'invoice' | null>(null)
+const refund = ref('')
+const invoiceTitle = ref('')
+const taxId = ref('')
+const confirmCancel = ref(false)
+const current = computed(() => props.entitlements?.subscription)
+const last = computed(() => policy.value?.last_subscription_term)
+const choices = computed<OrderKind[]>(() => {
+  if (!last.value) return ['topup', 'purchase']
+  return last.value.status === 'sandbox' ? ['topup', 'renew', 'upgrade', 'downgrade'] : ['topup']
+})
+const eligiblePlans = computed(() => {
+  const previous = props.plans.find(plan => plan.id === last.value?.plan_id)
+  return props.plans.filter(plan => {
+    if (plan.currency !== policy.value?.currency || plan.subscription_price_minor < 1) return false
+    if (kind.value === 'renew') return plan.id === last.value?.plan_id
+    if (kind.value === 'purchase' || !previous) return true
+    const monthlyPrice = (item: BillingPlan) => item.subscription_price_minor /
+      (10 ** item.currency_exponent * (item.billing_interval === 'year' ? 12 : 1))
+    return kind.value === 'upgrade' ? monthlyPrice(plan) > monthlyPrice(previous) : monthlyPrice(plan) < monthlyPrice(previous)
+  })
+})
+const selectedOrder = computed(() => statement.value?.orders.find(row => row.id === selectedOrderId.value))
+const eligibleResources = computed(() => {
+  const codes = props.entitlements?.resources
+    .filter(row => row.overage_behavior === 'prepaid' && Object.prototype.hasOwnProperty.call(resourceNames, row.resource_code)).map(row => row.resource_code) ?? []
+  return [...new Set([...codes, ...(policy.value?.overage_resource_codes ?? [])])]
+})
+const nextAvailable = computed(() => statement.value &&
+  Math.max(statement.value.orders.length, statement.value.ledger.length) === limit)
+
+async function load(page = offset.value) {
+  const [bill, details] = await Promise.all([
+    apiRequest<Statement>(`/billing/statement?offset=${page}&limit=${limit}`),
+    apiRequest<PaymentPolicy>('/billing/policy'),
+  ])
+  statement.value = bill
+  policy.value = details
+  if (!choices.value.includes(kind.value)) { kind.value = 'topup'; planId.value = '' }
+  enabled.value = details.overage_enabled
+  resources.value = [...details.overage_resource_codes]
+  budget.value = (details.overage_budget_minor / 10 ** digits.value).toFixed(digits.value)
+  offset.value = page
+}
+
+async function perform(callback: () => Promise<void>) {
+  if (busy.value) return
+  busy.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    await callback()
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : '操作失败，请重试。'
+  } finally {
+    busy.value = false
+  }
+}
+function refresh(page = offset.value) {
+  return perform(async () => { await load(page); emit('changed') })
+}
+
+async function createOrder() {
+  if (!policy.value) return
+  const payload = kind.value === 'topup'
+    ? { kind: kind.value, amount_minor: positiveMinor(topup.value, digits.value) }
+    : { kind: kind.value, plan_id: planId.value }
+  const order = await submitPayment<PaymentOrder>(props.tenant.id, '/billing/orders', payload)
+  notice.value = `订单已创建 · ${order.id}`
+  topup.value = ''
+  planId.value = ''
+  await load(0)
+}
+async function queryOrder(id: string) {
+  const order = await apiRequest<PaymentOrder>(`/billing/orders/${id}/query`, { method: 'POST' })
+  notice.value = `查单结果 · ${stateLabel(order.state)}`
+  await load()
+  emit('changed')
+}
+function startAction(id: string, type: 'refund' | 'invoice') {
+  selectedOrderId.value = id
+  action.value = type
+  refund.value = ''
+  invoiceTitle.value = ''
+  taxId.value = ''
+}
+function refundableMinor(order: Statement['orders'][number]) {
+  const pending = order.refunds.reduce((total, item) => total + (item.state === 'pending' ? item.amount_minor : 0), 0)
+  return Math.max(0, order.amount_minor - order.refunded_minor - pending)
+}
+async function submitAction() {
+  const order = selectedOrder.value
+  if (!order) return
+  if (action.value === 'refund') {
+    const minor = positiveMinor(refund.value, order.currency_exponent)
+    if (minor > refundableMinor(order)) throw new Error('金额超过订单可退余额。')
+    await submitPayment(props.tenant.id, `/billing/orders/${order.id}/refunds`, { amount_minor: minor })
+    notice.value = '退款申请已提交。'
+  } else if (action.value === 'invoice') {
+    await apiRequest('/billing/invoices', { method: 'POST', body: JSON.stringify({
+      order_id: order.id, title: invoiceTitle.value.trim(), tax_id: taxId.value.trim() || null,
+    }) })
+    notice.value = '开票申请已提交。'
+  }
+  action.value = null
+  await load()
+  emit('changed')
+}
+
+async function savePolicy() {
+  if (!policy.value) return
+  if (enabled.value && !resources.value.length) throw new Error('请选择允许超额计费的资源。')
+  const payload = {
+    overage_enabled: enabled.value,
+    overage_budget_minor: enabled.value ? positiveMinor(budget.value, digits.value) : 0,
+    overage_resource_codes: enabled.value ? resources.value : [],
+  }
+  await apiRequest('/billing/policy', { method: 'PUT', body: JSON.stringify(payload) })
+  notice.value = '超额授权已更新。'
+  await load()
+}
+async function cancelSubscription() {
+  await apiRequest('/billing/subscription/cancel', { method: 'POST' })
+  confirmCancel.value = false
+  notice.value = '已设置在最后一个已付周期结束时取消订阅。'
+  await load()
+  emit('changed')
+}
+onMounted(() => perform(() => load()))
+</script>
+
+<template>
+  <p v-if="error" class="billing-feedback" role="alert">{{ error }}</p>
+  <p v-if="notice" class="billing-feedback" role="status">{{ notice }}</p>
+  <section class="panel billing-panel">
+    <div class="panel-title"><div><b>账户余额与订阅</b></div><button class="btn secondary small" :disabled="busy" @click="refresh()">刷新</button></div>
+    <div class="usage-mini-grid">
+      <div><small>测试余额</small><b>{{ policy ? amountLabel(policy.balance_minor, policy.currency, digits) : '—' }}</b></div>
+      <div><small>退款处理中</small><b>{{ policy ? amountLabel(policy.pending_refunds_minor, policy.currency, digits) : '—' }}</b></div>
+      <div><small>当前套餐</small><b>{{ current?.plan_name ?? '未订阅' }}</b></div>
+      <div v-if="last"><small>{{ last.cancel_at_period_end ? '计划取消日期' : '已付至' }}</small><b>{{ new Date(last.current_period_end).toLocaleDateString() }}</b></div>
+    </div>
+    <p v-if="policy && !policy.simulator_enabled">当前环境已关闭测试收款。</p>
+    <div v-if="owner && policy?.simulator_enabled && last?.status === 'sandbox' && !last.cancel_at_period_end" class="billing-actions">
+      <button v-if="!confirmCancel" class="btn secondary small" :disabled="busy" @click="confirmCancel = true">到期取消订阅</button>
+      <template v-else><span>最后一个已付周期结束后停止订阅？</span><button class="btn secondary small" :disabled="busy" @click="confirmCancel = false">保留订阅</button><button class="btn primary small" :disabled="busy" @click="perform(cancelSubscription)">确认到期取消</button></template>
+    </div>
+  </section>
+  <section v-if="owner && policy?.simulator_enabled" class="panel billing-panel">
+    <div class="panel-title"><div><b>创建测试订单</b><small>测试资金由支付模拟器确认。</small></div></div>
+    <p v-if="['renew', 'upgrade', 'downgrade'].includes(kind)">此订单预付下一完整周期，当前已付权益持续到期。</p>
+    <form class="billing-form" @submit.prevent="perform(createOrder)">
+      <label>交易类型<select v-model="kind" @change="planId = ''"><option v-for="type in choices" :key="type" :value="type">{{ orderNames[type] }}</option></select></label>
+      <label v-if="kind === 'topup'">充值金额（{{ policy?.currency ?? '—' }}）<input v-model="topup" required inputmode="decimal"></label>
+      <label v-else>套餐版本<select v-model="planId" required><option value="" disabled>请选择套餐</option><option v-for="plan in eligiblePlans" :key="plan.id" :value="plan.id">{{plan.name}} v{{plan.revision}} · {{amountLabel(plan.subscription_price_minor, plan.currency, plan.currency_exponent)}} / {{plan.billing_interval === 'month' ? '月' : '年'}}</option></select></label>
+      <button class="btn primary" :disabled="busy || !policy || !entitlements">创建订单</button>
+    </form>
+  </section>
+  <section class="panel billing-panel">
+    <div class="panel-title"><div><b>订单与发票</b><small>展开订单号可查看原交易和退款凭证。</small></div></div>
+    <div v-if="statement?.orders.length" class="billing-table-wrap"><table class="billing-table">
+      <thead><tr><th>订单</th><th>订单金额</th><th>状态</th><th>操作</th></tr></thead>
+      <tbody><tr v-for="row in statement.orders" :key="row.id">
+        <td>{{ orderNames[row.kind] }}
+          <details><summary>{{ row.id }}</summary><dl>
+            <template v-if="row.provider_reference"><dt>渠道流水号</dt><dd>{{ row.provider_reference }}</dd></template>
+            <template v-if="row.starts_at"><dt>权益生效时间</dt><dd>{{ new Date(row.starts_at).toLocaleString() }}</dd></template>
+            <template v-if="row.paid_at"><dt>付款时间</dt><dd>{{ new Date(row.paid_at).toLocaleString() }}</dd></template>
+            <template v-if="row.payment_tx_id"><dt>原交易</dt><dd>{{ row.payment_tx_id }}</dd></template>
+            <template v-if="row.period_end"><dt>权益到期时间</dt><dd>{{ new Date(row.period_end).toLocaleString() }}</dd></template>
+            <template v-if="row.price_revision"><dt>价格版本</dt><dd>v{{ row.price_revision }}</dd></template>
+            <template v-if="row.subscription_id"><dt>订阅</dt><dd>{{ row.subscription_id }}</dd></template>
+            <template v-for="item in row.refunds" :key="item.id"><dt>退款</dt><dd>{{ item.id }} · {{ stateLabel(item.state) }} · {{ amountLabel(item.amount_minor, row.currency, row.currency_exponent) }}<small v-if="item.provider_reference">渠道流水 {{ item.provider_reference }}</small><small v-if="item.refund_tx_id">冲正交易 {{ item.refund_tx_id }}</small></dd></template>
+            <template v-if="row.invoice"><dt>发票</dt><dd>{{ row.invoice.title }} · {{ stateLabel(row.invoice.status) }}<small>{{ row.invoice.id }}</small><small>申请时 {{ amountLabel(row.invoice.amount_minor, row.currency, row.currency_exponent) }} · 当前净额 {{ amountLabel(row.invoice.current_net_minor, row.currency, row.currency_exponent) }}</small></dd></template>
+          </dl></details>
+        </td>
+        <td>{{ amountLabel(row.amount_minor, row.currency, row.currency_exponent) }}<small v-if="row.refunded_minor">已退 {{ amountLabel(row.refunded_minor, row.currency, row.currency_exponent) }}</small></td>
+        <td>{{ stateLabel(row.state) }}<small v-if="row.benefit_status === 'conflict' && row.state !== 'refunded'">已付款，权益周期冲突，可申请退款。</small></td>
+        <td><div v-if="owner" class="billing-actions">
+          <button class="btn secondary small" :disabled="busy || !policy?.simulator_enabled" @click="perform(() => queryOrder(row.id))">查单</button>
+          <template v-if="['paid','partially_refunded'].includes(row.state)">
+            <button class="btn secondary small" :disabled="busy || !policy?.simulator_enabled || !refundableMinor(row)" @click="startAction(row.id, 'refund')">申请退款</button>
+            <button v-if="!row.invoice" class="btn secondary small" :disabled="busy" @click="startAction(row.id, 'invoice')">申请开票</button>
+          </template></div><span v-else>—</span></td>
+      </tr></tbody>
+    </table></div>
+    <p v-else-if="statement">暂无订单。</p>
+    <form v-if="action && selectedOrder" class="billing-form" @submit.prevent="perform(submitAction)">
+      <label v-if="action === 'refund'">退款金额 · {{ selectedOrder.currency }}<input v-model="refund" inputmode="decimal" required :placeholder="'最多 ' + amountLabel(refundableMinor(selectedOrder), selectedOrder.currency, selectedOrder.currency_exponent)"></label>
+      <template v-else><label>发票抬头<input v-model="invoiceTitle" maxlength="160" required></label><label>税号（选填）<input v-model="taxId" maxlength="64"></label></template>
+      <button class="btn primary" :disabled="busy">{{ action === 'refund' ? '提交退款' : '提交开票' }} · {{ selectedOrder.id.slice(0, 8) }}</button>
+      <button type="button" class="btn secondary" @click="action = null">取消</button>
+    </form>
+  </section>
+  <section class="panel billing-panel">
+    <div class="panel-title"><div><b>测试账本分录</b></div></div>
+    <div v-if="statement?.ledger.length" class="billing-table-wrap"><table class="billing-table"><thead><tr><th>时间</th><th>交易 / 关联记录</th><th>科目与金额</th></tr></thead>
+      <tbody><tr v-for="item in statement.ledger" :key="item.id"><td>{{ new Date(item.created_at).toLocaleString() }}</td><td>{{ entryNames[item.kind] ?? item.kind }}<small>{{ item.id }}</small><small v-if="item.reference_id">关联 {{ item.reference_id }}</small><details v-if="item.details && Object.keys(item.details).length"><summary>凭证明细</summary><pre>{{ JSON.stringify(item.details, null, 2) }}</pre></details></td>
+      <td><small v-for="(entry, index) in item.postings" :key="index">{{ entryNames[entry.account_kind] ?? entry.account_kind }} · {{ amountLabel(entry.amount_minor, item.currency, item.currency_exponent) }}</small></td></tr></tbody>
+    </table></div>
+    <p v-else-if="statement">暂无交易分录。</p>
+    <div v-if="offset || nextAvailable" class="billing-actions"><button class="btn secondary small" :disabled="busy || !offset" @click="refresh(offset - limit)">上一页</button><span>订单与账本 · 第 {{ 1 + offset / limit }} 页</span><button class="btn secondary small" :disabled="busy || !nextAvailable" @click="refresh(offset + limit)">下一页</button></div>
+  </section>
+  <section v-if="policy" class="panel billing-panel">
+    <div class="panel-title"><div><b>超额消费授权</b><small>{{ policy.overage_collection_available ? '仅从账户余额支付已授权资源的超额用量。' : '当前环境已暂停超额扣费。' }}</small></div></div>
+    <p>{{ policy.overage_enabled ? '已授权' : '未授权' }} · 周期上限 {{ amountLabel(policy.overage_budget_minor, policy.currency, digits) }}<span v-if="policy.overage_effective_at"> · 生效于 {{ new Date(policy.overage_effective_at).toLocaleString() }}</span></p>
+    <form v-if="owner" class="billing-form" @submit.prevent="perform(savePolicy)">
+      <label class="billing-check"><input v-model="enabled" type="checkbox" :disabled="!policy.overage_collection_available && !policy.overage_enabled">允许超额扣费</label>
+      <template v-if="enabled"><label>本周期消费上限（{{ policy.currency }}）<input v-model="budget" required inputmode="decimal"></label>
+        <label v-for="resource in eligibleResources" :key="resource" class="billing-check"><input v-model="resources" type="checkbox" :value="resource">{{ resourceNames[resource] ?? resource }}</label>
+        <span v-if="!eligibleResources.length">当前套餐没有可授权的超额资源。</span></template>
+      <button class="btn secondary" :disabled="busy">保存授权</button>
+    </form>
+  </section>
+</template>

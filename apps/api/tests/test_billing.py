@@ -595,3 +595,33 @@ def test_billing_ledger_query_does_not_apply_distinct_to_json_metadata(
     assert response.status_code == 200, response.text
     assert len(response.json()) == 1
     assert response.json()[0]["reference_id"] == "regression-test"
+
+
+def test_plan_sale_window_and_currency_precision(client: TestClient) -> None:
+    admin = register(client)
+    day = timedelta(days=1)
+    now = datetime.now(UTC)
+    plan = {
+        "code": "yen", "name": "测试月费", "currency": "JPY", "billing_interval": "month",
+        "revision": 1, "status": "active", "subscription_price_minor": 1500,
+        "entitlements": [{
+            "resource_code": "api_requests", "unit": "requests", "included_units": 1,
+            "overage_rate_minor_per_unit": 0,
+        }],
+        "effective_from": (now - day).isoformat(), "effective_until": (now + day).isoformat(),
+    }
+
+    def publish(**changes):
+        return client.post("/admin/billing/plans", headers=headers(admin), json=plan | changes)
+
+    assert publish(currency_exponent=2).status_code == 422
+    assert publish(effective_until=(now - 2 * day).isoformat()).status_code == 422
+    current = publish()
+    assert current.status_code == 201, current.text
+    assert current.json()["currency_exponent"] == 0
+    assert publish(revision=2, effective_from=(now + 2 * day).isoformat(),
+                   effective_until=None).status_code == 201
+    assert publish(revision=3, effective_from=(now - 2 * day).isoformat(),
+                   effective_until=(now - day).isoformat()).status_code == 201
+    listed = client.get("/billing/plans", headers=headers(admin)).json()
+    assert [item["id"] for item in listed] == [current.json()["id"]]

@@ -492,8 +492,6 @@ def _record_usage(
         latency_ms=max(0, latency_ms),
         error_code=error_code,
     )
-    db.add(record)
-    db.flush()
     if principal.direct_event_key and principal.channel:
         finish_channel_chat(
             db, principal.channel, principal.direct_event_key, status_value, error_code
@@ -509,6 +507,7 @@ def _record_usage(
             response_json=response_json,
         )
     else:
+        db.add(record)
         db.commit()
 
 
@@ -547,8 +546,6 @@ def _record_audio_transcription_usage(
         latency_ms=max(0, latency_ms),
         error_code=error_code,
     )
-    db.add(record)
-    db.flush()
     finalize_gateway_request(
         db,
         reservation_id=reservation_id,

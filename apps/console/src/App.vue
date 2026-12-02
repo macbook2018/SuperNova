@@ -6,6 +6,10 @@ import KnowledgeLexicalIndex from './components/KnowledgeLexicalIndex.vue'
 import KnowledgeChunkPreview from './components/KnowledgeChunkPreview.vue'
 import ChannelAccountsView from './components/ChannelAccountsView.vue'
 import ChatImportsView from './components/ChatImportsView.vue'
+import BillingOrders from './components/BillingOrders.vue'
+import BillingPlanCatalog from './components/BillingPlanCatalog.vue'
+import BillingPlanPublisher from './components/BillingPlanPublisher.vue'
+import PaymentReconciliation from './components/PaymentReconciliation.vue'
 import BotInstancesView from './components/BotInstancesView.vue'
 import PlatformAdminView from './components/PlatformAdminView.vue'
 import PlatformAccessView from './components/PlatformAccessView.vue'
@@ -44,10 +48,11 @@ import {
   type UsageSummary,
 } from './lib/api'
 
-type Page = 'overview' | 'personas' | 'bots' | 'providers' | 'knowledge' | 'knowledgeDetail' | 'chatImports' | 'channels' | 'api' | 'billing' | 'usage' | 'settings' | 'platformAdmin' | 'platformAccess'
+type Page = 'overview' | 'personas' | 'bots' | 'providers' | 'knowledge' | 'knowledgeDetail' | 'chatImports' | 'channels' | 'api' | 'billing' | 'usage' | 'settings' | 'planAdmin' | 'paymentReconciliation' | 'platformAdmin' | 'platformAccess'
 type PersonaView = Persona & { color: string }
 type KnowledgeBaseView = KnowledgeBase & { color: string; docs: KnowledgeDocument[] }
 
+const botInstancesVisible = import.meta.env.VITE_BOT_INSTANCES_UI === 'true'
 const page = ref<Page>('overview')
 const mobileOpen = ref(false)
 const query = ref('')
@@ -72,7 +77,9 @@ const titles: Record<Page, string> = {
   chatImports: '聊天文本分析',
   channels: '微信渠道',
   api: 'API 接口',
-  billing: '套餐与额度',
+  billing: '套餐与账单',
+  planAdmin: '套餐管理',
+  paymentReconciliation: '支付对账',
   usage: '用量与账单',
   settings: '账户设置',
   platformAdmin: '平台模型管理',
@@ -88,7 +95,9 @@ const descriptions: Record<Page, string> = {
   channels: '绑定接收消息的账号，查看回复状态和失败原因。',
   chatImports: '导入历史聊天文本，提炼人格表达风格与业务知识；不保存聊天记录。',
   api: '使用一个用户级 API Key，通过 OpenAI 兼容接口调用多个独立人格。',
-  billing: '查看当前订阅、实时额度预留、影子计价和账本记录；当前不会产生真实扣款。',
+  billing: '管理订阅、余额和发票，核对订单与用量。',
+  planAdmin: '发布套餐价格和每个订阅周期的资源额度。',
+  paymentReconciliation: '按 UTC 交易日核对渠道记录和平台账本。',
   usage: '查看真实模型调用次数、输入输出 Token、响应时间和未计量请求。',
   settings: '查看账户资料与安全设置。',
   platformAdmin: '管理平台统一对话模型、Embedding 模型、供应商凭据引用和模型价格。',
@@ -100,7 +109,7 @@ const nav = [
     items: [
       { key: 'overview' as Page, label: '工作台总览', icon: LayoutDashboard },
       { key: 'personas' as Page, label: '人格管理', icon: Bot },
-      { key: 'bots' as Page, label: '机器人实例', icon: Cpu },
+      ...(botInstancesVisible ? [{ key: 'bots' as Page, label: '机器人实例', icon: Cpu }] : []),
       { key: 'knowledge' as Page, label: '知识库', icon: Database },
       { key: 'channels' as Page, label: '微信渠道', icon: MessageSquare },
       { key: 'chatImports' as Page, label: '聊天文本分析', icon: MessageSquare },
@@ -114,7 +123,7 @@ const nav = [
     label: '开发者',
     items: [
       { key: 'api' as Page, label: 'API 接口', icon: KeyRound },
-      { key: 'billing' as Page, label: '套餐与额度', icon: Wallet },
+      { key: 'billing' as Page, label: '套餐与账单', icon: Wallet },
       { key: 'usage' as Page, label: '用量记录', icon: Activity },
     ],
   },
@@ -122,11 +131,15 @@ const nav = [
     label: '平台管理',
     items: [
       { key: 'platformAdmin' as Page, label: '平台模型管理', icon: Settings2 },
+      { key: 'planAdmin' as Page, label: '套餐管理', icon: Wallet },
+      { key: 'paymentReconciliation' as Page, label: '支付对账', icon: Wallet },
       { key: 'platformAccess' as Page, label: '平台权限管理', icon: ShieldCheck },
     ],
   },
 ]
 const activeNav = computed(() => page.value === 'knowledgeDetail' ? 'knowledge' : page.value)
+const platformBillingRead = ref(false)
+const platformBillingManage = ref(false)
 const platformRbacAccess = ref(false)
 const platformRbacManage = ref(false)
 const platformAuditRead = ref(false)
@@ -138,6 +151,8 @@ const platformOperationsRead = ref(false)
 const visibleNav = computed(() => nav.map(group => ({
   ...group,
   items: group.items.filter(item => {
+    if (item.key === 'planAdmin') return platformBillingManage.value
+    if (item.key === 'paymentReconciliation') return platformBillingRead.value
     if (item.key === 'platformAdmin') return platformAdminAccess.value
     if (item.key === 'platformAccess') return platformRbacAccess.value
     return true
@@ -148,11 +163,16 @@ const personas = ref<PersonaView[]>([])
 const providers = ref<ModelProvider[]>([])
 const platformModels = ref<PlatformModel[]>([])
 const embeddingModels = ref<PlatformEmbeddingModel[]>([])
+const billingView = ref<'plans' | 'orders' | 'usage'>('plans')
 const billingPlans = ref<BillingPlan[]>([])
+const plansLoading = ref(false)
+const plansError = ref('')
+let planRequest = 0
 const billingEntitlements = ref<BillingEntitlements | null>(null)
 const billingUsage = ref<BillingShadowUsageSummary | null>(null)
 const billingLedger = ref<BillingLedgerTransaction[]>([])
 const billingLoading = ref(false)
+let billingRequest = 0
 const kbs = ref<KnowledgeBaseView[]>([])
 const knowledgeDocuments = ref<KnowledgeDocument[]>([])
 const knowledgeUsage = ref<KnowledgeUsageSummary | null>(null)
@@ -275,6 +295,10 @@ async function loadPlatformAdminAccess() {
     const access = await request<{ permissions: string[] }>('/admin/platform/access')
     platformAdminAccess.value = access.permissions.includes('platform.models.read')
       || access.permissions.includes('platform.models.manage')
+    platformBillingRead.value = access.permissions.includes('platform.billing.read')
+    platformBillingManage.value = access.permissions.includes('platform.billing.manage')
+    if (!platformBillingManage.value && page.value === 'planAdmin') page.value = 'overview'
+    if (!platformBillingRead.value && page.value === 'paymentReconciliation') page.value = 'overview'
     platformRbacManage.value = access.permissions.includes('platform.rbac.manage')
     platformAuditRead.value = access.permissions.includes('platform.audit.read')
     platformUsersRead.value = access.permissions.includes('platform.users.read')
@@ -289,6 +313,8 @@ async function loadPlatformAdminAccess() {
     if (!platformRbacAccess.value && page.value === 'platformAccess') page.value = 'overview'
   } catch {
     platformAdminAccess.value = false
+    platformBillingRead.value = false
+    platformBillingManage.value = false
     platformRbacAccess.value = false
     platformRbacManage.value = false
     platformAuditRead.value = false
@@ -297,7 +323,7 @@ async function loadPlatformAdminAccess() {
     platformTenantsManage.value = false
     platformAnalyticsRead.value = false
     platformOperationsRead.value = false
-    if (page.value === 'platformAdmin' || page.value === 'platformAccess') page.value = 'overview'
+    if (page.value === 'platformAdmin' || page.value === 'platformAccess' || page.value === 'planAdmin' || page.value === 'paymentReconciliation') page.value = 'overview'
   }
 }
 
@@ -326,24 +352,41 @@ async function loadKnowledgeDetail(showError = false) {
     if (serial === detailRequest) knowledgeLoading.value = false
   }
 }
+async function loadPlanCatalog() {
+  if (!authenticated.value) return
+  const serial = ++planRequest
+  plansLoading.value = true
+  plansError.value = ''
+  try {
+    const plans = await request<BillingPlan[]>('/billing/plans')
+    if (serial === planRequest) billingPlans.value = plans
+  } catch (error) {
+    if (serial !== planRequest) return
+    billingPlans.value = []
+    plansError.value = error instanceof Error ? error.message : '读取套餐失败'
+  } finally {
+    if (serial === planRequest) plansLoading.value = false
+  }
+}
 async function loadBilling(showError = false) {
   if (!authenticated.value) return
+  const requestId = ++billingRequest
   billingLoading.value = true
   try {
-    const [plans, entitlements, usage, ledger] = await Promise.all([
-      request<BillingPlan[]>('/billing/plans'),
+    const [entitlements, usage, ledger] = await Promise.all([
       request<BillingEntitlements>('/billing/entitlements'),
       request<BillingShadowUsageSummary>('/billing/usage'),
       request<BillingLedgerTransaction[]>('/billing/ledger?limit=10'),
+      loadPlanCatalog(),
     ])
-    billingPlans.value = plans
+    if (requestId !== billingRequest) return
     billingEntitlements.value = entitlements
     billingUsage.value = usage
     billingLedger.value = ledger
   } catch (error) {
-    if (showError) notify(error instanceof Error ? error.message : '读取套餐权益失败')
+    if (showError && requestId === billingRequest) notify(error instanceof Error ? error.message : '读取套餐权益失败')
   } finally {
-    billingLoading.value = false
+    if (requestId === billingRequest) billingLoading.value = false
   }
 }
 const apiRequestQuota = computed(() =>
@@ -432,6 +475,18 @@ async function logout() {
   currentUser.value = null
   currentTenant.value = null
   platformAdminAccess.value = false
+  platformBillingRead.value = false
+  platformBillingManage.value = false
+  billingRequest++
+  billingLoading.value = false
+  planRequest++
+  plansLoading.value = false
+  plansError.value = ''
+  billingPlans.value = []
+  billingEntitlements.value = null
+  billingUsage.value = null
+  billingLedger.value = []
+  billingView.value = 'plans'
   platformRbacAccess.value = false
   platformRbacManage.value = false
   platformAuditRead.value = false
@@ -453,6 +508,7 @@ function go(next: Page) {
   query.value = ''
   if (next === 'usage' || next === 'overview') void loadUsage()
   if (next === 'billing') void loadBilling()
+  if (next === 'planAdmin' && platformBillingManage.value) void loadPlanCatalog()
 }
 
 const personaModal = ref(false)
@@ -1013,7 +1069,7 @@ async function revokeKey(key: ApiKey) {
     <template v-else-if="page==='knowledgeDetail'"><button class="btn secondary" @click="go('knowledge')">返回知识库</button><button class="btn secondary" @click="importKnowledgeUrl" :disabled="knowledgeBusy">导入网页</button><button class="btn primary" @click="upload" :disabled="knowledgeBusy"><Upload :size="16"/>上传文档</button></template>
     <button v-else-if="page==='api'" class="btn primary" @click="keyModal=true"><Plus :size="16"/>创建 API Key</button>
     <button v-else-if="page==='usage'" class="btn secondary" disabled><Download :size="16"/>暂无可导出数据</button>
-    <button v-else-if="page==='billing'" class="btn secondary" @click="loadBilling(true)" :disabled="billingLoading"><Activity :size="16"/>刷新权益</button>
+    <button v-else-if="page==='billing' && billingView==='usage'" class="btn secondary" @click="loadBilling(true)" :disabled="billingLoading"><Activity :size="16"/>刷新权益</button>
    </div></div>
 
    <template v-if="page==='overview'">
@@ -1036,7 +1092,7 @@ async function revokeKey(key: ApiKey) {
     <div class="info"><AlertCircle :size="17"/><div><b>关于人格调用</b><small>所有人格共用当前用户的 API Key。第三方请求时，将人格调用标识填写在 model 字段中，例如 customer-support。</small></div></div>
    </template>
 
-   <BotInstancesView v-else-if="page==='bots' && currentTenant" :key="currentTenant.id" :personas="personas" @manage-personas="go('personas')" />
+   <BotInstancesView v-else-if="botInstancesVisible && page==='bots' && currentTenant" :key="currentTenant.id" :personas="personas" @manage-personas="go('personas')" />
 
    <template v-else-if="page==='providers'">
     <section class="metric-strip"><div><small>供应商总数</small><b>{{providers.length}}</b></div><div><small>已启用</small><b class="green-text">{{providers.filter(p=>p.enabled).length}}</b></div><div><small>已保存密钥</small><b>{{providers.filter(p=>p.has_api_key).length}}</b></div><div><small>凭据安全</small><b class="small-metric">服务端加密</b></div></section>
@@ -1052,6 +1108,12 @@ async function revokeKey(key: ApiKey) {
     <div class="info"><ShieldCheck :size="17"/><div><b>BYOK 凭据安全</b><small>此处 API Key 使用 Fernet 加密后存入当前工作空间。平台统一模型由平台管理员在「平台模型管理」中单独配置，两类密钥互不共享。</small></div></div>
    </template>
 
+   <template v-else-if="page==='planAdmin' && platformBillingManage">
+    <BillingPlanPublisher @published="loadPlanCatalog()" />
+    <BillingPlanCatalog :plans="billingPlans" :loading="plansLoading" :error="plansError" @refresh="loadPlanCatalog()" />
+   </template>
+
+   <PaymentReconciliation v-else-if="page==='paymentReconciliation' && platformBillingRead" :can-manage="platformBillingManage" />
    <PlatformAdminView v-else-if="page==='platformAdmin'" />
    <PlatformAccessView v-else-if="page==='platformAccess'" :can-manage="platformRbacManage" :can-audit="platformAuditRead" :can-read-users="platformUsersRead" :can-read-tenants="platformTenantsRead" :can-manage-tenants="platformTenantsManage" :can-read-analytics="platformAnalyticsRead" :can-read-operations="platformOperationsRead" />
 
@@ -1151,31 +1213,41 @@ async function revokeKey(key: ApiKey) {
       </div>
       <div v-else class="empty"><KeyRound :size="28"/><b>还没有 API Key</b><small>创建一个用户级密钥，可调用当前工作空间中已启用且配置好模型供应商的人格。</small><button class="btn primary" @click="keyModal=true"><Plus :size="15"/>创建 API Key</button></div>
      </article>
-     <article class="panel"><div class="panel-title"><div><b>接口连接信息</b><small>兼容 OpenAI Chat Completions API。</small></div><label class="running">已开放</label></div><div class="endpoint"><div><small>Base URL</small><code>{{baseUrl}}</code></div><button @click="copy(baseUrl,'Base URL 已复制')"><Copy :size="15"/></button></div><div class="endpoint"><div><small>模型列表</small><code>GET /models</code></div><button @click="copy('/models')"><Copy :size="15"/></button></div><div class="endpoint"><div><small>对话补全</small><code>POST /chat/completions</code></div><button @click="copy('/chat/completions')"><Copy :size="15"/></button></div><div class="endpoint"><div><small>认证方式</small><code>Authorization: Bearer YOUR_USER_API_KEY</code></div><button @click="copy('Authorization: Bearer YOUR_USER_API_KEY')"><Copy :size="15"/></button></div><p class="warning"><AlertCircle :size="14"/>当前支持标准消息对话与 SSE 流式响应。Token 按供应商返回的 usage 记录；尚未配置套餐价格和余额扣费。</p></article>
+     <article class="panel"><div class="panel-title"><div><b>接口连接信息</b><small>兼容 OpenAI Chat Completions API。</small></div><label class="running">已开放</label></div><div class="endpoint"><div><small>Base URL</small><code>{{baseUrl}}</code></div><button @click="copy(baseUrl,'Base URL 已复制')"><Copy :size="15"/></button></div><div class="endpoint"><div><small>模型列表</small><code>GET /models</code></div><button @click="copy('/models')"><Copy :size="15"/></button></div><div class="endpoint"><div><small>对话补全</small><code>POST /chat/completions</code></div><button @click="copy('/chat/completions')"><Copy :size="15"/></button></div><div class="endpoint"><div><small>认证方式</small><code>Authorization: Bearer YOUR_USER_API_KEY</code></div><button @click="copy('Authorization: Bearer YOUR_USER_API_KEY')"><Copy :size="15"/></button></div><p class="warning"><AlertCircle :size="14"/>当前支持标准消息对话与 SSE 流式响应。Token 按供应商返回的 usage 记录；套餐和余额请到「套餐与账单」查看。</p></article>
      <article class="panel"><div class="panel-title"><div><b>调用示例</b><small>Model 填写人格调用标识，不是供应商模型名称。</small></div><a @click="copy(example,'示例代码已复制')"><Copy :size="14"/>复制代码</a></div><pre>{{example}}</pre></article>
     </div><aside class="api-side"><article class="panel"><div class="panel-title"><div><b>已启用的人格</b><small>使用同一把用户级 API Key 调用</small></div></div><div v-for="persona in personas.filter(p=>p.enabled)" :key="persona.id" class="model-row"><span class="persona-icon" :class="persona.color"><Bot :size="15"/></span><div><b>{{persona.name}}</b><small>{{persona.slug}}</small></div><i></i></div><div v-if="!personas.some(p=>p.enabled)" class="empty"><small>暂无已启用的人格</small></div><a @click="go('personas')">管理人格 →</a></article><article class="panel tips"><LifeBuoy :size="18"/><b>密钥安全提示</b><ul><li>不要将 API Key 提交到代码仓库。</li><li>生产环境使用 HTTPS 和独立密钥管理。</li><li>轮换后旧密钥立即失效。</li><li>密钥明文无法再次查看，请妥善保存。</li></ul></article></aside></section>
    </template>
 
 
    <template v-else-if="page==='billing'">
+    <div class="billing-tabs" aria-label="账单视图">
+     <button :aria-pressed="billingView==='plans'" @click="billingView='plans'">可用套餐</button>
+     <button :aria-pressed="billingView==='orders'" @click="billingView='orders'">交易与账单</button>
+     <button :aria-pressed="billingView==='usage'" @click="billingView='usage'">权益与用量</button>
+    </div>
+    <BillingPlanCatalog v-if="billingView==='plans'" :plans="billingPlans" :loading="plansLoading" :error="plansError" @refresh="loadPlanCatalog()">
+     <button v-if="platformBillingManage" class="btn primary small" @click="go('planAdmin')">管理套餐</button>
+    </BillingPlanCatalog>
+    <BillingOrders v-else-if="billingView==='orders' && currentTenant" :key="currentTenant.id" :tenant="currentTenant" :plans="billingPlans" :entitlements="billingEntitlements" @changed="loadBilling(true)" />
+    <template v-else>
     <section class="metric-strip">
      <div><small>当前套餐</small><b class="small-metric">{{billingEntitlements?.subscription?.plan_name ?? (billingEntitlements?.legacy_unmetered?'历史 BYOK':'未开通')}}</b></div>
-     <div><small>订阅状态</small><b class="small-metric">{{billingEntitlements?.subscription?.status==='active'?'有效':billingEntitlements?.subscription?.status==='trialing'?'试用':billingEntitlements?.legacy_unmetered?'兼容模式':'未订阅'}}</b></div>
+     <div><small>订阅状态</small><b class="small-metric">{{billingEntitlements?.subscription?.status==='sandbox'?'测试订阅':billingEntitlements?.subscription?.status==='active'?'有效':billingEntitlements?.subscription?.status==='trialing'?'试用':billingEntitlements?.legacy_unmetered?'兼容模式':'未订阅'}}</b></div>
      <div><small>API 请求剩余</small><b>{{billingEntitlements?.legacy_unmetered?'不限':apiRequestQuota?.remaining_units.toLocaleString() ?? '—'}}</b></div>
      <div><small>可用平台模型</small><b>{{platformModels.length}}</b></div>
     </section>
     <section class="panel">
-     <div class="panel-title"><div><b>当前订阅</b><small>套餐由平台管理员分配；在线支付和自动续费将在 Phase 5D 接入。</small></div><label :class="billingEntitlements?.subscription?'running':'paused'">{{billingEntitlements?.subscription?'已分配':'未分配'}}</label></div>
+     <div class="panel-title"><div><b>当前订阅</b><small>查看当前工作空间的套餐和生效周期。</small></div><label :class="billingEntitlements?.subscription?'running':'paused'">{{billingEntitlements?.subscription?'已分配':'未分配'}}</label></div>
      <div v-if="billingEntitlements?.subscription" class="usage-mini-grid">
       <div><small>套餐名称</small><b>{{billingEntitlements.subscription.plan_name}}</b></div>
       <div><small>订阅开始</small><b>{{new Date(billingEntitlements.subscription.current_period_start).toLocaleDateString()}}</b></div>
       <div><small>订阅结束</small><b>{{new Date(billingEntitlements.subscription.current_period_end).toLocaleDateString()}}</b></div>
      </div>
      <div v-else-if="billingEntitlements?.legacy_unmetered" class="info"><ShieldCheck :size="17"/><div><b>历史 BYOK 兼容模式</b><small>此工作空间没有 Phase 5B 计费策略，现有 BYOK 调用继续兼容；平台模型需要有效订阅。</small></div></div>
-     <div v-else class="empty"><Wallet :size="28"/><b>当前工作空间尚未开通订阅</b><small>请联系平台管理员分配套餐。未开通前，新的工作空间不能调用平台模型或 BYOK 模型。</small></div>
+     <div v-else class="empty"><Wallet :size="28"/><b>当前工作空间尚未开通订阅</b><small>可在「交易与账单」中创建套餐订单。</small></div>
     </section>
     <section class="panel">
-     <div class="panel-title"><div><b>套餐资源额度</b><small>每次请求先预留额度，收到可信 usage 后按实际用量结算；超额仍会拒绝。</small></div></div>
+     <div class="panel-title"><div><b>套餐资源额度</b><small>每次请求先预留额度，收到可信用量后按实际用量结算。</small></div></div>
      <div v-if="billingEntitlements?.resources.length" class="usage-mini-grid">
       <div v-for="item in billingEntitlements.resources" :key="item.resource_code">
        <small>{{item.resource_code}}</small>
@@ -1213,23 +1285,13 @@ async function revokeKey(key: ApiKey) {
      </div>
      <div v-else class="empty"><b>暂无影子账本分录</b><small>平台模型产生可信 Token usage 并达到最小货币精度后，会生成成对平衡的影子分录。</small></div>
     </section>
-    <section class="panel">
-     <div class="panel-title"><div><b>可用套餐</b><small>当前开放的套餐信息；购买、支付和升级操作将在 Phase 5D 开放。</small></div></div>
-     <div v-if="billingPlans.length" class="kb-grid">
-      <article v-for="plan in billingPlans" :key="plan.id" class="kb-card">
-       <div class="kb-card-head"><span class="kb-icon purple"><Wallet :size="20"/></span><label class="running">{{plan.billing_interval==='month'?'月付':'年付'}}</label></div>
-       <h3>{{plan.name}}</h3><p>{{plan.code}} · v{{plan.revision}}</p>
-       <div class="kb-meta"><b>{{plan.currency}} {{formatMinorAmount(plan.subscription_price_minor, plan.currency)}}</b><span>{{plan.entitlements.length}} 项权益</span></div>
-       <footer><small><i></i>由平台发布</small></footer>
-      </article>
-     </div>
-     <div v-else class="empty"><b>暂无已发布套餐</b><small>平台管理员发布套餐后，将在这里展示价格和权益。</small></div>
-    </section>
+   </template>
+
    </template>
 
    <template v-else-if="page==='usage'">
     <section class="metric-strip"><div><small>本月请求次数</small><b>{{usageSummary?.current_month.requests.toLocaleString() ?? '—'}}</b></div><div><small>输入 Token</small><b>{{usageSummary?.current_month.prompt_tokens.toLocaleString() ?? '—'}}</b></div><div><small>输出 Token</small><b>{{usageSummary?.current_month.completion_tokens.toLocaleString() ?? '—'}}</b></div><div><small>本月总 Token</small><b class="green-text">{{usageSummary?.current_month.total_tokens.toLocaleString() ?? '—'}}</b></div></section>
-    <section class="panel"><div class="panel-title"><div><b>用量统计</b><small>本月数据从 {{usageSummary ? new Date(usageSummary.month_start).toLocaleDateString() : '—'}} 起累计</small></div><button class="btn secondary small" @click="loadUsage(true)" :disabled="usageLoading"><Activity :size="14"/>刷新</button></div><div class="usage-mini-grid"><div><small>累计请求</small><b>{{usageSummary?.all_time.requests.toLocaleString() ?? '—'}}</b></div><div><small>累计 Token</small><b>{{usageSummary?.all_time.total_tokens.toLocaleString() ?? '—'}}</b></div><div><small>未返回 usage 的请求</small><b>{{usageSummary?.all_time.unmetered_requests.toLocaleString() ?? '—'}}</b></div></div><small class="usage-footnote">仅统计模型供应商明确返回的 Token 数量。未返回 usage 的请求会单独标记，不会估算或虚构 Token。当前阶段尚未启用金额扣费、充值和套餐余额。</small></section>
+    <section class="panel"><div class="panel-title"><div><b>用量统计</b><small>本月数据从 {{usageSummary ? new Date(usageSummary.month_start).toLocaleDateString() : '—'}} 起累计</small></div><button class="btn secondary small" @click="loadUsage(true)" :disabled="usageLoading"><Activity :size="14"/>刷新</button></div><div class="usage-mini-grid"><div><small>累计请求</small><b>{{usageSummary?.all_time.requests.toLocaleString() ?? '—'}}</b></div><div><small>累计 Token</small><b>{{usageSummary?.all_time.total_tokens.toLocaleString() ?? '—'}}</b></div><div><small>未返回 usage 的请求</small><b>{{usageSummary?.all_time.unmetered_requests.toLocaleString() ?? '—'}}</b></div></div><small class="usage-footnote">仅统计模型供应商明确返回的 Token 数量。未返回 usage 的请求会单独标记，不会估算或虚构 Token。金额和余额请到「套餐与账单」核对。</small></section>
     <section class="panel"><div class="panel-title"><div><b>最近调用记录</b><small>记录人格、供应商模型、状态、Token 和响应时间；不保存对话正文。</small></div></div><div v-if="usageRecords.length" class="usage-list"><div v-for="record in usageRecords" :key="record.id" class="usage-row"><div><b>{{record.persona_slug}}</b><small>{{record.model_source==='platform'?'平台模型':'BYOK'}} · {{record.model_name}} · {{new Date(record.created_at).toLocaleString()}}</small></div><span>{{record.prompt_tokens?.toLocaleString() ?? '—'}} / {{record.completion_tokens?.toLocaleString() ?? '—'}}</span><span>{{record.total_tokens?.toLocaleString() ?? '未统计'}} Token</span><label :class="record.status==='succeeded'?'running':'paused'">{{record.status==='succeeded'?'成功':record.status==='cancelled'?'已取消':'失败'}}</label><small>{{record.latency_ms.toLocaleString()}} ms</small></div></div><div v-else class="empty"><Activity :size="28"/><b>暂无模型调用记录</b><small>通过 API 接口发起一次模型请求后，真实记录会显示在这里。</small></div></section>
    </template>
 

@@ -26,6 +26,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
+from app.billing.money import currency_minor_unit_exponent
 from app.db.base import Base
 
 
@@ -33,6 +34,8 @@ class BillingPlan(Base):
     __tablename__ = "billing_plans"
     __table_args__ = (
         UniqueConstraint("code", "revision", name="uq_billing_plan_code_revision"),
+        CheckConstraint("minor_unit_exponent BETWEEN 0 AND 4", name="ck_plan_minor_unit_exponent"),
+        CheckConstraint("effective_until > effective_from", name="ck_plan_sales_window"),
         CheckConstraint("subscription_price_minor >= 0", name="ck_billing_plan_price"),
         CheckConstraint(
             "billing_interval IN ('month', 'year')",
@@ -46,11 +49,21 @@ class BillingPlan(Base):
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     billing_interval: Mapped[str] = mapped_column(String(12), nullable=False)
     currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    effective_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    effective_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    minor_unit_exponent: Mapped[int | None] = mapped_column(Integer)
     subscription_price_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="draft")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+    @property
+    def currency_exponent(self) -> int:
+        if self.minor_unit_exponent is None:  # Handles inserts made by pre-5D application versions.
+            return currency_minor_unit_exponent(self.currency)
+        return self.minor_unit_exponent
 
 
 class BillingPlanEntitlement(Base):
@@ -97,6 +110,11 @@ class TenantBillingPolicy(Base):
     overage_enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
+    legacy_byok_compatible: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    overage_effective_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    overage_resource_codes: Mapped[list | None] = mapped_column(JSON)
     overage_budget_minor: Mapped[int] = mapped_column(
         BigInteger, nullable=False, default=0, server_default=text("0")
     )
@@ -279,7 +297,9 @@ class BillingLedgerAccount(Base):
 class BillingLedgerTransaction(Base):
     __tablename__ = "billing_ledger_transactions"
     __table_args__ = (
-        CheckConstraint("mode IN ('shadow', 'live')", name="ck_billing_ledger_transaction_mode"),
+        CheckConstraint(
+            "mode IN ('shadow', 'sandbox', 'live')", name="ck_billing_ledger_transaction_mode"
+        ),
         Index("ix_billing_ledger_tx_created", "created_at"),
     )
 
@@ -357,6 +377,16 @@ class BillingReservation(Base):
     )
     response_status: Mapped[int | None] = mapped_column(Integer)
     response_json: Mapped[dict | None] = mapped_column(JSON)
+    overage_authorized_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    overage_amount_exact: Mapped[Decimal] = mapped_column(
+        Numeric(38, 14), nullable=False, server_default="0"
+    )
+    overage_snapshot: Mapped[dict | None] = mapped_column(JSON)
+    overage_currency: Mapped[str | None] = mapped_column(String(3))
+    overage_hold_minor: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
+    overage_charged_minor: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default="0"
+    )
     max_amount_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
     state: Mapped[str] = mapped_column(String(20), nullable=False, default="held")
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
