@@ -3,6 +3,7 @@ from uuid import uuid4
 
 import pytest
 from app.api import runtime_internal
+from app.core.config import Settings
 from app.schemas.bot_runtime import RuntimeChatCompletionRequest
 from fastapi import HTTPException
 from starlette.requests import Request
@@ -68,3 +69,10 @@ def test_internal_chat_disallows_system_only(monkeypatch) -> None:
             payload, _request(), _principal(), None, None
         )
     assert exc.value.status_code == 422
+
+
+def test_runtime_signer_must_be_independent_and_secret_values_stay_private() -> None:
+    value = "test-signing-secret-" * 3
+    with pytest.raises(ValueError, match="must differ") as error:
+        Settings(jwt_secret=value, runtime_jwt_secret=value)
+    assert value not in str(error.value)

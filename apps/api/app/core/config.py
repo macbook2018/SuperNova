@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="SUPERNOVA_",
         env_file=".env",
+        hide_input_in_errors=True,
         extra="ignore",
     )
 
@@ -96,6 +97,8 @@ class Settings(BaseSettings):
             raise ValueError(
                 "SUPERNOVA_ENCRYPTION_KEY must be a unique Fernet key in production"
             )
+        if self.runtime_jwt_secret is not None and self.runtime_jwt_secret == self.jwt_secret:
+            raise ValueError("SUPERNOVA_RUNTIME_JWT_SECRET must differ from SUPERNOVA_JWT_SECRET")
         if self.encryption_key:
             try:
                 Fernet(self.encryption_key.encode("ascii"))
