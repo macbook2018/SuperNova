@@ -10,7 +10,7 @@ import ChatImportsView from './components/ChatImportsView.vue'
 import BillingOrders from './components/BillingOrders.vue'
 import BillingPlanCatalog from './components/BillingPlanCatalog.vue'
 import BillingPlanPublisher from './components/BillingPlanPublisher.vue'
-import PaymentReconciliation from './components/PaymentReconciliation.vue'
+import PlatformOrderRecords from './components/PlatformOrderRecords.vue'
 import BotInstancesView from './components/BotInstancesView.vue'
 import PlatformAdminView from './components/PlatformAdminView.vue'
 import PlatformAccessView from './components/PlatformAccessView.vue'
@@ -19,7 +19,7 @@ import {
   ChevronDown, ChevronRight, CircleHelp, Copy, Cpu, Database, Download, FileText,
   Filter, Gauge, KeyRound, LayoutDashboard, LifeBuoy, LogOut, Menu, MessageSquare,
   MoreHorizontal, Pencil, Plus, Search, Server, Settings2, ShieldCheck, Sparkles,
-  Trash2, Upload, Wallet, X, Zap,
+  Trash2, Upload, Users, Wallet, X, Zap,
 } from 'lucide-vue-next'
 import {
   API_BASE_URL,
@@ -49,7 +49,7 @@ import {
   type UsageSummary,
 } from './lib/api'
 
-type Page = 'overview' | 'personas' | 'bots' | 'providers' | 'knowledge' | 'knowledgeDetail' | 'chatImports' | 'channels' | 'api' | 'billing' | 'usage' | 'settings' | 'planAdmin' | 'paymentReconciliation' | 'platformAdmin' | 'platformAccess'
+type Page = 'overview' | 'personas' | 'bots' | 'providers' | 'knowledge' | 'knowledgeDetail' | 'chatImports' | 'channels' | 'api' | 'billing' | 'usage' | 'settings' | 'planAdmin' | 'platformUsers' | 'platformOrders' | 'platformAdmin' | 'platformAccess'
 type PersonaView = Persona & { color: string }
 type KnowledgeBaseView = KnowledgeBase & { color: string; docs: KnowledgeDocument[] }
 
@@ -80,7 +80,8 @@ const titles: Record<Page, string> = {
   api: 'API 接口',
   billing: '套餐与账单',
   planAdmin: '套餐管理',
-  paymentReconciliation: '支付对账',
+  platformUsers: '用户记录',
+  platformOrders: '订单记录',
   usage: '用量与账单',
   settings: '账户设置',
   platformAdmin: '平台模型管理',
@@ -98,7 +99,8 @@ const descriptions: Record<Page, string> = {
   api: '使用一个用户级 API Key，通过 OpenAI 兼容接口调用多个独立人格。',
   billing: '管理订阅、余额和发票，核对订单与用量。',
   planAdmin: '发布套餐价格和每个订阅周期的资源额度。',
-  paymentReconciliation: '按 UTC 交易日核对渠道记录和平台账本。',
+  platformUsers: '查看注册账户、注册时间和账户状态。',
+  platformOrders: '查看各工作空间的套餐和充值订单。',
   usage: '查看真实模型调用次数、输入输出 Token、响应时间和未计量请求。',
   settings: '查看账户资料与安全设置。',
   platformAdmin: '管理平台统一对话模型、Embedding 模型、供应商凭据引用和模型价格。',
@@ -133,7 +135,8 @@ const nav = [
     items: [
       { key: 'platformAdmin' as Page, label: '平台模型管理', icon: Settings2 },
       { key: 'planAdmin' as Page, label: '套餐管理', icon: Wallet },
-      { key: 'paymentReconciliation' as Page, label: '支付对账', icon: Wallet },
+      { key: 'platformUsers' as Page, label: '用户记录', icon: Users },
+      { key: 'platformOrders' as Page, label: '订单记录', icon: FileText },
       { key: 'platformAccess' as Page, label: '平台权限管理', icon: ShieldCheck },
     ],
   },
@@ -153,7 +156,8 @@ const visibleNav = computed(() => nav.map(group => ({
   ...group,
   items: group.items.filter(item => {
     if (item.key === 'planAdmin') return platformBillingManage.value
-    if (item.key === 'paymentReconciliation') return platformBillingRead.value
+    if (item.key === 'platformUsers') return platformUsersRead.value
+    if (item.key === 'platformOrders') return platformBillingRead.value
     if (item.key === 'platformAdmin') return platformAdminAccess.value
     if (item.key === 'platformAccess') return platformRbacAccess.value
     return true
@@ -307,10 +311,11 @@ async function loadPlatformAdminAccess() {
     platformBillingRead.value = access.permissions.includes('platform.billing.read')
     platformBillingManage.value = access.permissions.includes('platform.billing.manage')
     if (!platformBillingManage.value && page.value === 'planAdmin') page.value = 'overview'
-    if (!platformBillingRead.value && page.value === 'paymentReconciliation') page.value = 'overview'
+    if (!platformBillingRead.value && page.value === 'platformOrders') page.value = 'overview'
     platformRbacManage.value = access.permissions.includes('platform.rbac.manage')
     platformAuditRead.value = access.permissions.includes('platform.audit.read')
     platformUsersRead.value = access.permissions.includes('platform.users.read')
+    if (!platformUsersRead.value && page.value === 'platformUsers') page.value = 'overview'
     platformTenantsRead.value = access.permissions.includes('platform.tenants.read')
     platformTenantsManage.value = access.permissions.includes('platform.tenants.manage')
     platformAnalyticsRead.value = access.permissions.includes('platform.analytics.read')
@@ -332,7 +337,7 @@ async function loadPlatformAdminAccess() {
     platformTenantsManage.value = false
     platformAnalyticsRead.value = false
     platformOperationsRead.value = false
-    if (page.value === 'platformAdmin' || page.value === 'platformAccess' || page.value === 'planAdmin' || page.value === 'paymentReconciliation') page.value = 'overview'
+    if (page.value === 'platformAdmin' || page.value === 'platformAccess' || page.value === 'planAdmin' || page.value === 'platformOrders' || page.value === 'platformUsers') page.value = 'overview'
   }
 }
 
@@ -1126,7 +1131,8 @@ async function revokeKey(key: ApiKey) {
     <BillingPlanCatalog :can-buy="canBuyPlan" @select="chooseBillingPlan" :plans="billingPlans" :loading="plansLoading" :error="plansError" @refresh="loadPlanCatalog()" />
    </template>
 
-   <PaymentReconciliation v-else-if="page==='paymentReconciliation' && platformBillingRead" :can-manage="platformBillingManage" />
+   <PlatformOrderRecords v-else-if="page==='platformOrders' && platformBillingRead" :can-manage="platformBillingManage" :can-read-users="platformUsersRead" />
+   <PlatformAccessView v-else-if="page==='platformUsers' && platformUsersRead" directory-only :can-read-users="true" :can-read-tenants="platformTenantsRead" />
    <PlatformAdminView v-else-if="page==='platformAdmin'" />
    <PlatformAccessView v-else-if="page==='platformAccess'" :can-manage="platformRbacManage" :can-audit="platformAuditRead" :can-read-users="platformUsersRead" :can-read-tenants="platformTenantsRead" :can-manage-tenants="platformTenantsManage" :can-read-analytics="platformAnalyticsRead" :can-read-operations="platformOperationsRead" />
 

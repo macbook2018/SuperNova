@@ -447,3 +447,35 @@ def test_pause_preserves_orders_and_resume_posts_once(sqlite_client, monkeypatch
     ok(notify(client, *notice))
     ok(notify(client, *notice))
     assert ok(client.get("/billing/policy", headers=_headers(owner)))["balance_minor"] == 1240
+
+
+def test_platform_order_records_permissions_filters_and_creator(sqlite_client):
+    client, sessions = sqlite_client
+    first = _register(client, "first-order@example.com")
+    other = _register(client, "second-order@example.com")
+    endpoint = "/admin/billing/orders"
+    assert client.get(endpoint, headers=_headers(first)).status_code == 403
+    orders = [
+        ok(purchase(client, customer, "topup", kind="topup", amount_minor=1000))
+        for customer in (first, other)
+    ]
+    finance = finance_user(client, sessions)
+    hdr = _headers(finance)
+    result = ok(client.get(endpoint, headers=hdr, params={"limit": 1}))
+    assert result["total"] == 2 and len(result["items"]) == 1
+    assert result["items"][0]["buyer"] is None and result["items"][0]["tenant_name"] is None
+    second = ok(client.get(endpoint, headers=hdr, params={"limit": 1, "offset": 1}))
+    assert second["items"][0]["id"] != result["items"][0]["id"]
+    assert not ok(client.get(endpoint, headers=hdr, params={"provider": "alipay_page"}))["items"]
+    assert not ok(client.get(endpoint, headers=hdr, params={"state": "paid"}))["items"]
+    with sessions() as db:
+        role = _seed_role(db, code="directory_test", name="Directory",
+                          permissions=("platform.users.read", "platform.tenants.read"))
+        _assign_role(db, user_id=UUID(finance["user"]["id"]), role=role)
+    found = ok(client.get(endpoint, headers=hdr, params={"q": orders[0]["id"]}))
+    assert found["total"] == 1
+    row = found["items"][0]
+    assert row["buyer"]["email"] == "first-order@example.com"
+    assert row["tenant_id"] == first["tenant"]["id"] and row["tenant_name"]
+    assert row["provider"] == "simulator" and row["amount_minor"] == 1000
+    assert "pricing_snapshot" not in row and "merchant_id" not in row
