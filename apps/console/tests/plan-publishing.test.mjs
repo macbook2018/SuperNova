@@ -39,6 +39,11 @@ test('billing managers publish plans and tenants see the effective catalog', asy
         plans.push(plan)
         return route.fulfill({ status: 201, json: plan })
       }
+      if (path === '/billing/policy') return route.fulfill({ json: {
+        currency: 'CNY', balance_minor: 0, pending_refunds_minor: 0, overage_budget_minor: 0,
+        overage_resource_codes: [], wechat_native_enabled: true, alipay_page_enabled: true,
+      } })
+      if (path === '/billing/statement') return route.fulfill({ json: { orders: [], ledger: [] } })
       if (['/usage/summary', '/billing/entitlements'].includes(path)) {
         return route.fulfill({ contentType: 'application/json', body: 'null' })
       }
@@ -91,5 +96,12 @@ test('billing managers publish plans and tenants see the effective catalog', asy
       assert.equal(await button(viewer, name).count(), 0)
     }
   }
+  const shopper = await enterWorkspace('checkout-owner', [])
+  await button(shopper, '套餐与账单').click()
+  await button(shopper, '选择套餐并支付').click()
+  assert.equal(await shopper.getByLabel('套餐版本').inputValue(), plan.id)
+  await button(shopper, '微信扫码支付').waitFor()
+  await shopper.getByLabel('支付方式').selectOption('alipay_page')
+  await button(shopper, '支付宝支付').waitFor()
   assert.deepEqual(errors, [])
 })

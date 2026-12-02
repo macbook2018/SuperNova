@@ -261,7 +261,7 @@ onMounted(() => perform(async () => {
       <label v-else>套餐版本<select v-model="planId" required><option value="" disabled>请选择套餐</option><option v-for="plan in eligiblePlans" :key="plan.id" :value="plan.id">{{plan.name}} v{{plan.revision}} · {{amountLabel(plan.subscription_price_minor, plan.currency, plan.currency_exponent)}} / {{plan.billing_interval === 'month' ? '月' : '年'}}</option></select></label>
       <label v-if="!policy?.simulator_enabled">支付方式<select v-model="channel">
         <option v-if="policy?.wechat_native_enabled" value="wechat_native">微信支付</option>
-        <option v-if="policy?.alipay_page_enabled" value="alipay_page">支付宝</option>
+        <option :disabled="!policy?.alipay_page_enabled" value="alipay_page">{{ policy?.alipay_page_enabled ? '支付宝' : '支付宝（暂未开放）' }}</option>
       </select></label>
       <button class="btn primary" :disabled="busy || !policy || !entitlements || (kind !== 'topup' && !planId)">{{ policy?.simulator_enabled ? '创建订单' : channel === 'alipay_page' ? '支付宝支付' : '微信扫码支付' }}</button>
     </form>

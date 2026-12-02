@@ -54,7 +54,8 @@ class PaymentProvider(Protocol):
 
 def wallet_mode() -> str:
     settings = get_settings()
-    if settings.alipay_page_enabled or settings.wechat_native_enabled or settings.environment.lower() in {"prod", "production"}:
+    if (settings.alipay_page_enabled or settings.wechat_native_enabled
+            or settings.environment.lower() in {"prod", "production"}):
         return "live"
     return "sandbox"
 
