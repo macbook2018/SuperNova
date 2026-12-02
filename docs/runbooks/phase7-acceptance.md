@@ -7,6 +7,8 @@ cd /opt/supernova-staging
 python3 ./accept-phase7.py "$(cat .last_successful_tag)"
 ```
 
+The Aliyun host uses Python 3.6.8. To repeat acceptance after updating only this test script, run the verified copy by its absolute path from `/opt/supernova-staging` and pass the full SHA of the application release under test. Save the new output separately so the original attempt remains available for comparison.
+
 ## Test tenants
 
 The default creates and reuses two dedicated QA tenants through normal registration. Their generated passwords and synthetic answer markers stay in the host's mode-0600 `.phase7-qa-accounts.json`. Only these QA tenants receive QA documents and Personas. Their active knowledge uses the existing TXT upload and indexing flow. The script sends questions without the expected answer or Persona marker. It removes both test bot instances after the run. The QA logins, two test knowledge bases and their configured Personas remain available for repeat runs.
