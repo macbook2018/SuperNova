@@ -1,10 +1,10 @@
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import CurrentPrincipal, DatabaseSession, Principal
@@ -17,7 +17,8 @@ from app.billing.payment_journal import pending_topup_refunds_minor, wallet_bala
 from app.billing.payment_provider import ProviderEvent, simulator_enabled, wallet_mode
 from app.billing.wechat_native import get_native_provider
 from app.core.config import get_settings
-from app.models.billing import TenantBillingPolicy
+from app.models.billing import BillingAuditEvent, BillingPlan, TenantBillingPolicy
+from app.models.identity import Tenant, User
 from app.models.payments import PaymentOrder
 from app.schemas.payments import (
     CancellationRead,
@@ -275,6 +276,88 @@ def request_invoice(payload: InvoiceCreate, principal: BillingManager, db: Datab
     )
     db.commit()
     return invoice
+
+
+@router.get("/admin/billing/orders")
+def platform_order_records(
+    principal: CurrentPrincipal,
+    db: DatabaseSession,
+    limit: PageLimit = 30,
+    offset: Offset = 0,
+    q: Annotated[str, Query(max_length=160)] = "",
+    provider: Literal["wechat_native", "alipay_page", "simulator"] | None = None,
+    state: Literal["pending", "paid", "failed", "partially_refunded", "refunded"] | None = None,
+) -> dict:
+    require_platform_permission(principal, "platform.billing.read")
+    conditions = []
+    if provider:
+        conditions.append(PaymentOrder.provider == provider)
+    if state:
+        conditions.append(PaymentOrder.state == state)
+    if term := q.strip():
+        matches = [PaymentOrder.provider_reference == term]
+        try:
+            identifier = UUID(term)
+        except ValueError:
+            pass
+        else:
+            matches.extend([PaymentOrder.id == identifier, PaymentOrder.tenant_id == identifier])
+        conditions.append(or_(*matches))
+    total = db.scalar(select(func.count(PaymentOrder.id)).where(*conditions)) or 0
+    can_read_tenants = "platform.tenants.read" in principal.platform_permissions
+    rows = db.execute(
+        select(PaymentOrder, BillingPlan.name, Tenant.name)
+        .outerjoin(BillingPlan, BillingPlan.id == PaymentOrder.plan_id)
+        .join(Tenant, Tenant.id == PaymentOrder.tenant_id)
+        .where(*conditions)
+        .order_by(PaymentOrder.created_at.desc(), PaymentOrder.id.desc())
+        .offset(offset)
+        .limit(limit)
+    ).all()
+    buyers = {}
+    if rows and "platform.users.read" in principal.platform_permissions:
+        # Use the order creator, including historic orders, even if membership has since changed.
+        buyers = {
+            (tenant_id, subject): {"name": name, "email": email}
+            for tenant_id, subject, name, email in db.execute(
+                select(
+                    BillingAuditEvent.tenant_id,
+                    BillingAuditEvent.subject_id,
+                    User.display_name,
+                    User.email,
+                )
+                .join(User, User.id == BillingAuditEvent.actor_user_id)
+                .where(
+                    BillingAuditEvent.action == "payment_order_created",
+                    BillingAuditEvent.subject_type == "payment_order",
+                    BillingAuditEvent.subject_id.in_([str(order.id) for order, _, _ in rows]),
+                )
+            )
+        }
+    return {
+        "total": total,
+        "items": [
+            {
+                "id": order.id,
+                "tenant_id": order.tenant_id,
+                "tenant_name": tenant_name if can_read_tenants else None,
+                "buyer": buyers.get((order.tenant_id, str(order.id))),
+                "kind": order.kind,
+                "plan_name": plan_name,
+                "billing_interval": order.pricing_snapshot.get("billing_interval"),
+                "provider": order.provider,
+                "provider_reference": order.provider_reference,
+                "state": order.state,
+                "amount_minor": order.amount_minor,
+                "refunded_minor": order.refunded_minor,
+                "currency": order.currency,
+                "currency_exponent": order.currency_exponent,
+                "created_at": order.created_at,
+                "paid_at": order.paid_at,
+            }
+            for order, plan_name, tenant_name in rows
+        ],
+    }
 
 
 @router.get("/admin/billing/payment-reconciliations")

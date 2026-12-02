@@ -42,7 +42,8 @@ const reasons: Record<string, string> = {
   subscription_benefit_conflict: '到账后套餐周期发生冲突', orphan_journal: '账本凭证缺少订单关联',
 }
 const endpoint = '/admin/billing/payment-reconciliations'
-const date = ref(new Date().toISOString().slice(0, 10))
+const utcToday = () => new Date().toISOString().slice(0, 10)
+const date = ref(utcToday())
 const runs = ref<Run[]>([])
 const selected = ref<Report | null>(null)
 const busy = ref(false)
@@ -73,6 +74,7 @@ async function load() {
   if (selected.value) await detail(selected.value.id)
 }
 async function run() {
+  if (!date.value || date.value > utcToday()) throw new Error('请选择 UTC 今天或更早的交易日。')
   const report = await apiRequest<Report>(endpoint, {
     method: 'POST', body: JSON.stringify({ business_date: date.value }),
   })
@@ -97,9 +99,9 @@ onMounted(() => withStatus(load))
   <p v-if="error" class="billing-feedback" role="alert">{{ error }}</p>
   <p v-if="notice" class="billing-feedback" role="status">{{ notice }}</p>
   <section class="panel billing-panel">
-    <div class="panel-title"><div><b>日终对账记录</b></div><button class="btn secondary small" :disabled="busy" @click="withStatus(load)">刷新</button></div>
+    <div class="panel-title"><div><b>日终对账记录</b><small>测试支付渠道，按 UTC 交易日核对。</small></div><button class="btn secondary small" :disabled="busy" @click="withStatus(load)">刷新</button></div>
     <form v-if="canManage" class="billing-form" @submit.prevent="withStatus(run)">
-      <label>交易日（UTC）<input v-model="date" type="date" required></label><button class="btn primary" :disabled="busy">执行对账</button>
+      <label>交易日（UTC）<input v-model="date" type="date" :max="utcToday()" required></label><button class="btn primary" :disabled="busy">执行对账</button>
     </form>
     <div v-if="runs.length" class="billing-table-wrap"><table class="billing-table">
       <thead><tr><th>交易日（UTC）</th><th>渠道 / 商户</th><th>渠道记录</th><th>本地记录</th><th>对账结果</th><th></th></tr></thead>

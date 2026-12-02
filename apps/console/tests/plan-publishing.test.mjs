@@ -39,6 +39,8 @@ test('billing managers publish plans and tenants see the effective catalog', asy
         plans.push(plan)
         return route.fulfill({ status: 201, json: plan })
       }
+      if (path === '/admin/billing/orders') return route.fulfill({ json: { items: [], total: 0 } })
+      if (path === '/admin/platform/users') return route.fulfill({ json: { items: [user], total: 1 } })
       if (path === '/billing/policy') return route.fulfill({ json: {
         currency: 'CNY', balance_minor: 0, pending_refunds_minor: 0, overage_budget_minor: 0,
         overage_resource_codes: [], wechat_native_enabled: true, alipay_page_enabled: true,
@@ -96,7 +98,19 @@ test('billing managers publish plans and tenants see the effective catalog', asy
       assert.equal(await button(viewer, name).count(), 0)
     }
   }
+  const records = await enterWorkspace('records', ['platform.users.read', 'platform.billing.read', 'platform.billing.manage'])
+  await button(records, '用户记录').click()
+  await records.getByText('records@example.invalid', { exact: true }).waitFor()
+  await button(records, '订单记录').click()
+  await records.getByText('暂无订单。', { exact: true }).waitFor()
+  assert.equal(await button(records, '执行对账').count(), 0)
+  await button(records, '日终对账').click()
+  const utcInput = records.getByLabel('交易日（UTC）')
+  await utcInput.fill('2099-12-31')
+  assert.equal(await utcInput.evaluate(input => input.validity.rangeOverflow), true)
   const shopper = await enterWorkspace('checkout-owner', [])
+  assert.equal(await button(shopper, '订单记录').count(), 0)
+  assert.equal(await button(shopper, '用户记录').count(), 0)
   await button(shopper, '套餐与账单').click()
   await button(shopper, '选择套餐并支付').click()
   assert.equal(await shopper.getByLabel('套餐版本').inputValue(), plan.id)
