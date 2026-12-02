@@ -180,8 +180,50 @@ export function rerankStatusText(status: string) {
   return labels[status] || status
 }
 
+function range(start: number, end = start) {
+  return start === end ? String(start) : start + '–' + end
+}
+
+export function locationText(loc: ChunkLocation) {
+  const parts: string[] = []
+  if (loc.page_number != null) parts.push('第 ' + loc.page_number + ' 页')
+  if (loc.slide_number != null) parts.push('幻灯片 ' + loc.slide_number)
+  if (loc.sheet_name) parts.push('工作表 ' + loc.sheet_name)
+  if (loc.table_index != null) parts.push('表格 ' + (loc.table_index + 1))
+  if (loc.cell_range) parts.push(loc.cell_range)
+  if (loc.line_start != null) parts.push('第 ' + range(loc.line_start, loc.line_end) + ' 行')
+  else if (loc.row_number != null) parts.push('第 ' + loc.row_number + ' 行')
+  else if (loc.row_start != null) parts.push('第 ' + range(loc.row_start, loc.row_end) + ' 行')
+  if (loc.paragraph_index != null) parts.push('段落 ' + (loc.paragraph_index + 1))
+  if (loc.element_index != null) parts.push('元素 ' + (loc.element_index + 1))
+  if (loc.page_char_start != null && loc.page_char_end != null) {
+    parts.push('页内字符 ' + range(loc.page_char_start + 1, loc.page_char_end))
+  } else {
+    if (loc.block_index != null && (!parts.length || loc.start != null)) {
+      parts.push('原文块 ' + (loc.block_index + 1))
+    }
+    if (loc.start != null && loc.end != null) parts.push('块内字符 ' + range(loc.start + 1, loc.end))
+  }
+  return parts.join(' · ')
+}
+
+export interface ContextPassage {
+  kind: 'match' | 'section' | 'neighbor'
+  chunk_id: string
+  chunk_index: number
+  chunk_start: number
+  chunk_end: number
+  text: string
+  content_origin: 'source' | 'manual'
+  source_spans?: ChunkLocation[]
+  locations?: ChunkLocation[]
+  original_locations?: ChunkLocation[]
+}
+
 export interface PersonaKnowledgeSearchResult {
   query: string
+  context_budget_tokens?: number
+  context_used_upper_bound?: number
   citations: Array<{
     chunk_id: string
     document_name: string
@@ -190,6 +232,10 @@ export interface PersonaKnowledgeSearchResult {
     rerank_status?: string
     rerank_score?: number
     retrieval_rank?: number
+    context_passages?: ContextPassage[]
+    document_index_version?: number
+    index_release_id?: string
+    heading_path?: string[]
     ranking_mode?: 'cross_kb_rrf' | 'cross_kb_interleaved'
     ranking_group?: number
     vector_rank?: number | null
@@ -316,6 +362,9 @@ export interface Persona {
   temperature: number
   top_p: number
   max_tokens: number
+  knowledge_context_mode: 'matched_only' | 'section_window'
+  knowledge_context_tokens: number
+  model_context_window: number
   enabled: boolean
   knowledge_base_ids: string[]
   created_at: string

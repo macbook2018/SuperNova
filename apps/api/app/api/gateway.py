@@ -46,6 +46,7 @@ from app.billing.metering import (
 from app.core.config import get_settings
 from app.core.secret_encryption import decrypt_provider_api_key
 from app.core.security import hash_secret
+from app.knowledge.evidence import RAG_INTRO, answer_budget
 from app.knowledge.retrieval import retrieve_persona_context
 from app.models.billing import PlatformModel, PlatformModelPrice, TenantBillingPolicy
 from app.models.catalog import ModelProvider, Persona
@@ -567,7 +568,7 @@ def _upstream_payload(
                 + json.dumps(profile_context, ensure_ascii=False, separators=(",", ":"))
             )
     if rag_context:
-        system_prompt += "\n\n# 知识库检索参考资料\n" + rag_context
+        system_prompt += RAG_INTRO + rag_context
     messages = [{"role": "system", "content": system_prompt}]
     messages.extend(message.model_dump(exclude_none=True) for message in payload.messages)
     max_tokens = min(payload.max_tokens or persona.max_tokens, persona.max_tokens)
@@ -1019,12 +1020,20 @@ def create_chat_completion(
         "",
     )
     if latest_user_message:
+        evidence_options = {}
+        if persona.knowledge_context_mode == "section_window":
+            evidence_options["context_token_budget"] = answer_budget(
+                persona,
+                _estimate_gateway_input_tokens(base_payload["messages"]),
+                base_payload["max_tokens"],
+            )
         try:
             rag_context, citations = retrieve_persona_context(
                 db,
                 tenant_id=principal.tenant.id,
                 persona_id=persona.id,
                 query=latest_user_message[-4000:],
+                **evidence_options,
             )
         except Exception as exc:
             logger.warning(

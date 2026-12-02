@@ -10,6 +10,13 @@ import httpx
 
 LOCAL_PROVIDER = "http://127.0.0.1:18365/v1"
 EVIDENCE = "退货审批后七个工作日到账。"
+SECTION_QUERY = "旗舰闪换怎么申请？"
+SECTION_PARTS = (
+    "签收七天内可以申请。" + "请保留外包装和随附凭证。" * 4,
+    SECTION_QUERY + "请提交订单号和商品照片。" * 4,
+    "刻字定制品不适用。" + "已拆封配件将按购买时说明处理。" * 4,
+)
+OTHER_SECTION = "仓储仅限内部盘点。"
 
 
 class FixtureProvider(BaseHTTPRequestHandler):
@@ -20,20 +27,27 @@ class FixtureProvider(BaseHTTPRequestHandler):
         if self.path == "/v1/embeddings" and payload.get("dimensions") == 1536:
             result = {
                 "data": [
-                    {"index": i, "embedding": [1.0] + [0.0] * 1535}
-                    for i in range(len(payload["input"]))
+                    {"index": i, "embedding": ([0.0, 1.0] if SECTION_QUERY in text else [1.0, 0.0])
+                     + [0.0] * 1534}
+                    for i, text in enumerate(payload["input"])
                 ],
                 "usage": {"prompt_tokens": 10},
             }
         elif self.path == "/v1/rerank" and payload.get("model") == "fixture-rerank":
             docs = payload["documents"]
             assert payload["top_n"] == len(docs) and payload["return_documents"] is False
+            if payload["query"] == SECTION_QUERY and docs != [SECTION_PARTS[1]]:
+                return self.send_error(422, "expanded evidence sent to reranker")
             result = {"results": [
                 {"index": i, "relevance_score": 0.9 if "上海仓库" in s or "巴黎" in s else 0.2}
                 for i, s in enumerate(docs)
             ], "meta": {"tokens": {"input_tokens": 11}}}
         elif self.path == "/v1/chat/completions":
-            if not any(EVIDENCE in str(m["content"]) for m in payload["messages"]):
+            system = payload["messages"][0]["content"]
+            if payload["messages"][-1]["content"] == SECTION_QUERY:
+                if OTHER_SECTION in system or not all(part in system for part in SECTION_PARTS):
+                    return self.send_error(422, "missing or unrelated policy clause")
+            elif EVIDENCE not in system:
                 return self.send_error(422, "missing evidence in model context")
             if payload.get("stream"):
                 chunk = {"choices": [{"index": 0, "delta": {"content": "七个工作日。"}}]}
@@ -386,12 +400,100 @@ def run_smoke(client, parser_version):
                           ([kb["id"], other["id"]], 1)]:
         request(client, "PATCH", "/personas/" + persona["id"], json={"knowledge_base_ids": ids})
         assert len(request(client, "GET", policy_url)["config"]["knowledge_base_ids"]) == approved
-    fallback = request(client, "POST", "/personas/" + persona["id"] + "/knowledge-search",
-                       json={"query": chat["messages"][0]["content"]})["citations"]
+    fallback = request(
+        client,
+        "POST",
+        "/personas/" + persona["id"] + "/knowledge-search",
+        json={"query": chat["messages"][0]["content"]},
+    )["citations"]
     assert all(hit.pop("rerank_status") == "scope_unapproved" for hit in fallback)
     assert fallback == debug
     assert request(client, "DELETE", policy_url)["config"] is None
     print("Optional rerank: probe, preview/chat/SSE promotion and consent fallback passed.")
+    smoke_section_context(client, provider, persona, headers, route)
+
+
+def smoke_section_context(client, provider, persona, headers, route):
+    kb = request(
+        client,
+        "POST",
+        "/knowledge-bases",
+        json={
+            "name": "闪换政策",
+            "embedding_source": "byok",
+            "embedding_provider_id": provider["id"],
+            "embedding_model_name": "fixture-1536",
+            "chunk_size": 100,
+            "chunk_overlap": 0,
+            "retrieval_top_k": 1,
+            "retrieval_score_threshold": 0.95,
+        },
+    )
+    base = "/knowledge-bases/" + kb["id"]
+    text = "# 闪换条款\n\n" + "\n\n".join(SECTION_PARTS) + "\n\n# 仓储\n\n" + OTHER_SECTION
+    doc = request(
+        client,
+        "POST",
+        base + "/documents/upload",
+        files={"file": ("exchange.md", text.encode(), "text/markdown")},
+    )
+    wait_ready(
+        lambda: next(
+            d["status"] for d in request(client, "GET", base + "/documents") if d["id"] == doc["id"]
+        )
+    )
+    versions = base + "/index-versions"
+    generation = request(client, "GET", versions)["generation"]
+    built = request(
+        client,
+        "POST",
+        versions,
+        json={
+            "request_key": uuid4().hex,
+            "expected_generation": generation,
+            "config": {"parser_version": "structured_v1"},
+        },
+    )
+    release = versions + "/" + built["id"]
+    wait_ready(lambda: request(client, "GET", release)["status"])
+    request(client, "POST", release + "/publish", json={"expected_generation": generation})
+    path = "/personas/" + persona["id"]
+    saved = request(client, "PATCH", path, json={"knowledge_base_ids": [kb["id"]]})
+    assert saved["knowledge_context_mode"] == "matched_only"
+    question = {"query": SECTION_QUERY}
+    preview = path + "/knowledge-search"
+    plain = request(client, "POST", preview, json=question)["citations"]
+    assert len(plain) == 1 and "context_passages" not in plain[0]
+    request(
+        client,
+        "PATCH",
+        path,
+        json={
+            "knowledge_context_mode": "section_window",
+            "knowledge_context_tokens": 4096,
+            "model_context_window": 8192,
+        },
+    )
+    request(
+        client, "PUT", path + "/knowledge-rerank", json={**route, "knowledge_base_ids": [kb["id"]]}
+    )
+    debug = request(client, "POST", preview, json=question)
+    citations = debug["citations"]
+    assert len(citations) == 1 and citations[0]["rerank_status"] == "succeeded"
+    assert [part["text"] for part in citations[0]["context_passages"]] == list(SECTION_PARTS)
+    assert citations[0]["index_release_id"] == built["id"]
+    assert 0 < debug["context_used_upper_bound"] <= debug["context_budget_tokens"] == 4096
+    chat = {"model": persona["slug"], "messages": [{"role": "user", "content": SECTION_QUERY}]}
+    normal = request(client, "POST", "/v1/chat/completions", json=chat, headers=headers)
+    assert normal["supernova"]["citations"] == citations
+    stream = client.post("/v1/chat/completions", json={**chat, "stream": True}, headers=headers)
+    stream.raise_for_status()
+    frames = [line[6:] for line in stream.text.splitlines() if line.startswith("data: ")]
+    assert frames[-1] == "[DONE]" and json.loads(frames[-2])["supernova"]["citations"] == citations
+    request(client, "PATCH", path, json={"model_context_window": 512})
+    exhausted = request(client, "POST", preview, json=question)
+    assert exhausted["citations"] == [] and exhausted["context_budget_tokens"] == 0
+    print("Published section evidence: chat/SSE received all 3 clauses, rerank only the hit.")
 
 
 if __name__ == "__main__":

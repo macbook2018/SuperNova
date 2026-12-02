@@ -17,7 +17,9 @@ from app.api.deps import CurrentPrincipal, DatabaseSession
 from app.api.knowledge_lexical import router as lexical_router
 from app.api.knowledge_versions import document_history_router
 from app.api.knowledge_versions import router as index_versions_router
+from app.billing.metering import estimate_input_token_upper_bound
 from app.core.config import get_settings
+from app.knowledge.evidence import RAG_INTRO, answer_budget, wire_cost
 from app.knowledge.indexing import IndexConflict, prepare_legacy_change
 from app.knowledge.legacy_revisions import next_document_index_version
 from app.knowledge.parsers import validate_document_bytes
@@ -628,16 +630,25 @@ def search_persona_knowledge(
     db: DatabaseSession,
 ):
     tenant_id = principal.tenant.id
-    enabled = db.scalar(
-        select(Persona.enabled).where(Persona.id == persona_id, Persona.tenant_id == tenant_id)
+    persona = db.scalar(
+        select(Persona).where(Persona.id == persona_id, Persona.tenant_id == tenant_id)
     )
-    if enabled is None:
+    if persona is None:
         raise HTTPException(404, detail={"code": "persona_not_found", "message": "人格不存在"})
-    if not enabled:
+    if not persona.enabled:
         raise HTTPException(409, detail={"code": "persona_disabled", "message": "人格已停用"})
+    options = {}
+    if persona.knowledge_context_mode == "section_window":
+        messages = [
+            {"role": "system", "content": persona.system_prompt},
+            {"role": "user", "content": payload.query},
+        ]
+        options["context_token_budget"] = answer_budget(
+            persona, estimate_input_token_upper_bound(messages), persona.max_tokens
+        )
     try:
-        _, citations = retrieve_persona_context(
-            db, tenant_id=tenant_id, persona_id=persona_id, query=payload.query
+        context, citations = retrieve_persona_context(
+            db, tenant_id=tenant_id, persona_id=persona_id, query=payload.query, **options
         )
     except ValueError as exc:
         raise HTTPException(
@@ -655,7 +666,13 @@ def search_persona_knowledge(
                 "message": "关联知识库暂时无法检索，请稍后重试",
             },
         ) from exc
-    return {"persona_id": persona_id, "query": payload.query, "citations": citations}
+    result = {"persona_id": persona_id, "query": payload.query, "citations": citations}
+    if options:
+        result.update(
+            context_budget_tokens=options["context_token_budget"],
+            context_used_upper_bound=wire_cost(RAG_INTRO + context) if context else 0,
+        )
+    return result
 
 
 @router.post(

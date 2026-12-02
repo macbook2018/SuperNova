@@ -134,6 +134,20 @@ class PersonaKnowledgeSearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=4000)
 
 
+class ContextPassage(BaseModel):
+    kind: Literal["match", "section", "neighbor"]
+    chunk_id: UUID
+    chunk_index: int
+    chunk_start: int
+    chunk_end: int
+    text: str
+    content_origin: Literal["source", "manual"]
+    source_spans: list[dict] | None = None
+    locations: list[dict] | None = None
+    source_chunk_ids: list[str] | None = None
+    original_locations: list[dict] | None = None
+
+
 class PersonaKnowledgeCitation(BaseModel):
     # Preserve the structured/manual source fields emitted by the chat gateway.
     model_config = ConfigDict(extra="allow")
@@ -146,6 +160,8 @@ class PersonaKnowledgeCitation(BaseModel):
     snippet: str
     score: float
     ranking_mode: Literal["cross_kb_rrf", "cross_kb_interleaved"] | None = None
+    context_passages: list[ContextPassage] | None = None
+    document_index_version: int | None = None
     rerank_status: str | None = None
     rerank_score: float | None = None
     retrieval_rank: int | None = None
@@ -159,6 +175,8 @@ class PersonaKnowledgeSearchResponse(BaseModel):
     persona_id: UUID
     query: str
     citations: list[PersonaKnowledgeCitation]
+    context_budget_tokens: int | None = None
+    context_used_upper_bound: int | None = None
 
 
 class KnowledgeSearchRequest(BaseModel):

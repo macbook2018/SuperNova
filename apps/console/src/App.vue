@@ -462,6 +462,9 @@ const personaForm = ref({
   top_p: 1,
   max_tokens: 2048,
   knowledge_base_ids: [] as string[],
+  knowledge_context_mode: 'matched_only' as 'matched_only' | 'section_window',
+  knowledge_context_tokens: 4096,
+  model_context_window: 8192,
   enabled: true,
 })
 function newPersonaSlug(): string {
@@ -483,6 +486,9 @@ function editPersona(persona?: PersonaView) {
         top_p: persona.top_p,
         max_tokens: persona.max_tokens,
         knowledge_base_ids: [...persona.knowledge_base_ids],
+        knowledge_context_mode: persona.knowledge_context_mode,
+        knowledge_context_tokens: persona.knowledge_context_tokens,
+        model_context_window: persona.model_context_window,
         enabled: persona.enabled,
       }
     : {
@@ -498,6 +504,9 @@ function editPersona(persona?: PersonaView) {
         top_p: 1,
         max_tokens: 2048,
         knowledge_base_ids: [],
+        knowledge_context_mode: 'matched_only',
+        knowledge_context_tokens: 4096,
+        model_context_window: 8192,
         enabled: true,
       }
   personaModal.value = true
@@ -537,6 +546,12 @@ async function savePersona() {
       !Number.isInteger(personaForm.value.max_tokens) ||
       personaForm.value.max_tokens < 1 || personaForm.value.max_tokens > 65536) {
     notify('模型参数超出允许范围，请检查 Temperature、Top P 和最大输出 Token')
+    return
+  }
+  const { knowledge_context_tokens: budget, model_context_window: window } = personaForm.value
+  if (!Number.isInteger(budget) || budget < 256 || budget > 32768 ||
+      !Number.isInteger(window) || window < 512 || window > 2097152) {
+    notify('请检查知识上下文预算和回答模型的上下文窗口')
     return
   }
   const payload: Record<string, unknown> = {
@@ -1215,6 +1230,14 @@ async function revokeKey(key: ApiKey) {
    <label>最大输出 Token<input v-model.number="personaForm.max_tokens" type="number" min="1" max="65536"></label>
    <div class="form-switch"><div><b>启用人格</b><small>停用后，后续 API 网关将拒绝调用此人格。</small></div><button class="toggle" :class="{on:personaForm.enabled}" @click="personaForm.enabled=!personaForm.enabled"></button></div>
    <div class="full"><b class="form-section-title">关联知识库</b><div v-if="kbs.length" class="checkbox-grid"><label v-for="kb in kbs" :key="kb.id"><input v-model="personaForm.knowledge_base_ids" type="checkbox" :value="kb.id"><span>{{kb.name}}</span></label></div><small v-else class="form-hint">尚无知识库，可先创建知识库后再关联。</small></div>
+   <label class="full">知识上下文<select v-model="personaForm.knowledge_context_mode">
+    <option value="matched_only">仅使用命中片段</option><option value="section_window">补充章节上下文</option>
+   </select></label>
+   <template v-if="personaForm.knowledge_context_mode === 'section_window'">
+    <label>知识上下文预算（Token）<input v-model.number="personaForm.knowledge_context_tokens" type="number" min="256" max="32768"></label>
+    <label>回答模型上下文窗口（Token）<input v-model.number="personaForm.model_context_window" type="number" min="512" max="2097152"></label>
+    <small class="full form-hint">请按回答模型的容量填写窗口。系统会先预留对话和输出空间，再加入同章节的证据。</small>
+   </template>
    <PersonaRerank v-if="editingId && currentTenant?.role === 'owner'" :key="'rerank-' + editingId" :persona-id="editingId" :providers="providers" :books="kbs.filter(k => k.enabled && personas.find(p => p.id === editingId)?.knowledge_base_ids.includes(k.id))" />
    <PersonaKnowledgeSearch v-if="editingId && personas.some(p => p.id === editingId && p.enabled && p.knowledge_base_ids.length)" :key="editingId" :persona-id="editingId" />
   </div>
