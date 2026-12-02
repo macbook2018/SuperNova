@@ -281,6 +281,9 @@ export interface BillingPlan {
   revision: number
   name: string
   billing_interval: 'month' | 'year'
+  effective_from: string
+  effective_until: string | null
+  currency_exponent: number
   currency: string
   subscription_price_minor: number
   status: string

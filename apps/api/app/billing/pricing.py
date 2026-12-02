@@ -5,7 +5,22 @@ updates, reservation actions or DB writes happen in this module.
 """
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
+
+from app.models.billing import BillingPlan
+
+
+def plan_is_effective(plan: BillingPlan, now: datetime) -> bool:
+    # SQLite returns stored UTC timestamps without an offset.
+    def utc(value: datetime) -> datetime:
+        return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+    return (
+        plan.status == "active"
+        and (plan.effective_from is None or utc(plan.effective_from) <= now)
+        and (plan.effective_until is None or now < utc(plan.effective_until))
+    )
 
 
 @dataclass(frozen=True)

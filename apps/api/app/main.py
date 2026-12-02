@@ -19,6 +19,7 @@ from app.api.gateway import router as gateway_router
 from app.api.health import router as health_router
 from app.api.knowledge import router as knowledge_router
 from app.api.knowledge_rerank import router as knowledge_rerank_router
+from app.api.payments import router as payments_router
 from app.api.platform_admin import router as platform_admin_router
 from app.api.platform_analytics import router as platform_analytics_router
 from app.api.platform_models import router as platform_models_router
@@ -50,6 +51,7 @@ app.include_router(platform_analytics_router)
 app.include_router(platform_models_router)
 app.include_router(platform_operations_router)
 app.include_router(billing_router)
+app.include_router(payments_router)
 app.include_router(embedding_models_router)
 app.include_router(gateway_router)
 app.include_router(usage_router)
@@ -160,6 +162,6 @@ asgi_app = CORSMiddleware(
     app=app,
     allow_origins=settings.allowed_origins,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Request-ID", "Idempotency-Key"],
 )

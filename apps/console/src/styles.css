@@ -152,3 +152,26 @@
 .document-row .row-actions{flex-flow:row wrap;align-items:center}
 @media(max-width:640px){.document-row{grid-template-columns:1fr auto}.document-row .row-actions{grid-column:1/-1}}
 .row-actions .preview-link{width:auto;padding:0 8px;white-space:nowrap;color:#3268b7;font-size:12px}
+
+.billing-tabs { display: flex; gap: 6px; margin: 0 0 18px; border-bottom: 1px solid var(--line, #dce3ec); }
+.billing-tabs button { border: 0; background: transparent; color: #526176; padding: 9px 12px; border-bottom: 2px solid transparent; }
+.billing-tabs button[aria-pressed="true"] { color: #235db8; border-color: #397cf6; font-weight: 650; }
+.billing-panel { margin-bottom: 16px; }
+.billing-form { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px; margin: 12px 0; }
+.billing-form label { display: grid; gap: 5px; font-size: 13px; color: #46556f; }
+.billing-form input:not([type="checkbox"]), .billing-form select, .billing-form textarea { min-height: 36px; max-width: 100%; border: 1px solid #c7d1df; border-radius: 6px; background: white; padding: 6px 9px; font: inherit; }
+.billing-form .billing-check { display: inline-flex; align-items: center; gap: 6px; }
+.billing-feedback { padding: 8px 12px; border-radius: 6px; background: #e9f3ef; color: #245741; overflow-wrap: anywhere; }
+.billing-feedback[role="alert"] { background: #fff1ef; color: #9d3529; }
+.billing-table-wrap { overflow-x: auto; }
+.billing-table { width: 100%; border-collapse: collapse; text-align: left; font-size: 13px; }
+.billing-table th, .billing-table td { padding: 9px 8px; border-bottom: 1px solid #e6ebf2; vertical-align: top; }
+.billing-table th { color: #637187; font-size: 12px; white-space: nowrap; }
+.billing-table small { display: block; margin: 3px 0; color: #526176; }
+.billing-table code, .billing-panel dd, .billing-panel pre { overflow-wrap: anywhere; }
+.billing-panel details { margin: 8px 0; }
+.billing-panel summary { cursor: pointer; }
+.billing-panel dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; font-size: 13px; }
+.billing-panel dd { margin: 0; }
+.billing-panel pre { white-space: pre-wrap; }
+.billing-actions { display: flex; flex-wrap: wrap; gap: 6px; }

@@ -1,0 +1,281 @@
+from datetime import UTC, datetime
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.api.deps import CurrentPrincipal, DatabaseSession, Principal
+from app.api.platform_admin import record_platform_audit, require_platform_permission
+from app.billing import commercial, finance, payments
+from app.billing.money import currency_minor_unit_exponent
+from app.billing.payment_journal import pending_topup_refunds_minor, wallet_balance_minor
+from app.billing.payment_provider import ProviderEvent, simulator_enabled
+from app.models.billing import TenantBillingPolicy
+from app.models.payments import PaymentOrder
+from app.schemas.payments import (
+    CancellationRead,
+    DifferenceReview,
+    InvoiceCreate,
+    OrderCreate,
+    OrderRead,
+    PaymentReconciliationCreate,
+    PolicyRead,
+    PolicyUpdate,
+    RefundCreate,
+    RefundRead,
+)
+
+router = APIRouter(tags=["订单与结算"])
+IdempotencyKey = Annotated[
+    str, Header(alias="Idempotency-Key", min_length=1, max_length=128, pattern=r"^[!-~]+$")
+]
+PageLimit = Annotated[int, Query(ge=1, le=100)]
+Offset = Annotated[int, Query(ge=0)]
+
+
+def billing_manager(principal: CurrentPrincipal) -> Principal:
+    if principal.membership.role not in {"owner", "admin"}:
+        raise HTTPException(
+            403,
+            detail={"code": "billing_manager_required", "message": "需要工作空间账务管理权限"},
+        )
+    return principal
+
+
+BillingManager = Annotated[Principal, Depends(billing_manager)]
+
+
+@router.post("/billing/orders", response_model=OrderRead, status_code=201)
+def create_order(
+    payload: OrderCreate,
+    principal: BillingManager,
+    db: DatabaseSession,
+    idempotency_key: IdempotencyKey,
+):
+    order = payments.create_order(
+        db,
+        principal.tenant.id,
+        actor_user_id=principal.user.id,
+        idempotency_key=idempotency_key,
+        **payload.model_dump(),
+    )
+    db.commit()
+    return order
+
+
+@router.get("/billing/orders", response_model=list[OrderRead])
+def list_orders(
+    principal: CurrentPrincipal, db: DatabaseSession, limit: PageLimit = 50, offset: Offset = 0
+):
+    return db.scalars(
+        select(PaymentOrder)
+        .where(PaymentOrder.tenant_id == principal.tenant.id)
+        .order_by(PaymentOrder.created_at.desc(), PaymentOrder.id.desc())
+        .offset(offset)
+        .limit(limit)
+    ).all()
+
+
+@router.get("/billing/orders/{order_id}", response_model=OrderRead)
+def get_order(order_id: UUID, principal: CurrentPrincipal, db: DatabaseSession):
+    order = db.scalar(
+        select(PaymentOrder).where(
+            PaymentOrder.id == order_id, PaymentOrder.tenant_id == principal.tenant.id
+        )
+    )
+    if order is None:
+        raise HTTPException(404, detail={"code": "order_not_found", "message": "找不到订单"})
+    return order
+
+
+@router.post("/billing/orders/{order_id}/query", response_model=OrderRead)
+def query_order(order_id: UUID, principal: BillingManager, db: DatabaseSession):
+    order = payments.query_order(db, principal.tenant.id, order_id, actor_user_id=principal.user.id)
+    db.commit()
+    return order
+
+
+@router.post("/billing/orders/{order_id}/refunds", response_model=RefundRead, status_code=201)
+def request_refund(
+    order_id: UUID,
+    payload: RefundCreate,
+    principal: BillingManager,
+    db: DatabaseSession,
+    idempotency_key: IdempotencyKey,
+):
+    refund = payments.request_refund(
+        db,
+        principal.tenant.id,
+        order_id,
+        amount_minor=payload.amount_minor,
+        actor_user_id=principal.user.id,
+        idempotency_key=idempotency_key,
+    )
+    db.commit()
+    return refund
+
+
+async def callback_body(request: Request) -> bytes:
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > payments.PAYMENT_EVENT_MAX_BYTES:
+            raise HTTPException(413, detail="支付通知超过大小限制")
+        body.extend(chunk)
+    return bytes(body)
+
+
+@router.post(
+    "/billing/payments/simulator/webhook",
+    description="仅供测试商户使用。X-Payment-Signature 为原始请求体的 HMAC-SHA256 十六进制值。",
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {"application/json": {"schema": ProviderEvent.model_json_schema()}},
+        }
+    },
+)
+def payment_webhook(
+    db: DatabaseSession,
+    raw_body: Annotated[bytes, Depends(callback_body)],
+    signature: Annotated[str, Header(alias="X-Payment-Signature")],
+) -> dict:
+    order = payments.accept_callback(db, raw_body, signature)
+    db.commit()
+    return {"id": order.id, "state": order.state}
+
+
+def _policy(db: DatabaseSession, tenant_id: UUID) -> PolicyRead:
+    policy = db.get(TenantBillingPolicy, tenant_id)
+    currency = policy.currency if policy else "CNY"
+    return PolicyRead(
+        currency=currency,
+        currency_exponent=currency_minor_unit_exponent(currency),
+        overage_enabled=policy.overage_enabled if policy else False,
+        overage_budget_minor=policy.overage_budget_minor if policy else 0,
+        overage_resource_codes=(policy.overage_resource_codes or []) if policy else [],
+        overage_effective_at=policy.overage_effective_at if policy else None,
+        overage_collection_available=commercial.overage_collection_available(),
+        simulator_enabled=simulator_enabled(),
+        last_subscription_term=commercial.latest_subscription_term(
+            db, tenant_id, datetime.now(UTC)
+        ),
+        balance_minor=wallet_balance_minor(db, tenant_id, currency),
+        pending_refunds_minor=pending_topup_refunds_minor(db, tenant_id, currency),
+    )
+
+
+@router.get("/billing/policy", response_model=PolicyRead)
+def get_policy(principal: CurrentPrincipal, db: DatabaseSession):
+    return _policy(db, principal.tenant.id)
+
+
+@router.put("/billing/policy", response_model=PolicyRead)
+def set_policy(payload: PolicyUpdate, principal: BillingManager, db: DatabaseSession):
+    commercial.set_overage_policy(
+        db,
+        principal.tenant.id,
+        actor_user_id=principal.user.id,
+        enabled=payload.overage_enabled,
+        budget_minor=payload.overage_budget_minor,
+        resource_codes=payload.overage_resource_codes,
+    )
+    db.commit()
+    return _policy(db, principal.tenant.id)
+
+
+@router.post("/billing/subscription/cancel", response_model=CancellationRead)
+def cancel_subscription(principal: BillingManager, db: DatabaseSession):
+    subscription = commercial.cancel_subscription(
+        db, principal.tenant.id, actor_user_id=principal.user.id
+    )
+    db.commit()
+    return subscription
+
+
+@router.get("/billing/statement")
+def tenant_statement(
+    principal: CurrentPrincipal, db: DatabaseSession, limit: PageLimit = 50, offset: Offset = 0
+) -> dict:
+    return finance.tenant_statement(db, principal.tenant.id, limit=limit, offset=offset)
+
+
+@router.post("/billing/invoices", status_code=201)
+def request_invoice(payload: InvoiceCreate, principal: BillingManager, db: DatabaseSession) -> dict:
+    invoice = finance.request_invoice(
+        db, principal.tenant.id, principal.user.id, **payload.model_dump()
+    )
+    db.commit()
+    return invoice
+
+
+@router.get("/admin/billing/payment-reconciliations")
+def list_reconciliations(
+    principal: CurrentPrincipal, db: DatabaseSession, limit: PageLimit = 50
+) -> list[dict]:
+    require_platform_permission(principal, "platform.billing.read")
+    return finance.list_reports(db, limit=limit)
+
+
+@router.get("/admin/billing/payment-reconciliations/{run_id}")
+def get_reconciliation(run_id: UUID, principal: CurrentPrincipal, db: DatabaseSession) -> dict:
+    require_platform_permission(principal, "platform.billing.read")
+    return finance.get_report(db, run_id)
+
+
+def reconciliation_session(db: DatabaseSession) -> Session:
+    # Establish the report snapshot before authentication first queries this session.
+    if db.get_bind().dialect.name == "postgresql":
+        db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+    return db
+
+
+@router.post("/admin/billing/payment-reconciliations", status_code=201)
+def reconcile_day(
+    payload: PaymentReconciliationCreate,
+    db: Annotated[Session, Depends(reconciliation_session)],
+    principal: CurrentPrincipal,
+    request: Request,
+) -> dict:
+    require_platform_permission(principal, "platform.billing.manage")
+    run = finance.reconcile_day(db, principal.user.id, payload.business_date)
+    record_platform_audit(
+        db,
+        actor_user_id=principal.user.id,
+        target_user_id=None,
+        action="platform.billing.payment_reconciliation.run",
+        resource_type="payment_reconciliation",
+        resource_id=str(run["id"]),
+        reason="执行支付渠道日终对账",
+        request_id=request.state.request_id,
+        details={"business_date": str(payload.business_date)},
+    )
+    db.commit()
+    return run
+
+
+@router.post("/admin/billing/payment-reconciliations/{run_id}/differences/{difference_id}/review")
+def review_difference(
+    run_id: UUID,
+    difference_id: UUID,
+    payload: DifferenceReview,
+    principal: CurrentPrincipal,
+    db: DatabaseSession,
+    request: Request,
+) -> dict:
+    require_platform_permission(principal, "platform.billing.manage")
+    result = finance.review_difference(db, principal.user.id, run_id, difference_id, payload.note)
+    record_platform_audit(
+        db,
+        actor_user_id=principal.user.id,
+        target_user_id=None,
+        action="platform.billing.payment_reconciliation.review",
+        resource_type="payment_difference",
+        resource_id=str(difference_id),
+        reason=payload.note,
+        request_id=request.state.request_id,
+        details={"run_id": str(run_id)},
+    )
+    db.commit()
+    return result

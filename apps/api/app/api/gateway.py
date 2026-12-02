@@ -448,8 +448,6 @@ def _record_usage(
         latency_ms=max(0, latency_ms),
         error_code=error_code,
     )
-    db.add(record)
-    db.flush()
     if reservation_id is not None:
         finalize_gateway_request(
             db,
@@ -461,6 +459,7 @@ def _record_usage(
             response_json=response_json,
         )
     else:
+        db.add(record)
         db.commit()
 
 
@@ -498,8 +497,6 @@ def _record_audio_transcription_usage(
         latency_ms=max(0, latency_ms),
         error_code=error_code,
     )
-    db.add(record)
-    db.flush()
     finalize_gateway_request(
         db,
         reservation_id=reservation_id,

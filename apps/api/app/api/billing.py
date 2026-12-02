@@ -8,6 +8,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import CurrentPrincipal, DatabaseSession
 from app.api.platform_admin import record_platform_audit, require_platform_permission
+from app.billing.commercial import current_subscription_statuses
 from app.billing.entitlements import (
     _subscription_read,
     build_entitlement_snapshot,
@@ -20,6 +21,7 @@ from app.billing.metering import (
     settle_unknown_reservation_with_usage,
 )
 from app.billing.money import currency_minor_unit_exponent
+from app.billing.pricing import plan_is_effective
 from app.models.billing import (
     BillingLedgerAccount,
     BillingLedgerPosting,
@@ -67,6 +69,9 @@ def _plan_read(db, plan: BillingPlan) -> BillingPlanRead:
         name=plan.name,
         billing_interval=plan.billing_interval,
         currency=plan.currency,
+        effective_from=plan.effective_from,
+        effective_until=plan.effective_until,
+        currency_exponent=plan.currency_exponent,
         subscription_price_minor=plan.subscription_price_minor,
         status=plan.status,
         entitlements=[BillingPlanEntitlementRead.model_validate(item) for item in entitlements],
@@ -84,7 +89,8 @@ def list_billing_plans(
         .where(BillingPlan.status == "active")
         .order_by(BillingPlan.subscription_price_minor.asc(), BillingPlan.code.asc())
     ).all()
-    return [_plan_read(db, plan) for plan in plans]
+    now = datetime.now(UTC)
+    return [_plan_read(db, plan) for plan in plans if plan_is_effective(plan, now)]
 
 
 @router.get("/billing/subscription", response_model=TenantSubscriptionRead | None)
@@ -125,6 +131,9 @@ def create_billing_plan(
         name=payload.name,
         billing_interval=payload.billing_interval,
         currency=payload.currency,
+        effective_from=payload.effective_from or datetime.now(UTC),
+        effective_until=payload.effective_until,
+        minor_unit_exponent=currency_minor_unit_exponent(payload.currency),
         subscription_price_minor=payload.subscription_price_minor,
         status=payload.status,
     )
@@ -184,7 +193,7 @@ def assign_tenant_subscription(
     request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ) -> TenantSubscriptionRead:
     require_platform_permission(principal, "platform.billing.manage")
-    tenant = db.get(Tenant, tenant_id)
+    tenant = db.scalar(select(Tenant).where(Tenant.id == tenant_id).with_for_update())
     if tenant is None:
         raise HTTPException(
             status_code=404,
@@ -201,7 +210,7 @@ def assign_tenant_subscription(
     existing = db.scalar(
         select(TenantSubscription).where(
             TenantSubscription.tenant_id == tenant_id,
-            TenantSubscription.status.in_(("active", "trialing")),
+            TenantSubscription.status.in_(current_subscription_statuses()),
             TenantSubscription.current_period_end > now,
         )
     )
@@ -217,7 +226,7 @@ def assign_tenant_subscription(
     expired = db.scalars(
         select(TenantSubscription).where(
             TenantSubscription.tenant_id == tenant_id,
-            TenantSubscription.status.in_(("active", "trialing")),
+            TenantSubscription.status.in_(current_subscription_statuses()),
             TenantSubscription.current_period_end <= now,
         )
     ).all()
@@ -245,6 +254,7 @@ def assign_tenant_subscription(
         policy = TenantBillingPolicy(tenant_id=tenant_id)
         db.add(policy)
     policy.currency = plan.currency
+    policy.legacy_byok_compatible = False
     try:
         db.commit()
     except IntegrityError:
@@ -471,6 +481,7 @@ def list_billing_reconciliation_runs(
     require_platform_permission(principal, "platform.billing.read")
     rows = db.scalars(
         select(BillingReconciliationRun)
+        .where(BillingReconciliationRun.report_json["source"].as_string().is_(None))
         .order_by(BillingReconciliationRun.created_at.desc())
         .limit(limit)
     ).all()

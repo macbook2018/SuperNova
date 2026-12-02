@@ -29,6 +29,7 @@ from app.models.chat_import import (
     ChatSource,
 )
 from app.models.chunk_drafts import ChunkDraft, ChunkDraftChange, DraftChunk
+from app.models.finance import InvoiceRequest, PaymentDifference
 from app.models.identity import ApiKey, RefreshSession, Tenant, TenantMembership, User
 from app.models.knowledge import (
     KnowledgeChunk,
@@ -50,6 +51,7 @@ from app.models.lexical import (
     KnowledgeLexicalPosting,
     KnowledgeLexicalTerm,
 )
+from app.models.payments import PaymentEvent, PaymentOrder, PaymentRefund, SimulatorRecord
 from app.models.platform_rbac import (
     PlatformAdminAuditLog,
     PlatformPermission,
@@ -84,6 +86,12 @@ __all__ = [
     "ChunkDraft",
     "ChunkDraftChange",
     "DraftChunk",
+    "InvoiceRequest",
+    "PaymentDifference",
+    "PaymentEvent",
+    "PaymentOrder",
+    "PaymentRefund",
+    "SimulatorRecord",
     "KnowledgeBase",
     "KnowledgeChunk",
     "KnowledgeDocument",

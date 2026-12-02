@@ -5,11 +5,13 @@ from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.billing.commercial import current_subscription_statuses, prepaid_resource_allowed
 from app.models.billing import (
     BillingPlan,
     BillingPlanEntitlement,
     BillingReservation,
     BillingReservationItem,
+    BillingUsageEvent,
     TenantBillingPolicy,
     TenantSubscription,
 )
@@ -36,7 +38,7 @@ def get_current_subscription(
         .join(BillingPlan, BillingPlan.id == TenantSubscription.plan_id)
         .where(
             TenantSubscription.tenant_id == tenant_id,
-            TenantSubscription.status.in_(("active", "trialing")),
+            TenantSubscription.status.in_(current_subscription_statuses()),
             TenantSubscription.current_period_start <= current,
             TenantSubscription.current_period_end > current,
         )
@@ -69,7 +71,20 @@ def _period_usage(
     start: datetime,
     end: datetime,
     resource_code: str,
+    *,
+    sandbox_term: UUID | None = None,
 ) -> int:
+    if sandbox_term is not None:
+        # A late completion belongs to the term that admitted the request.
+        return int(db.scalar(
+            select(func.coalesce(func.sum(BillingUsageEvent.quantity_units), 0))
+            .join(BillingReservation, BillingReservation.id == BillingUsageEvent.reservation_id)
+            .where(
+                BillingReservation.tenant_id == tenant_id,
+                BillingReservation.subscription_id == sandbox_term,
+                BillingUsageEvent.resource_code == resource_code,
+            )
+        ))
     base = (
         UsageRecord.tenant_id == tenant_id,
         UsageRecord.created_at >= start,
@@ -131,8 +146,7 @@ def _reserved_usage(
 
 
 def _effective_limit(entitlement: BillingPlanEntitlement) -> int:
-    # Phase 5C records shadow ratings but still blocks at included usage.
-    # Live overage collection remains disabled until Phase 5D.
+    # Baseline allowance before any separately authorized prepaid overage.
     if entitlement.hard_limit_units is None:
         return entitlement.included_units
     return min(entitlement.included_units, entitlement.hard_limit_units)
@@ -156,7 +170,7 @@ def build_entitlement_snapshot(db: Session, tenant_id: UUID) -> BillingEntitleme
     current = get_current_subscription(db, tenant_id)
     if current is None:
         return BillingEntitlementsRead(
-            legacy_unmetered=False,
+            legacy_unmetered=policy.legacy_byok_compatible,
             subscription=None,
             resources=[],
         )
@@ -170,6 +184,7 @@ def build_entitlement_snapshot(db: Session, tenant_id: UUID) -> BillingEntitleme
             subscription.current_period_start,
             subscription.current_period_end,
             code,
+            sandbox_term=subscription.id if subscription.status == "sandbox" else None,
         )
         reserved = _reserved_usage(
             db,
@@ -189,7 +204,9 @@ def build_entitlement_snapshot(db: Session, tenant_id: UUID) -> BillingEntitleme
                 used_units=used,
                 reserved_units=reserved,
                 remaining_units=max(0, limit - used - reserved),
-                overage_behavior="block",
+                overage_behavior=(
+                    "prepaid" if prepaid_resource_allowed(policy, subscription, item) else "block"
+                ),
             )
         )
     return BillingEntitlementsRead(
@@ -213,6 +230,8 @@ def check_gateway_entitlements(
         return
 
     current = get_current_subscription(db, tenant_id)
+    if current is None and model_source == "byok" and policy and policy.legacy_byok_compatible:
+        return
     if current is None and not require_active_subscription:
         # Before Phase 5D, API access remains available without a commercial
         # subscription. Once enabled, active subscriptions and plan entitlements
@@ -258,9 +277,14 @@ def check_gateway_entitlements(
             subscription.current_period_start,
             subscription.current_period_end,
             code,
+            sandbox_term=subscription.id if subscription.status == "sandbox" else None,
         )
         limit = _effective_limit(item)
         requested = max_output_tokens if code == "platform_output_tokens" else 0
+        if prepaid_resource_allowed(policy, subscription, item):
+            if item.hard_limit_units is None:
+                continue
+            limit = item.hard_limit_units
         if used >= limit or (requested and used + requested > limit):
             raise HTTPException(
                 status_code=429,
