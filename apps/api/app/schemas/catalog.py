@@ -193,6 +193,9 @@ class PersonaCreate(BaseModel):
     model_name: str | None = Field(default=None, min_length=1, max_length=120)
     temperature: float = Field(default=0.7, ge=0, le=2)
     top_p: float = Field(default=1.0, ge=0, le=1)
+    knowledge_query_mode: Literal["latest_only", "followup_local_v1"] = "latest_only"
+    knowledge_query_history_tokens: int = Field(default=512, ge=32, le=2048)
+    knowledge_query_timeout_ms: int = Field(default=400, ge=50, le=1500)
     knowledge_context_mode: Literal["matched_only", "section_window"] = "matched_only"
     knowledge_context_tokens: int = Field(default=4096, ge=256, le=32768)
     model_context_window: int = Field(default=8192, ge=512, le=2097152)
@@ -237,6 +240,9 @@ class PersonaUpdate(BaseModel):
     model_name: str | None = Field(default=None, min_length=1, max_length=120)
     temperature: float | None = Field(default=None, ge=0, le=2)
     top_p: float | None = Field(default=None, ge=0, le=1)
+    knowledge_query_mode: Literal["latest_only", "followup_local_v1"] | None = None
+    knowledge_query_history_tokens: int | None = Field(default=None, ge=32, le=2048)
+    knowledge_query_timeout_ms: int | None = Field(default=None, ge=50, le=1500)
     knowledge_context_mode: Literal["matched_only", "section_window"] | None = None
     knowledge_context_tokens: int | None = Field(default=None, ge=256, le=32768)
     model_context_window: int | None = Field(default=None, ge=512, le=2097152)
@@ -279,6 +285,9 @@ class PersonaRead(BaseModel):
     model_name: str
     temperature: float
     top_p: float
+    knowledge_query_mode: Literal["latest_only", "followup_local_v1"]
+    knowledge_query_history_tokens: int
+    knowledge_query_timeout_ms: int
     knowledge_context_mode: Literal["matched_only", "section_window"]
     knowledge_context_tokens: int
     model_context_window: int

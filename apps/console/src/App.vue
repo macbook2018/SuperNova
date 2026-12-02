@@ -462,6 +462,9 @@ const personaForm = ref({
   top_p: 1,
   max_tokens: 2048,
   knowledge_base_ids: [] as string[],
+  knowledge_query_mode: 'latest_only' as 'latest_only' | 'followup_local_v1',
+  knowledge_query_history_tokens: 512,
+  knowledge_query_timeout_ms: 400,
   knowledge_context_mode: 'matched_only' as 'matched_only' | 'section_window',
   knowledge_context_tokens: 4096,
   model_context_window: 8192,
@@ -486,6 +489,9 @@ function editPersona(persona?: PersonaView) {
         top_p: persona.top_p,
         max_tokens: persona.max_tokens,
         knowledge_base_ids: [...persona.knowledge_base_ids],
+        knowledge_query_mode: persona.knowledge_query_mode,
+        knowledge_query_history_tokens: persona.knowledge_query_history_tokens,
+        knowledge_query_timeout_ms: persona.knowledge_query_timeout_ms,
         knowledge_context_mode: persona.knowledge_context_mode,
         knowledge_context_tokens: persona.knowledge_context_tokens,
         model_context_window: persona.model_context_window,
@@ -504,6 +510,9 @@ function editPersona(persona?: PersonaView) {
         top_p: 1,
         max_tokens: 2048,
         knowledge_base_ids: [],
+        knowledge_query_mode: 'latest_only',
+        knowledge_query_history_tokens: 512,
+        knowledge_query_timeout_ms: 400,
         knowledge_context_mode: 'matched_only',
         knowledge_context_tokens: 4096,
         model_context_window: 8192,
@@ -546,6 +555,12 @@ async function savePersona() {
       !Number.isInteger(personaForm.value.max_tokens) ||
       personaForm.value.max_tokens < 1 || personaForm.value.max_tokens > 65536) {
     notify('模型参数超出允许范围，请检查 Temperature、Top P 和最大输出 Token')
+    return
+  }
+  const { knowledge_query_history_tokens: history, knowledge_query_timeout_ms: timeout } = personaForm.value
+  if (!Number.isInteger(history) || history < 32 || history > 2048 ||
+      !Number.isInteger(timeout) || timeout < 50 || timeout > 1500) {
+    notify('请检查追问历史预算和补查时限')
     return
   }
   const { knowledge_context_tokens: budget, model_context_window: window } = personaForm.value
@@ -1230,6 +1245,14 @@ async function revokeKey(key: ApiKey) {
    <label>最大输出 Token<input v-model.number="personaForm.max_tokens" type="number" min="1" max="65536"></label>
    <div class="form-switch"><div><b>启用人格</b><small>停用后，后续 API 网关将拒绝调用此人格。</small></div><button class="toggle" :class="{on:personaForm.enabled}" @click="personaForm.enabled=!personaForm.enabled"></button></div>
    <div class="full"><b class="form-section-title">关联知识库</b><div v-if="kbs.length" class="checkbox-grid"><label v-for="kb in kbs" :key="kb.id"><input v-model="personaForm.knowledge_base_ids" type="checkbox" :value="kb.id"><span>{{kb.name}}</span></label></div><small v-else class="form-hint">尚无知识库，可先创建知识库后再关联。</small></div>
+   <label class="full">追问检索<select v-model="personaForm.knowledge_query_mode">
+    <option value="latest_only">只检索当前问题</option><option value="followup_local_v1">结合本次对话补查</option>
+   </select></label>
+   <template v-if="personaForm.knowledge_query_mode === 'followup_local_v1'">
+    <label>追问历史预算（Token）<input v-model.number="personaForm.knowledge_query_history_tokens" type="number" min="32" max="2048"></label>
+    <label>补查时限（毫秒）<input v-model.number="personaForm.knowledge_query_timeout_ms" type="number" min="50" max="1500"></label>
+    <small class="full">从本次请求的客户原话中补全简短追问，在已关联的知识库本地检索。客户端需要随请求带上同一会话的历史消息。</small>
+   </template>
    <label class="full">知识上下文<select v-model="personaForm.knowledge_context_mode">
     <option value="matched_only">仅使用命中片段</option><option value="section_window">补充章节上下文</option>
    </select></label>
@@ -1239,7 +1262,7 @@ async function revokeKey(key: ApiKey) {
     <small class="full form-hint">请按回答模型的容量填写窗口。系统会先预留对话和输出空间，再加入同章节的证据。</small>
    </template>
    <PersonaRerank v-if="editingId && currentTenant?.role === 'owner'" :key="'rerank-' + editingId" :persona-id="editingId" :providers="providers" :books="kbs.filter(k => k.enabled && personas.find(p => p.id === editingId)?.knowledge_base_ids.includes(k.id))" />
-   <PersonaKnowledgeSearch v-if="editingId && personas.some(p => p.id === editingId && p.enabled && p.knowledge_base_ids.length)" :key="editingId" :persona-id="editingId" />
+   <PersonaKnowledgeSearch v-if="editingId && personas.some(p => p.id === editingId && p.enabled && p.knowledge_base_ids.length)" :key="editingId" :persona-id="editingId" :followup-enabled="personas.find(p => p.id === editingId)?.knowledge_query_mode === 'followup_local_v1'" />
   </div>
   <div class="modal-actions"><button class="btn secondary" @click="personaModal=false">取消</button><button class="btn primary" @click="savePersona"><Check :size="15"/>保存人格</button></div>
  </section></div>

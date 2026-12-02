@@ -20,6 +20,8 @@ from app.api.knowledge_versions import router as index_versions_router
 from app.billing.metering import estimate_input_token_upper_bound
 from app.core.config import get_settings
 from app.knowledge.evidence import RAG_INTRO, answer_budget, wire_cost
+from app.knowledge.followup import MODE as FOLLOWUP_MODE
+from app.knowledge.followup import plan_followup
 from app.knowledge.indexing import IndexConflict, prepare_legacy_change
 from app.knowledge.legacy_revisions import next_document_index_version
 from app.knowledge.parsers import validate_document_bytes
@@ -35,6 +37,7 @@ from app.models.knowledge import (
     KnowledgeIngestionJob,
     KnowledgeUsageRecord,
 )
+from app.schemas.gateway import ChatMessage
 from app.schemas.knowledge import (
     DocumentChunkPage,
     KnowledgeDocumentRead,
@@ -638,10 +641,17 @@ def search_persona_knowledge(
     if not persona.enabled:
         raise HTTPException(409, detail={"code": "persona_disabled", "message": "人格已停用"})
     options = {}
+    current = ChatMessage(role="user", content=payload.query)
+    turns = [*payload.history, current]
+    followup = None
+    if persona.knowledge_query_mode == FOLLOWUP_MODE:
+        followup = plan_followup(persona, turns)
+        if followup.query:
+            options["followup"] = followup
     if persona.knowledge_context_mode == "section_window":
         messages = [
             {"role": "system", "content": persona.system_prompt},
-            {"role": "user", "content": payload.query},
+            *(turn.model_dump(exclude_none=True) for turn in turns),
         ]
         options["context_token_budget"] = answer_budget(
             persona, estimate_input_token_upper_bound(messages), persona.max_tokens
@@ -667,7 +677,11 @@ def search_persona_knowledge(
             },
         ) from exc
     result = {"persona_id": persona_id, "query": payload.query, "citations": citations}
-    if options:
+    if followup is not None:
+        result["query_rewrite"] = followup.summary()
+        if followup.query:
+            result["followup_query"] = followup.query
+    if "context_token_budget" in options:
         result.update(
             context_budget_tokens=options["context_token_budget"],
             context_used_upper_bound=wire_cost(RAG_INTRO + context) if context else 0,

@@ -129,9 +129,25 @@ class KnowledgeImportUrlRequest(BaseModel):
         return value
 
 
+class SearchHistoryTurn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=4000)
+    name: str | None = Field(default=None, max_length=64)
+
+
 class PersonaKnowledgeSearchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     query: str = Field(min_length=1, max_length=4000)
+    history: list[SearchHistoryTurn] = Field(default_factory=list, max_length=7)
+
+
+class QueryRewriteTrace(BaseModel):
+    mode: Literal["followup_local_v1"]
+    status: str
+    history_turns: int
+    candidate_count: int
+    extra_model_calls: Literal[0]
 
 
 class ContextPassage(BaseModel):
@@ -160,6 +176,9 @@ class PersonaKnowledgeCitation(BaseModel):
     snippet: str
     score: float
     ranking_mode: Literal["cross_kb_rrf", "cross_kb_interleaved"] | None = None
+    query_lanes: list[Literal["original", "followup"]] | None = None
+    original_query_rank: int | None = None
+    followup_query_rank: int | None = None
     context_passages: list[ContextPassage] | None = None
     document_index_version: int | None = None
     rerank_status: str | None = None
@@ -175,6 +194,8 @@ class PersonaKnowledgeSearchResponse(BaseModel):
     persona_id: UUID
     query: str
     citations: list[PersonaKnowledgeCitation]
+    query_rewrite: QueryRewriteTrace | None = None
+    followup_query: str | None = None
     context_budget_tokens: int | None = None
     context_used_upper_bound: int | None = None
 

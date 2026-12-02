@@ -47,6 +47,8 @@ from app.core.config import get_settings
 from app.core.secret_encryption import decrypt_provider_api_key
 from app.core.security import hash_secret
 from app.knowledge.evidence import RAG_INTRO, answer_budget
+from app.knowledge.followup import MODE as FOLLOWUP_MODE
+from app.knowledge.followup import plan_followup
 from app.knowledge.retrieval import retrieve_persona_context
 from app.models.billing import PlatformModel, PlatformModelPrice, TenantBillingPolicy
 from app.models.catalog import ModelProvider, Persona
@@ -1019,8 +1021,20 @@ def create_chat_completion(
         ),
         "",
     )
+    followup = None
+    if persona.knowledge_query_mode == FOLLOWUP_MODE:
+        sender = payload.sender_profile.wxid if payload.sender_profile else payload.speaker
+        group = (payload.user or "").endswith("@chatroom") or bool(
+            sender and payload.user != sender
+        )
+        if group and payload.speaker and payload.speaker != sender:
+            sender = None
+        followup = plan_followup(persona, payload.messages, group=group, sender=sender)
+        # A new image-only turn has no textual retrieval query of its own.
+        if payload.messages[-1].role == "user":
+            latest_user_message = _message_text_content(payload.messages[-1])
     if latest_user_message:
-        evidence_options = {}
+        evidence_options = {"followup": followup} if followup and followup.query else {}
         if persona.knowledge_context_mode == "section_window":
             evidence_options["context_token_budget"] = answer_budget(
                 persona,
@@ -1049,6 +1063,15 @@ def create_chat_completion(
                 "关联知识库暂时无法检索，请稍后重试",
             ) from None
 
+    supernova: dict[str, Any] = {"citations": citations}
+    if followup is not None:
+        supernova["query_rewrite"] = followup.summary()
+        logger.info(
+            "knowledge_followup_search",
+            request_id=request_id,
+            elapsed_ms=round(followup.spent_ms),
+            **followup.summary(),
+        )
     upstream_payload = _upstream_payload(payload, resolved, rag_context)
     reservation = reserve_gateway_request(
         db,
@@ -1186,7 +1209,7 @@ def create_chat_completion(
         result["model"] = persona.slug
         if usage is not None:
             result["usage"] = usage
-        result["supernova"] = {"citations": citations}
+        result["supernova"] = supernova
         _record_usage(
             db,
             request_id=request_id,
@@ -1289,7 +1312,7 @@ def create_chat_completion(
                 if raw == "[DONE]":
                     completed = True
                     if pending_chunk is not None:
-                        pending_chunk["supernova"] = {"citations": citations}
+                        pending_chunk["supernova"] = supernova
                         encoded_chunk = json.dumps(
                             pending_chunk, ensure_ascii=False, separators=(",", ":")
                         )
@@ -1328,7 +1351,7 @@ def create_chat_completion(
                 pending_chunk = chunk
             if pending_chunk is not None:
                 if completed:
-                    pending_chunk["supernova"] = {"citations": citations}
+                    pending_chunk["supernova"] = supernova
                 encoded_chunk = json.dumps(
                     pending_chunk, ensure_ascii=False, separators=(",", ":")
                 )

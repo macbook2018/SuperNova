@@ -222,6 +222,8 @@ export interface ContextPassage {
 
 export interface PersonaKnowledgeSearchResult {
   query: string
+  query_rewrite?: { mode: 'followup_local_v1'; status: string; history_turns: number; candidate_count: number; extra_model_calls: 0 }
+  followup_query?: string
   context_budget_tokens?: number
   context_used_upper_bound?: number
   citations: Array<{
@@ -232,6 +234,9 @@ export interface PersonaKnowledgeSearchResult {
     rerank_status?: string
     rerank_score?: number
     retrieval_rank?: number
+    query_lanes?: ('original' | 'followup')[]
+    original_query_rank?: number
+    followup_query_rank?: number
     context_passages?: ContextPassage[]
     document_index_version?: number
     index_release_id?: string
@@ -362,6 +367,9 @@ export interface Persona {
   temperature: number
   top_p: number
   max_tokens: number
+  knowledge_query_mode: 'latest_only' | 'followup_local_v1'
+  knowledge_query_history_tokens: number
+  knowledge_query_timeout_ms: number
   knowledge_context_mode: 'matched_only' | 'section_window'
   knowledge_context_tokens: number
   model_context_window: number

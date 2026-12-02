@@ -137,12 +137,26 @@ class Persona(Base):
             "OR (model_source = 'byok' AND platform_model_id IS NULL)",
             name="ck_personas_model_source_reference",
         ),
-        CheckConstraint("knowledge_context_mode IN ('matched_only','section_window')",
-                        name="ck_persona_context_mode"),
-        CheckConstraint("knowledge_context_tokens BETWEEN 256 AND 32768",
-                        name="ck_persona_context_budget"),
-        CheckConstraint("model_context_window BETWEEN 512 AND 2097152",
-                        name="ck_persona_model_window"),
+        CheckConstraint(
+            "knowledge_query_mode IN ('latest_only','followup_local_v1')",
+            name="ck_persona_query_mode",
+        ),
+        CheckConstraint(
+            "knowledge_query_history_tokens BETWEEN 32 AND 2048", name="ck_persona_query_history"
+        ),
+        CheckConstraint(
+            "knowledge_query_timeout_ms BETWEEN 50 AND 1500", name="ck_persona_query_timeout"
+        ),
+        CheckConstraint(
+            "knowledge_context_mode IN ('matched_only','section_window')",
+            name="ck_persona_context_mode",
+        ),
+        CheckConstraint(
+            "knowledge_context_tokens BETWEEN 256 AND 32768", name="ck_persona_context_budget"
+        ),
+        CheckConstraint(
+            "model_context_window BETWEEN 512 AND 2097152", name="ck_persona_model_window"
+        ),
         Index("ix_personas_platform_model", "platform_model_id"),
         ForeignKeyConstraint(
             ["tenant_id", "provider_id"],
@@ -174,6 +188,15 @@ class Persona(Base):
     model_name: Mapped[str] = mapped_column(String(120), nullable=False)
     temperature: Mapped[float] = mapped_column(Float, nullable=False, default=0.7)
     top_p: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
+    knowledge_query_mode: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="latest_only", server_default="latest_only"
+    )
+    knowledge_query_history_tokens: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=512, server_default="512"
+    )
+    knowledge_query_timeout_ms: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=400, server_default="400"
+    )
     knowledge_context_mode: Mapped[str] = mapped_column(
         String(20), default="matched_only", server_default="matched_only"
     )
