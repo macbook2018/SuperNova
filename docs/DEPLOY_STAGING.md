@@ -126,6 +126,7 @@ Before enabling deployment, verify GitHub Actions can actually allocate hosted r
 ## Deploy and rollback behavior
 
 - API, Console and AstrBot are pulled by registry digest. The first deployment records the three digests in `releases/<sha>.env`. A retry of the same SHA reuses these exact digests. Successful deployment links `.current-images.env` to the active manifest. Use `--env-file .env --env-file .current-images.env` when recreating services.
+- CI uploads `phase7-images-<sha>.txt` alongside the Compose file and invokes `./deploy-staging.sh <sha>`. Sites with a separate SSH upload directory must deliver that manifest to the working directory of the installed Phase 7 deployment script. If an SSH command returns 126 before the deployment lock appears in the log, check the installed entry point, its execution permissions and its accepted arguments on the host. Confirm that the operator-approved entry point uses the Phase 7 Compose file and deploy script before retrying. The browser acceptance step uses a separate entry point as described below.
 - PostgreSQL and Redis data use dedicated named volumes.
 - Before every Alembic upgrade, the script writes a PostgreSQL custom-format backup under /opt/supernova-staging/backups and keeps the latest three.
 - API, Console, Knowledge Worker, Chat Import Worker and Runtime Manager health checks must pass before the new SHA is recorded as the last successful deployment.

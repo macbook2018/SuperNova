@@ -5,8 +5,8 @@ APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$APP_DIR"
 
 TAG="${1:-}"
-if [[ ! "$TAG" =~ ^[0-9a-f]{40}$ ]]; then
-  echo "Usage: ./deploy-staging.sh <40-character-git-commit-sha>"
+if [[ ! "$TAG" =~ ^[0-9a-f]{40}$ || ( $# != 1 && $# != 4 ) ]]; then
+  echo "Usage: ./deploy-staging.sh <40-character-git-commit-sha> [api-digest console-digest astrbot-digest]"
   exit 2
 fi
 if [[ ! -f .env ]]; then
@@ -28,6 +28,70 @@ fi
 echo "Acquired Staging deployment lock."
 
 umask 077
+release="releases/$TAG.env"
+# The existing SSH deployment entry accepts the SHA. Its accompanying upload
+# is data. Validate it and any existing release before touching host settings.
+python3 - "$@" <<'PY'
+import os
+import re
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+sha, *arguments = sys.argv[1:]
+manifest = Path(f"phase7-images-{sha}.txt")
+release = Path("releases", f"{sha}.env")
+digest = rb"(sha256:[0-9a-f]{64})"
+repository = b"macbook201808/supernova@"
+services = (b"API", b"CONSOLE", b"ASTRBOT_RUNTIME")
+prefixes = [b"SUPERNOVA_" + service + b"_IMAGE=" + repository for service in services]
+release_pattern = b"".join(re.escape(prefix) + digest + b"\n" for prefix in prefixes)
+upload_pattern = (b"SHA=" + sha.encode() + b"\nAPI_DIGEST=" + digest
+                  + b"\nCONSOLE_DIGEST=" + digest + b"\nASTRBOT_DIGEST=" + digest + b"\n")
+
+
+def read_digests(path, pattern):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        sys.exit(f"Cannot open regular file {path}")
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            sys.exit(f"Expected regular file {path}")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(513)
+    finally:
+        os.close(fd)
+    match = re.fullmatch(pattern, data)
+    if not match:
+        sys.exit(f"Invalid release data in {path}")
+    return match.groups()
+
+
+if release.parent.is_symlink():
+    sys.exit("Invalid releases directory")
+uploaded = read_digests(manifest, upload_pattern)
+existing = read_digests(release, release_pattern)
+supplied = tuple(value.encode() for value in arguments)
+if any(not re.fullmatch(digest, value) for value in supplied):
+    sys.exit("Invalid registry digest argument")
+digests = supplied or uploaded or existing
+if not digests:
+    sys.exit(f"Missing CI image manifest {manifest}")
+if any(candidate and candidate != digests for candidate in (uploaded, existing)):
+    sys.exit(f"Conflicting image digests for commit {sha}")
+if existing is None:
+    release.parent.mkdir(exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=release.parent, prefix=".images.") as pending:
+        for prefix, value in zip(prefixes, digests):
+            pending.write(prefix + value + b"\n")
+        pending.flush()
+        os.link(pending.name, release)
+PY
+
 chmod 600 .env
 # Existing Phase 6 hosts have no runtime signing key. Generate it only once,
 # under the deployment lock, without evaluating or printing the server's .env.
@@ -42,28 +106,9 @@ if ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?SUPERNOVA_RUNTIME_JWT_SECRET[[:
 fi
 
 export SUPERNOVA_IMAGE_TAG="$TAG"
-mkdir -p backups releases
-release="releases/$TAG.env"
-repository=macbook201808/supernova
-if [[ $# == 4 ]]; then
-  for digest in "${@:2}"; do
-    [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid registry digest"; exit 2; }
-  done
-  release_tmp="$(mktemp releases/.images.XXXXXXXX)"
-  printf 'SUPERNOVA_API_IMAGE=%s@%s\nSUPERNOVA_CONSOLE_IMAGE=%s@%s\nSUPERNOVA_ASTRBOT_RUNTIME_IMAGE=%s@%s\n' \
-    "$repository" "$2" "$repository" "$3" "$repository" "$4" > "$release_tmp"
-  if [[ -e "$release" ]]; then
-    if ! cmp -s "$release" "$release_tmp"; then
-      echo "This commit already has a release. Reusing the original tested image digests."
-    fi
-    rm -f "$release_tmp"
-  else
-    mv "$release_tmp" "$release"
-  fi
-elif [[ $# != 1 || ! -f "$release" ]]; then
-  echo "Provide the CI registry digests for API, Console and AstrBot on first deployment."
-  exit 2
-fi
+# Compose gives inherited variables precedence over both --env-file inputs.
+unset SUPERNOVA_API_IMAGE SUPERNOVA_CONSOLE_IMAGE SUPERNOVA_ASTRBOT_RUNTIME_IMAGE
+mkdir -p backups
 COMPOSE=(docker compose --project-name supernova-staging --env-file .env --env-file "$release" -f compose.staging.yaml)
 "${COMPOSE[@]}" config --quiet
 

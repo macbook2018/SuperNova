@@ -107,6 +107,7 @@ jobs:
           bash -n deploy/scripts/bootstrap-staging.sh
           bash -n deploy/scripts/deploy-staging.sh
           bash -n deploy/scripts/rollback-staging.sh
+          python3 -m unittest discover -s deploy/tests -p 'test_staging_image_manifest.py'
           docker compose --project-name supernova-staging -f deploy/docker/compose.staging.yaml config --quiet
 
       - name: Test bootstrap with punctuation in MinIO secret
@@ -368,10 +369,22 @@ jobs:
 
       - name: Upload staging deployment files
         if: steps.latest.outputs.is_current == 'true'
+        env:
+          API_DIGEST: ${{ needs.staging-images.outputs.api_digest }}
+          CONSOLE_DIGEST: ${{ needs.staging-images.outputs.console_digest }}
+          ASTRBOT_DIGEST: ${{ needs.astrbot-release.outputs.digest }}
         run: |
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          for digest in "$API_DIGEST" "$CONSOLE_DIGEST" "$ASTRBOT_DIGEST"; do
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid CI image digest"; exit 1; }
+          done
+          manifest="$RUNNER_TEMP/phase7-images-$GITHUB_SHA.txt"
+          printf 'SHA=%s\nAPI_DIGEST=%s\nCONSOLE_DIGEST=%s\nASTRBOT_DIGEST=%s\n' \
+            "$GITHUB_SHA" "$API_DIGEST" "$CONSOLE_DIGEST" "$ASTRBOT_DIGEST" > "$manifest"
           ssh -p "$STAGING_SSH_PORT" "$STAGING_USER@$STAGING_HOST" \
             "mkdir -p '$STAGING_DEPLOY_PATH'"
           scp -P "$STAGING_SSH_PORT" \
+            "$manifest" \
             deploy/docker/compose.staging.yaml \
             deploy/scripts/accept-phase7.py \
             deploy/scripts/bootstrap-staging.sh \
@@ -382,16 +395,12 @@ jobs:
             "chmod 700 '$STAGING_DEPLOY_PATH/'*.sh"
 
       - name: Deploy immutable images
-        env:
-          API_DIGEST: ${{ needs.staging-images.outputs.api_digest }}
-          CONSOLE_DIGEST: ${{ needs.staging-images.outputs.console_digest }}
-          ASTRBOT_DIGEST: ${{ needs.astrbot-release.outputs.digest }}
         if: steps.bootstrap.outputs.ready == 'true' && steps.latest.outputs.is_current == 'true'
         run: |
           ssh -p "$STAGING_SSH_PORT" "$STAGING_USER@$STAGING_HOST" \
             "set -eu
              cd '$STAGING_DEPLOY_PATH'
-             ./deploy-staging.sh '$GITHUB_SHA' '$API_DIGEST' '$CONSOLE_DIGEST' '$ASTRBOT_DIGEST'"
+             ./deploy-staging.sh '$GITHUB_SHA'"
 
       - name: Run two-tenant acceptance through the deployed Console
         if: steps.bootstrap.outputs.ready == 'true' && steps.latest.outputs.is_current == 'true'
