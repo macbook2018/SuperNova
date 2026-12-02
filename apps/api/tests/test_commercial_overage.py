@@ -354,3 +354,49 @@ def test_concurrent_prepaid_holds_postgres(pg_sessions):
         assert sorted(executor.map(attempt, ["a", "b"])) == ["held", "wallet_balance_insufficient"]
     with pg_sessions() as db:
         assert held_wallet_minor(db, tenant, "CNY") == wallet_balance_minor(db, tenant, "CNY") == 2
+
+
+def test_ai_point_split_shared_wallet_replay_and_byok(db):
+    from app.billing.entitlements import build_entitlement_snapshot, check_persona_capacity
+
+    tenant, actor, order, price = setup_tenant(db, wallet=1000, cap=1000)
+    previous = db.scalars(select(BillingPlanEntitlement)).all()
+    for item in previous:
+        db.delete(item)
+    db.add_all([
+        BillingPlanEntitlement(plan_id=order.plan_id, resource_code="ai_points", unit="点",
+                               included_units=800, overage_behavior="prepaid",
+                               overage_rate_minor_per_unit=Decimal("0.0008")),
+        BillingPlanEntitlement(plan_id=order.plan_id, resource_code="persona_slots", unit="个",
+                               included_units=0, overage_rate_minor_per_unit=0),
+    ])
+    db.flush()
+    set_overage_policy(db, tenant, enabled=True, budget_minor=1000, resource_codes=["ai_points"],
+                       actor_user_id=actor)
+    db.commit()
+    with pytest.raises(HTTPException) as denied:
+        check_persona_capacity(db, tenant)
+    assert denied.value.detail["code"] == "persona_limit_reached"
+    usage = {"prompt_tokens": 2000, "completion_tokens": 200}
+    res = reserve(db, tenant, "mixed", source="platform", price=price, prompt=2000, completion=200)
+    finish(db, tenant, actor, res, source="platform", usage=usage)
+    assert reserve(db, tenant, "mixed", source="platform", price=price) == res
+    assert db.get(BillingReservation, res).overage_amount_exact == Decimal("1.6")
+    assert wallet_balance_minor(db, tenant, "CNY") == 998
+    finish(db, tenant, actor, reserve(db, tenant, "own-key"), usage=usage)
+    resources = {r.resource_code: r for r in build_entitlement_snapshot(db, tenant).resources}
+    assert resources["ai_points"].used_units == 2800
+    assert resources["ai_points"].remaining_units == 0
+    assert wallet_balance_minor(db, tenant, "CNY") == 998
+
+
+def test_annual_points_months_stay_anchored_across_leap_day():
+    from app.billing.commercial import allowance_window
+
+    start = datetime(2024, 1, 31, 12, tzinfo=UTC)
+    term = SimpleNamespace(current_period_start=start, current_period_end=start.replace(year=2025))
+    february = start.replace(month=2, day=29)
+    march = start.replace(month=3)
+    assert allowance_window(term, True, february - timedelta(seconds=1)) == (start, february)
+    assert allowance_window(term, True, february) == (february, march)
+    assert allowance_window(term, True, march) == (march, start.replace(month=4, day=30))

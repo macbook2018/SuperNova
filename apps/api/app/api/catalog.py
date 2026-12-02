@@ -7,6 +7,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import CurrentPrincipal, DatabaseSession, Principal
+from app.billing.entitlements import check_persona_capacity
 from app.core.secret_encryption import encrypt_provider_api_key
 from app.models.billing import PlatformModel, PlatformModelPrice, TenantBillingPolicy
 from app.models.catalog import (
@@ -658,6 +659,7 @@ def create_persona(
     knowledge_base_ids = _validate_knowledge_bases(
         db, principal, payload.knowledge_base_ids
     )
+    check_persona_capacity(db, principal.tenant.id)
     persona = Persona(
         id=uuid4(),
         tenant_id=principal.tenant.id,

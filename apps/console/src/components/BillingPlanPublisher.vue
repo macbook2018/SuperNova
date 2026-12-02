@@ -5,10 +5,8 @@ import { positiveMinor } from '../lib/billing'
 
 const emit = defineEmits<{ published: [plan: BillingPlan] }>()
 const resources = [
-  { code: 'api_requests', label: 'API 请求（次）', unit: 'requests' },
-  { code: 'platform_model_requests', label: '平台模型请求（次）', unit: 'requests' },
-  { code: 'platform_input_tokens', label: '平台输入 Token', unit: 'tokens' },
-  { code: 'platform_output_tokens', label: '平台输出 Token', unit: 'tokens' },
+  { code: 'persona_slots', label: '人格数量上限', unit: '个' },
+  { code: 'ai_points', label: '每月 AI 点数', unit: '点' },
 ] as const
 
 function emptyForm() {
@@ -50,7 +48,9 @@ async function publish() {
       const units = wholeNumber(resource.amount, resource.label)
       return {
         resource_code: resource.code, unit: resource.unit, included_units: units,
-        hard_limit_units: units, overage_rate_minor_per_unit: '0', overage_behavior: 'block',
+        hard_limit_units: resource.code === 'ai_points' ? null : units,
+        overage_rate_minor_per_unit: resource.code === 'ai_points' ? '0.0008' : '0',
+        overage_behavior: resource.code === 'ai_points' ? 'prepaid' : 'block',
       }
     })
     const published = await apiRequest<BillingPlan>('/admin/billing/plans', jsonBody({
@@ -88,7 +88,7 @@ async function publish() {
       </fieldset>
       <fieldset :disabled="busy" class="publisher-fields">
         <legend>每期资源额度</legend>
-        <p class="publisher-hint">填写本期可用总量。0 表示禁用该资源，达到额度后将阻止继续使用。</p>
+        <p class="publisher-hint">所有人格共享每月点数。年付分 12 个订阅月发放，每月刷新。平台模型每个输入 Token 扣 1 点，输出扣 4 点；授权后超额每百万点 8 元。</p>
         <div class="publisher-grid">
           <label v-for="resource in form.quotas" :key="resource.code">{{ resource.label }}
             <input v-model.trim="resource.amount" :name="resource.code" inputmode="numeric" required>

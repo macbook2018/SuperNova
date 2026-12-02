@@ -14,7 +14,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.billing.commercial import current_subscription_statuses
+from app.billing.commercial import ai_points, allowance_window, current_subscription_statuses
 from app.billing.entitlements import (
     _effective_limit,
     _entitlement_map,
@@ -282,6 +282,12 @@ def reserve_gateway_request(
                 }
             )
 
+    monthly_points = "ai_points" in entitlements
+    if monthly_points:
+        requested = {}
+        if model_source == "platform" and reserve_platform_tokens:
+            requested["ai_points"] = ai_points(input_token_reservation, output_token_reservation)
+
     _, price = _currency_and_price(
         db,
         policy=policy,
@@ -289,6 +295,7 @@ def reserve_gateway_request(
     )
     overage_resources = {}
     if subscription is not None and plan is not None:
+        start, end = allowance_window(subscription, monthly_points, now)
         for resource_code, units in requested.items():
             entitlement = entitlements.get(resource_code)
             if entitlement is None:
@@ -302,17 +309,19 @@ def reserve_gateway_request(
             used = _period_usage(
                 db,
                 tenant_id,
-                subscription.current_period_start,
-                subscription.current_period_end,
+                start,
+                end,
                 resource_code,
-                sandbox_term=subscription.id if subscription.status == "sandbox" else None,
+                sandbox_term=(
+                    subscription.id if monthly_points or subscription.status == "sandbox" else None
+                ),
             )
             held = _held_units(
                 db,
                 tenant_id=tenant_id,
                 subscription_id=subscription.id,
-                period_start=subscription.current_period_start,
-                period_end=subscription.current_period_end,
+                period_start=start,
+                period_end=end,
                 resource_code=resource_code,
             )
             limit = _effective_limit(entitlement)
@@ -331,8 +340,8 @@ def reserve_gateway_request(
         subscription_id=subscription.id if subscription else None,
         plan_id=plan.id if plan else None,
         price_version_id=price.id if price else None,
-        period_start=subscription.current_period_start if subscription else None,
-        period_end=subscription.current_period_end if subscription else None,
+        period_start=start if subscription else None,
+        period_end=end if subscription else None,
         max_amount_minor=_estimate_max_amount_minor(
             price,
             input_token_reservation,
@@ -665,6 +674,8 @@ def finalize_gateway_request(
             ]:
                 reserved_item = item_by_code.get(resource_code)
                 reserved_units = reserved_item.reserved_units if reserved_item else 0
+                if "ai_points" in item_by_code:
+                    reserved_units = quantity  # Raw tokens are observed separately from points.
                 included = min(quantity, reserved_units)
                 overage = max(0, quantity - included)
                 if price is None:
@@ -694,7 +705,7 @@ def finalize_gateway_request(
                     overage_units=overage,
                     amount_minor=amount,
                 )
-                if overage:
+                if overage and "ai_points" not in item_by_code:
                     db.add(
                         BillingAuditEvent(
                             id=uuid4(),
@@ -742,6 +753,12 @@ def finalize_gateway_request(
                 if resource_code == "platform_input_tokens"
                 else trusted_usage["completion_tokens"]
             )
+            if resource_code == "ai_points":
+                actual = ai_points(
+                    trusted_usage["prompt_tokens"], trusted_usage["completion_tokens"]
+                )
+                if usage_record.status != "succeeded" or was_released:
+                    actual = 0
             item.consumed_units = min(actual, item.reserved_units)
             item.state = "settled"
         elif usage_unknown and not was_released:

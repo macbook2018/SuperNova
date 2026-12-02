@@ -27,7 +27,12 @@ defineEmits<{ refresh: [] }>()
             <dt>{{ resourceNames[item.resource_code] ?? item.resource_code }}</dt>
             <dd>{{ item.included_units.toLocaleString('zh-CN') }}</dd>
           </template>
+          <template v-if="plan.billing_interval === 'year' && plan.entitlements.some(item => item.resource_code === 'ai_points')">
+            <dt>全年累计点数</dt>
+            <dd>{{ ((plan.entitlements.find(item => item.resource_code === 'ai_points')?.included_units ?? 0) * 12).toLocaleString('zh-CN') }}</dd>
+          </template>
         </dl>
+        <small v-if="plan.entitlements.some(item => item.resource_code === 'ai_points')">按订阅月刷新，所有人格共享。输入 1 点/Token，输出 4 点/Token。超额每百万点 8 元，余额 10 元起充。</small>
       </article>
     </div>
     <div v-else class="empty"><b>暂无已发布套餐</b><small>平台发布并生效的套餐会显示在这里。</small></div>

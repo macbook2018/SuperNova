@@ -49,7 +49,8 @@ const eligiblePlans = computed(() => {
 })
 const selectedOrder = computed(() => statement.value?.orders.find(row => row.id === selectedOrderId.value))
 const eligibleResources = computed(() => {
-  const codes = props.entitlements?.resources
+  const current = props.plans.find(plan => plan.id === props.entitlements?.subscription?.plan_id)
+  const codes = (current?.entitlements ?? props.entitlements?.resources ?? [])
     .filter(row => row.overage_behavior === 'prepaid' && Object.prototype.hasOwnProperty.call(resourceNames, row.resource_code)).map(row => row.resource_code) ?? []
   return [...new Set([...codes, ...(policy.value?.overage_resource_codes ?? [])])]
 })
@@ -178,7 +179,7 @@ onMounted(() => perform(() => load()))
     <p v-if="['renew', 'upgrade', 'downgrade'].includes(kind)">此订单预付下一完整周期，当前已付权益持续到期。</p>
     <form class="billing-form" @submit.prevent="perform(createOrder)">
       <label>交易类型<select v-model="kind" @change="planId = ''"><option v-for="type in choices" :key="type" :value="type">{{ orderNames[type] }}</option></select></label>
-      <label v-if="kind === 'topup'">充值金额（{{ policy?.currency ?? '—' }}）<input v-model="topup" required inputmode="decimal"></label>
+      <label v-if="kind === 'topup'">充值金额（{{ policy?.currency ?? '—' }}）<input v-model="topup" required type="number" :min="policy?.currency === 'CNY' ? 10 : undefined" :step="10 ** -digits" :placeholder="policy?.currency === 'CNY' ? '10 元起充' : ''"></label>
       <label v-else>套餐版本<select v-model="planId" required><option value="" disabled>请选择套餐</option><option v-for="plan in eligiblePlans" :key="plan.id" :value="plan.id">{{plan.name}} v{{plan.revision}} · {{amountLabel(plan.subscription_price_minor, plan.currency, plan.currency_exponent)}} / {{plan.billing_interval === 'month' ? '月' : '年'}}</option></select></label>
       <button class="btn primary" :disabled="busy || !policy || !entitlements">创建订单</button>
     </form>

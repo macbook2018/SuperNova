@@ -8,6 +8,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from app.billing.money import currency_minor_unit_exponent
 
 ResourceCode = Literal[
+    "ai_points",
+    "persona_slots",
     "api_requests",
     "platform_model_requests",
     "platform_input_tokens",
@@ -73,6 +75,13 @@ class BillingPlanCreate(BaseModel):
         codes = [item.resource_code for item in self.entitlements]
         if len(codes) != len(set(codes)):
             raise ValueError("同一套餐内资源权益不能重复")
+        if {"ai_points", "persona_slots"}.intersection(codes):
+            if set(codes) != {"ai_points", "persona_slots"} or self.currency != "CNY":
+                raise ValueError("AI 套餐须使用人民币并同时配置人格数和每月点数")
+            points = next(item for item in self.entitlements if item.resource_code == "ai_points")
+            if (points.overage_behavior != "prepaid" or points.hard_limit_units is not None
+                    or points.overage_rate_minor_per_unit != Decimal("0.0008")):
+                raise ValueError("AI 超额使用预付余额，每百万点 8 元")
         return self
 
 
