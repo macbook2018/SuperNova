@@ -5,7 +5,7 @@ import ipaddress
 import json
 import socket
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Annotated, Any
 from urllib.parse import urlparse
@@ -24,11 +24,12 @@ from fastapi import (
     UploadFile,
     status,
 )
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import DatabaseSession
+from app.audio.configuration import missing_audio_fields
 from app.audio.silk import (
     DecodedAudioTooLargeError,
     InvalidSilkAudioError,
@@ -43,6 +44,16 @@ from app.billing.metering import (
     fingerprint_gateway_request,
     reserve_gateway_request,
 )
+from app.channels.gateway import (
+    channel_error,
+    channel_event_key,
+    channel_session_key,
+    enforce_direct_account,
+    filter_reason,
+    finish_channel_chat,
+    note_channel_error,
+    receive_channel_chat,
+)
 from app.core.config import get_settings
 from app.core.secret_encryption import decrypt_provider_api_key
 from app.core.security import hash_secret
@@ -50,8 +61,14 @@ from app.knowledge.evidence import RAG_INTRO, answer_budget
 from app.knowledge.followup import MODE as FOLLOWUP_MODE
 from app.knowledge.followup import plan_followup
 from app.knowledge.retrieval import retrieve_persona_context
-from app.models.billing import PlatformModel, PlatformModelPrice, TenantBillingPolicy
+from app.models.billing import (
+    BillingReservation,
+    PlatformModel,
+    PlatformModelPrice,
+    TenantBillingPolicy,
+)
 from app.models.catalog import ModelProvider, Persona
+from app.models.channel import ChannelAccount
 from app.models.identity import ApiKey, Tenant, TenantMembership, User
 from app.models.usage import UsageRecord
 from app.schemas.gateway import ChatCompletionRequest
@@ -68,6 +85,9 @@ class GatewayPrincipal:
     identity_id: UUID
     bot_instance_id: UUID | None = None
     bound_persona_id: UUID | None = None
+    channel: ChannelAccount | None = None
+    channel_session_id: str | None = None
+    direct_event_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -104,9 +124,20 @@ def get_gateway_principal(
     if scheme.lower() != "bearer" or not secret.startswith("sn_live_"):
         raise _unauthorized()
 
-    api_key = db.scalar(select(ApiKey).where(ApiKey.key_hash == hash_secret(secret)))
-    if api_key is None or api_key.status != "active":
+    # Read the credential and its scope in the same snapshot. A concurrent key rotation
+    # must never turn a previously bound request into a general-purpose gateway request.
+    binding = db.execute(
+        select(ApiKey, ChannelAccount)
+        .outerjoin(
+            ChannelAccount,
+            (ChannelAccount.tenant_id == ApiKey.tenant_id)
+            & (ChannelAccount.api_key_id == ApiKey.id),
+        )
+        .where(ApiKey.key_hash == hash_secret(secret), ApiKey.status == "active")
+    ).one_or_none()
+    if binding is None:
         raise _unauthorized()
+    api_key, channel = binding
 
     now = datetime.now(UTC)
     expires_at = api_key.expires_at
@@ -137,7 +168,8 @@ def get_gateway_principal(
         user=user,
         tenant=tenant,
         identity_id=api_key.id,
-        bot_instance_id=None,
+        bound_persona_id=channel.persona_id if channel else None,
+        channel=channel,
     )
 
 
@@ -445,6 +477,8 @@ def _record_usage(
         api_key_id=principal.api_key.id if principal.api_key else None,
         bot_instance_id=principal.bot_instance_id,
         persona_id=persona.id,
+        channel_account_id=principal.channel.id if principal.channel else None,
+        channel_session_id=principal.channel_session_id,
         provider_id=resolved.provider_id,
         platform_model_id=resolved.platform_model_id,
         model_source=resolved.model_source,
@@ -460,6 +494,10 @@ def _record_usage(
     )
     db.add(record)
     db.flush()
+    if principal.direct_event_key and principal.channel:
+        finish_channel_chat(
+            db, principal.channel, principal.direct_event_key, status_value, error_code
+        )
     if reservation_id is not None:
         finalize_gateway_request(
             db,
@@ -493,6 +531,7 @@ def _record_audio_transcription_usage(
         tenant_id=principal.tenant.id,
         user_id=principal.user.id,
         api_key_id=principal.api_key.id,
+        channel_account_id=principal.channel.id if principal.channel is not None else None,
         persona_id=None,
         provider_id=None,
         platform_model_id=None,
@@ -617,7 +656,13 @@ def _log_upstream_rejection(
     *,
     request_id: str,
     resolved: ResolvedModel,
+    channel_bound: bool = False,
 ) -> None:
+    if channel_bound:
+        logger.warning(
+            "channel_upstream_rejected", request_id=request_id, upstream_status=response.status_code
+        )
+        return
     upstream_code: str | None = None
     upstream_message: str | None = None
     try:
@@ -675,15 +720,18 @@ def _record_failed(
 def list_models(
     principal: GatewayPrincipalDependency,
     db: DatabaseSession,
+    response: Response,
 ) -> dict[str, Any]:
-    personas = db.scalars(
-        select(Persona)
-        .where(
-            Persona.tenant_id == principal.tenant.id,
-            Persona.enabled.is_(True),
-        )
-        .order_by(Persona.created_at.desc())
-    ).all()
+    statement = select(Persona).where(
+        Persona.tenant_id == principal.tenant.id,
+        Persona.enabled.is_(True),
+    )
+    if principal.channel is not None:
+        enforce_direct_account(principal.channel)
+        statement = statement.where(Persona.id == principal.channel.persona_id)
+        response.headers["X-SuperNova-Channel-Account-ID"] = str(principal.channel.id)
+        response.headers["Cache-Control"] = "private, no-store"
+    personas = db.scalars(statement.order_by(Persona.created_at.desc())).all()
 
     data = []
     settings = get_settings()
@@ -722,17 +770,39 @@ def create_audio_transcription(
     model: Annotated[str | None, Form(max_length=120)] = None,
     idempotency_key_header: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
+    channel = principal.channel
+    if channel is not None:
+        enforce_direct_account(channel)
+    try:
+        return _transcribe_audio(request, principal, db, file, model, idempotency_key_header)
+    except HTTPException as exc:
+        if channel is not None and isinstance(exc.detail, dict):
+            # Public errors here contain stable server-issued codes, never transcripts.
+            db.rollback()
+            note_channel_error(db, channel, exc.detail["code"])
+        raise
+
+
+def _transcribe_audio(
+    request: Request,
+    principal: GatewayPrincipal,
+    db: Session,
+    file: UploadFile,
+    model: str | None,
+    idempotency_key_header: str | None,
+):
     request_id = _request_id(request)
     settings = get_settings()
-    base_url = (settings.audio_transcription_base_url or "").strip()
-    configured_model = (settings.audio_transcription_model or "").strip()
-    credential_ref = (settings.audio_transcription_credential_ref or "").strip()
-    if not base_url or not configured_model or not credential_ref:
+    missing = missing_audio_fields(settings)
+    if missing:
         raise _client_error(
             503,
             "audio_transcription_not_configured",
-            "平台尚未配置语音转写服务，请联系平台管理员",
+            "平台语音转写缺少配置：" + "、".join(missing),
         )
+    base_url = settings.audio_transcription_base_url.strip()
+    configured_model = settings.audio_transcription_model.strip()
+    credential_ref = settings.audio_transcription_credential_ref.strip()
     if model is not None and model.strip() != configured_model:
         raise _client_error(
             422,
@@ -756,33 +826,23 @@ def create_audio_transcription(
         raise _client_error(422, "empty_audio_file", "语音文件不能为空")
     if len(audio_bytes) > settings.audio_transcription_max_file_bytes:
         raise _client_error(413, "audio_file_too_large", "语音文件超过平台允许的大小")
-    upstream_api_key = resolve_platform_api_key(credential_ref)
-    _validate_provider_target(base_url)
-    endpoint = _audio_transcriptions_url(base_url)
-
-    idempotency_key = (
-        idempotency_key_header.strip()
-        if idempotency_key_header
-        else request_id
+    idempotency_key = _validated_event_key(
+        idempotency_key_header or None, request_id if principal.channel is None else None
     )
-    if (
-        not idempotency_key
-        or len(idempotency_key) > 128
-        or any(ord(char) < 33 or ord(char) > 126 for char in idempotency_key)
-    ):
-        raise _client_error(
-            400,
-            "invalid_idempotency_key",
-            "Idempotency-Key 必须为 1 至 128 个可见 ASCII 字符",
+    fingerprint_principal_id = principal.api_key.id
+    if principal.channel is not None:
+        idempotency_key = channel_event_key(
+            principal.channel, "audio_transcription", idempotency_key
         )
-
+        # Source identity stays the same when the owner rotates the dedicated key.
+        fingerprint_principal_id = principal.channel.source_account_id
     request_hash = fingerprint_gateway_request(
         {
             "operation": "audio_transcription",
             "model": configured_model,
             "file_sha256": hashlib.sha256(audio_bytes).hexdigest(),
         },
-        api_key_id=principal.api_key.id,
+        api_key_id=fingerprint_principal_id,
         persona_id=None,
         model_source="platform",
         price_version_id=None,
@@ -799,6 +859,9 @@ def create_audio_transcription(
             status_code=existing.replay_status or 200,
         )
 
+    upstream_api_key = resolve_platform_api_key(credential_ref)
+    _validate_provider_target(base_url)
+    endpoint = _audio_transcriptions_url(base_url)
     started = time.monotonic()
     try:
         wav_bytes = decode_silk_to_wav(
@@ -962,27 +1025,165 @@ def create_chat_completion(
     idempotency_key_header: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
     request_id = _request_id(request)
+    channel = principal.channel
+    raw_key = _validated_event_key(idempotency_key_header, request_id if channel is None else None)
+    if channel is None:
+        if (
+            payload.account_wxid
+            and db.scalar(
+                select(ChannelAccount.id).where(
+                    ChannelAccount.tenant_id == principal.tenant.id,
+                    ChannelAccount.platform == "wechat",
+                    ChannelAccount.account_wxid == payload.account_wxid,
+                )
+            )
+            is not None
+        ):
+            raise channel_error("channel_key_mismatch", "请使用此微信登录账号绑定的专用 API Key")
+        return _gateway_chat(db, principal, payload, request_id, raw_key)
+
+    try:
+        enforce_direct_account(channel)
+        if not payload.account_wxid:
+            raise channel_error(
+                "channel_account_identity_missing", "客户端缺少已核验的 account_wxid"
+            )
+        if payload.account_wxid != channel.account_wxid:
+            raise channel_error("channel_account_mismatch", "当前微信登录账号与渠道绑定不匹配")
+        _check_channel_chat(db, principal, channel, payload)
+    except HTTPException as exc:
+        note_channel_error(db, channel, exc.detail["code"])
+        raise
+    session_id = channel_session_key(channel, payload.user)
+    event_key = channel_event_key(channel, "chat", raw_key)
+    receipt = receive_channel_chat(db, channel, event_key, payload, session_id)
+    silent = request.headers.get("X-SuperNova-No-Reply") == "1"
+    if receipt.state == "succeeded":
+        if silent:
+            return Response(status_code=204, headers={"X-SuperNova-Channel-Result": "duplicate"})
+        cached = db.scalar(
+            select(BillingReservation.response_json).where(
+                BillingReservation.tenant_id == channel.tenant_id,
+                BillingReservation.event_key == event_key,
+            )
+        )
+        if cached is None:
+            raise channel_error("idempotency_outcome_unknown", "该投递结果待核对", 409)
+        return JSONResponse(content=cached)
+    if receipt.state == "failed":
+        raise channel_error(
+            receipt.error_code or "channel_event_failed", "此投递已失败，请查看渠道的最近错误", 409
+        )
+    reason = receipt.error_code if receipt.state == "filtered" else filter_reason(channel, payload)
+    if reason:
+        finish_channel_chat(db, channel, event_key, "filtered", reason)
+        db.commit()
+        if silent:
+            return Response(status_code=204, headers={"X-SuperNova-Channel-Result": reason})
+        raise channel_error(reason, "此消息未满足渠道回复规则", 409)
+    actor = replace(principal, channel_session_id=session_id, direct_event_key=event_key)
+    try:
+        return _gateway_chat(db, actor, payload, request_id, event_key)
+    except HTTPException as exc:
+        db.rollback()
+        code = (
+            exc.detail.get("code", "channel_request_failed")
+            if isinstance(exc.detail, dict)
+            else "channel_request_failed"
+        )
+        if not code.startswith("idempotency_"):
+            finish_channel_chat(db, channel, event_key, "failed", code)
+            db.commit()
+        raise
+    except Exception as exc:
+        db.rollback()
+        finish_channel_chat(db, channel, event_key, "failed", "channel_processing_error")
+        db.commit()
+        logger.error(
+            "channel_processing_failed", request_id=request_id, error_type=type(exc).__name__
+        )
+        raise _client_error(
+            500, "channel_processing_error", "渠道处理失败，请检查渠道状态"
+        ) from None
+
+
+def _validated_event_key(header: str | None, fallback: str | None) -> str:
+    # Bound channels use a fresh event when the sender provides no stable delivery key.
+    # A proxy's tracing ID may be shared by several independent messages.
+    key = header.strip() if header is not None else (fallback or uuid4().hex)
+    if not key or len(key) > 128 or any(ord(char) < 33 or ord(char) > 126 for char in key):
+        raise _client_error(
+            400, "invalid_idempotency_key", "Idempotency-Key 必须为 1 至 128 个可见 ASCII 字符"
+        )
+    return key
+
+
+def _check_channel_chat(
+    db: Session,
+    principal: GatewayPrincipal,
+    channel: ChannelAccount,
+    payload: ChatCompletionRequest,
+) -> None:
+    if (
+        principal.api_key is None
+        or channel.tenant_id != principal.tenant.id
+        or channel.api_key_id != principal.api_key.id
+    ):
+        raise channel_error("channel_key_mismatch", "渠道账号与网关身份不匹配")
+    if not payload.user or payload.stream or payload.messages[-1].role != "user":
+        raise channel_error(
+            "channel_message_invalid", "渠道需要 user 会话标识和以用户消息结尾的非流式请求", 422
+        )
+    binding = db.execute(
+        select(Persona.slug, Persona.enabled).where(
+            Persona.tenant_id == channel.tenant_id,
+            Persona.id == channel.persona_id,
+        )
+    ).one_or_none()
+    if binding is None or payload.model != binding.slug:
+        raise channel_error("channel_persona_mismatch", "model 必须使用渠道所绑定的人格 slug")
+    if not binding.enabled:
+        raise channel_error("model_disabled", "该人格已停用，无法调用")
+
+
+def run_channel_chat(
+    db: Session,
+    principal: GatewayPrincipal,
+    payload: ChatCompletionRequest,
+    *,
+    request_id: str,
+    idempotency_key: str,
+    channel: ChannelAccount,
+):
+    """Chat for a verified official account. The outbox owns delivery and counters."""
+    if channel.platform != "wecom_kf" or channel.mode != "official":
+        raise channel_error("channel_wrong_route", "此账号未选择微信客服官方接入")
+    if not channel.enabled or not channel.private_enabled:
+        raise channel_error("channel_stopped", "渠道或私聊回复已停止")
+    _check_channel_chat(db, principal, channel, payload)
+    actor = replace(
+        principal,
+        channel=channel,
+        bound_persona_id=channel.persona_id,
+        channel_session_id=channel_session_key(channel, payload.user),
+    )
+    raw_key = _validated_event_key(idempotency_key, request_id)
+    return _gateway_chat(
+        db, actor, payload, request_id, channel_event_key(channel, "chat", raw_key)
+    )
+
+
+def _gateway_chat(
+    db: Session,
+    principal: GatewayPrincipal,
+    payload: ChatCompletionRequest,
+    request_id: str,
+    idempotency_key: str,
+):
     settings = get_settings()
     resolved = _resolve_persona(db, principal, payload.model)
     persona = resolved.persona
     base_payload = _upstream_payload(payload, resolved)
-
-    idempotency_key = (
-        idempotency_key_header.strip()
-        if idempotency_key_header
-        else request_id
-    )
-    if (
-        not idempotency_key
-        or len(idempotency_key) > 128
-        or any(ord(char) < 33 or ord(char) > 126 for char in idempotency_key)
-    ):
-        raise _client_error(
-            400,
-            "invalid_idempotency_key",
-            "Idempotency-Key 必须为 1 至 128 个可见 ASCII 字符",
-        )
-
     fingerprint_payload = dict(base_payload)
     identity_fingerprint = {
         key: value
@@ -1150,6 +1351,7 @@ def create_chat_completion(
                 upstream,
                 request_id=request_id,
                 resolved=resolved,
+                channel_bound=principal.channel is not None,
             )
             _record_usage(
                 db,
@@ -1211,6 +1413,25 @@ def create_chat_completion(
             raise _client_error(
                 502, "invalid_provider_response", "模型供应商返回了不兼容的对话响应"
             )
+
+        if principal.channel is not None:
+            choices = result["choices"]
+            choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+            message = choice.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, str) or not content.strip():
+                _record_usage(
+                    db,
+                    request_id=request_id,
+                    principal=principal,
+                    resolved=resolved,
+                    usage=_extract_usage(result.get("usage")),
+                    status_value="failed",
+                    latency_ms=latency_ms,
+                    reservation_id=reservation_id,
+                    error_code="channel_empty_reply",
+                )
+                raise _client_error(502, "channel_empty_reply", "模型没有返回可发送的回复文本")
 
         usage = _extract_usage(result.get("usage"))
         result["id"] = result.get("id") or "chatcmpl-" + uuid4().hex

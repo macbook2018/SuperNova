@@ -13,6 +13,8 @@ from sqlalchemy.engine import make_url
 CONFIG = Path(__file__).resolve().parents[1] / "alembic.ini"
 STAGING_REVISION = "0020_persona_followup"
 DRAFT_REVISION = "0012_bot_runtime"
+RUNTIME_HEAD = "0021_merge_bot_runtime"
+CHANNEL_HEAD = "0023_wecom_kf"
 
 
 def test_runtime_branches_converge():
@@ -20,7 +22,13 @@ def test_runtime_branches_converge():
     head = scripts.get_current_head()
     assert head is not None
     ancestors = {revision.revision for revision in scripts.walk_revisions(head=head)}
-    assert {STAGING_REVISION, DRAFT_REVISION, "0012_platform_rbac"} <= ancestors
+    assert {
+        STAGING_REVISION,
+        DRAFT_REVISION,
+        "0012_platform_rbac",
+        RUNTIME_HEAD,
+        CHANNEL_HEAD,
+    } <= ancestors
 
 
 @pytest.fixture
@@ -44,7 +52,9 @@ def empty_database():
         admin.dispose()
 
 
-@pytest.mark.parametrize("previous", (None, STAGING_REVISION, DRAFT_REVISION))
+@pytest.mark.parametrize(
+    "previous", (None, STAGING_REVISION, DRAFT_REVISION, RUNTIME_HEAD, CHANNEL_HEAD)
+)
 def test_runtime_upgrade_preserves_existing_data(empty_database, previous):
     engine = create_engine(empty_database)
     env = {**os.environ, "SUPERNOVA_DATABASE_URL": empty_database.render_as_string(False)}
@@ -64,7 +74,13 @@ def test_runtime_upgrade_preserves_existing_data(empty_database, previous):
             head = ScriptDirectory.from_config(Config(str(CONFIG))).get_current_head()
             assert conn.execute(version).scalars().all() == [head]
             tables = set(inspect(conn).get_table_names())
-            assert {"bot_instances", "bot_runtime_credentials", "platform_roles"} <= tables
+            assert {
+                "bot_instances",
+                "bot_runtime_credentials",
+                "platform_roles",
+                "channel_accounts",
+                "wecom_kf_messages",
+            } <= tables
             assert "knowledge_query_mode" in {
                 col["name"] for col in inspect(conn).get_columns("personas")
             }

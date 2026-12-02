@@ -4,6 +4,7 @@ import PersonaRerank from './components/PersonaRerank.vue'
 import PersonaKnowledgeSearch from './components/PersonaKnowledgeSearch.vue'
 import KnowledgeLexicalIndex from './components/KnowledgeLexicalIndex.vue'
 import KnowledgeChunkPreview from './components/KnowledgeChunkPreview.vue'
+import ChannelAccountsView from './components/ChannelAccountsView.vue'
 import ChatImportsView from './components/ChatImportsView.vue'
 import BotInstancesView from './components/BotInstancesView.vue'
 import PlatformAdminView from './components/PlatformAdminView.vue'
@@ -43,7 +44,7 @@ import {
   type UsageSummary,
 } from './lib/api'
 
-type Page = 'overview' | 'personas' | 'bots' | 'providers' | 'knowledge' | 'knowledgeDetail' | 'chatImports' | 'api' | 'billing' | 'usage' | 'settings' | 'platformAdmin' | 'platformAccess'
+type Page = 'overview' | 'personas' | 'bots' | 'providers' | 'knowledge' | 'knowledgeDetail' | 'chatImports' | 'channels' | 'api' | 'billing' | 'usage' | 'settings' | 'platformAdmin' | 'platformAccess'
 type PersonaView = Persona & { color: string }
 type KnowledgeBaseView = KnowledgeBase & { color: string; docs: KnowledgeDocument[] }
 
@@ -69,6 +70,7 @@ const titles: Record<Page, string> = {
   knowledge: '知识库',
   knowledgeDetail: '知识库详情',
   chatImports: '聊天文本分析',
+  channels: '微信渠道',
   api: 'API 接口',
   billing: '套餐与额度',
   usage: '用量与账单',
@@ -83,6 +85,7 @@ const descriptions: Record<Page, string> = {
   providers: '配置由你自己承担 API 费用的模型供应商和 API Key；与 SuperNova 平台模型池分开管理。',
   knowledge: '集中管理知识库资料空间，并关联到一个或多个 AI 人格。',
   knowledgeDetail: '管理文档导入、索引状态、混合检索与 RAG 来源。',
+  channels: '绑定接收消息的账号，查看回复状态和失败原因。',
   chatImports: '导入历史聊天文本，提炼人格表达风格与业务知识；不保存聊天记录。',
   api: '使用一个用户级 API Key，通过 OpenAI 兼容接口调用多个独立人格。',
   billing: '查看当前订阅、实时额度预留、影子计价和账本记录；当前不会产生真实扣款。',
@@ -99,6 +102,7 @@ const nav = [
       { key: 'personas' as Page, label: '人格管理', icon: Bot },
       { key: 'bots' as Page, label: '机器人实例', icon: Cpu },
       { key: 'knowledge' as Page, label: '知识库', icon: Database },
+      { key: 'channels' as Page, label: '微信渠道', icon: MessageSquare },
       { key: 'chatImports' as Page, label: '聊天文本分析', icon: MessageSquare },
     ],
   },
@@ -1131,6 +1135,11 @@ async function revokeKey(key: ApiKey) {
 
 
 
+   <ChannelAccountsView v-else-if="page==='channels' && currentTenant"
+    :key="currentTenant.id" :can-manage="currentTenant.role === 'owner'" :personas="personas"
+    :api-keys="apiKeys" :base-url="baseUrl" @notify="notify" @copy="copy"
+    @create-persona="editPersona()" @create-key="keyModal=true" />
+
    <template v-else-if="page==='chatImports'"><ChatImportsView @notify="notify" /></template>
 
    <template v-else-if="page==='api'">
@@ -1300,7 +1309,7 @@ async function revokeKey(key: ApiKey) {
   </div>
   <div class="modal-actions"><button class="btn secondary" @click="providerModal=false">取消</button><button class="btn primary" @click="saveProvider"><Check :size="15"/>保存供应商</button></div>
  </section></div>
- <div v-if="keyModal" class="modal-backdrop" @click.self="keyModal=false"><section class="modal small-modal"><div class="modal-title"><div><small>USER API KEY</small><h2>创建 API Key</h2><p>该密钥绑定当前用户和工作空间，可供后续多个 AI 人格共用。</p></div><button @click="keyModal=false"><X :size="18"/></button></div><div class="form-grid"><label class="full">密钥名称 <b>*</b><input v-model="newKeyName" maxlength="80" placeholder="例如：生产环境业务系统"></label></div><div class="modal-actions"><button class="btn secondary" @click="keyModal=false">取消</button><button class="btn primary" @click="createApiKey"><Plus :size="15"/>创建密钥</button></div></section></div>
+ <div v-if="keyModal" class="modal-backdrop" @click.self="keyModal=false"><section class="modal small-modal"><div class="modal-title"><div><small>USER API KEY</small><h2>创建 API Key</h2><p>{{page === 'channels' ? '请为此登录账号创建专用密钥，复制明文后返回绑定表单。' : '该密钥绑定当前用户和工作空间，可供后续多个 AI 人格共用。'}}</p></div><button @click="keyModal=false"><X :size="18"/></button></div><div class="form-grid"><label class="full">密钥名称 <b>*</b><input v-model="newKeyName" maxlength="80" placeholder="例如：生产环境业务系统"></label></div><div class="modal-actions"><button class="btn secondary" @click="keyModal=false">取消</button><button class="btn primary" @click="createApiKey"><Plus :size="15"/>创建密钥</button></div></section></div>
  <div v-if="secretModal" class="modal-backdrop" @click.self="secretModal=false;newApiKeySecret=''"><section class="modal small-modal"><div class="modal-title"><div><small>SECRET CREATED</small><h2>请立即保存 API Key</h2><p>出于安全考虑，关闭窗口后将无法再次查看完整密钥。</p></div><button @click="secretModal=false;newApiKeySecret=''"><X :size="18"/></button></div><div class="key-field secret-field"><code>{{newApiKeySecret}}</code><button @click="copy(newApiKeySecret,'API Key 已复制')"><Copy :size="16"/></button></div><p class="warning"><AlertCircle :size="14"/>请将密钥保存在安全的密码管理器中，不要提交到代码仓库。</p><div class="modal-actions"><button class="btn secondary" @click="copy(newApiKeySecret,'API Key 已复制')"><Copy :size="15"/>复制密钥</button><button class="btn primary" @click="secretModal=false;newApiKeySecret=''">我已保存</button></div></section></div>
  <Transition name="toast"><div v-if="toast" class="toast"><CheckCircle2 :size="17"/>{{toast}}</div></Transition>
 </div>

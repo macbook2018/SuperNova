@@ -138,7 +138,7 @@ echo "Applying Alembic migrations for ${TAG}..."
 "${COMPOSE[@]}" run --rm --no-deps api alembic upgrade head
 "${COMPOSE[@]}" run --rm --no-deps api alembic current
 
-"${COMPOSE[@]}" up -d --remove-orphans api knowledge-worker chat-import-worker runtime-manager console
+"${COMPOSE[@]}" up -d --remove-orphans api knowledge-worker chat-import-worker wecom-worker runtime-manager console
 
 if ! wait_for_service_health api; then
   echo "Deployment failed. Previous application tag: ${PREVIOUS_TAG:-none}"
@@ -165,6 +165,8 @@ if ! wait_for_service_health runtime-manager; then
   echo "Database backup retained at: ${BACKUP_FILE}"
   exit 1
 fi
+
+wait_for_service_health wecom-worker
 
 wait_for_url "http://127.0.0.1:18082/health/ready" "API"
 wait_for_url "http://127.0.0.1:18083/healthz" "Console"

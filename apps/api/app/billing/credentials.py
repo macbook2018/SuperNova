@@ -5,7 +5,11 @@ from fastapi import HTTPException
 from app.core.config import get_settings
 
 
-def resolve_platform_api_key(credential_ref: str | None) -> str:
+def resolve_platform_api_key(
+    credential_ref: str | None,
+    *,
+    credentials_json: str | None = None,
+) -> str:
     if not credential_ref:
         raise HTTPException(
             status_code=503,
@@ -14,9 +18,10 @@ def resolve_platform_api_key(credential_ref: str | None) -> str:
                 "message": "平台模型凭据未配置，请联系平台管理员",
             },
         )
-    raw = get_settings().platform_credentials_json or "{}"
+    if credentials_json is None:
+        credentials_json = get_settings().platform_credentials_json
     try:
-        credentials = json.loads(raw)
+        credentials = json.loads(credentials_json or "{}")
     except (TypeError, ValueError):
         raise HTTPException(
             status_code=503,

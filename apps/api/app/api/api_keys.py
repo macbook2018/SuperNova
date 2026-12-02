@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import CurrentPrincipal, DatabaseSession, Principal
 from app.core.security import hash_secret, new_api_key
+from app.models.channel import ChannelAccount
 from app.models.identity import ApiKey
 from app.schemas.api_key import ApiKeyCreated, ApiKeyCreateRequest, ApiKeyRead
 
@@ -41,11 +42,13 @@ def _created_response(record: ApiKey, secret: str) -> ApiKeyCreated:
 
 def _owned_key(db: Session, principal: Principal, key_id: UUID) -> ApiKey | None:
     return db.scalar(
-        select(ApiKey).where(
+        select(ApiKey)
+        .where(
             ApiKey.id == key_id,
             ApiKey.user_id == principal.user.id,
             ApiKey.tenant_id == principal.tenant.id,
         )
+        .with_for_update()
     )
 
 
@@ -77,6 +80,12 @@ def list_api_keys(
         .where(
             ApiKey.user_id == principal.user.id,
             ApiKey.tenant_id == principal.tenant.id,
+            ~select(ChannelAccount.id)
+            .where(
+                ChannelAccount.api_key_id == ApiKey.id,
+                ChannelAccount.platform == "wecom_kf",
+            )
+            .exists(),
         )
         .order_by(ApiKey.created_at.desc())
     ).all()
@@ -94,6 +103,25 @@ def list_api_keys(
     return result
 
 
+def _bound_channel(db: Session, principal: Principal, key_id: UUID) -> ChannelAccount | None:
+    channel = db.scalar(
+        select(ChannelAccount)
+        .where(
+            ChannelAccount.tenant_id == principal.tenant.id,
+            ChannelAccount.api_key_id == key_id,
+        )
+        .with_for_update()
+    )
+    if channel is not None and (
+        channel.platform == "wecom_kf" or principal.membership.role != "owner"
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "channel_key_managed", "message": "无权更改此渠道密钥"},
+        )
+    return channel
+
+
 @router.delete("/{key_id}", status_code=status.HTTP_204_NO_CONTENT)
 def revoke_api_key(
     key_id: UUID,
@@ -106,6 +134,7 @@ def revoke_api_key(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "api_key_not_found", "message": "API 密钥不存在"},
         )
+    _bound_channel(db, principal, key_id)
     if record.status == "active":
         record.status = "revoked"
         record.revoked_at = datetime.now(UTC)
@@ -136,10 +165,14 @@ def rotate_api_key(
             detail={"code": "api_key_not_active", "message": "只有有效密钥可以轮换"},
         )
 
+    channel = _bound_channel(db, principal, key_id)
     new_record, secret = _create_record(principal, record.name, record.expires_at)
     record.status = "revoked"
     record.revoked_at = now
     db.add(new_record)
+    if channel is not None:
+        db.flush()
+        channel.api_key_id = new_record.id
     db.commit()
     db.refresh(new_record)
     return _created_response(new_record, secret)

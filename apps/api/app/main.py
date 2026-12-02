@@ -14,6 +14,7 @@ from app.api.billing import router as billing_router
 from app.api.bot_chat import router as bot_chat_router
 from app.api.bot_runtime import router as bot_runtime_router
 from app.api.catalog import router as catalog_router
+from app.api.channel_accounts import router as channel_accounts_router
 from app.api.chat_analysis import router as chat_analysis_router
 from app.api.chat_import import router as chat_import_router
 from app.api.embedding_models import router as embedding_models_router
@@ -27,6 +28,7 @@ from app.api.platform_models import router as platform_models_router
 from app.api.platform_operations import router as platform_operations_router
 from app.api.runtime_internal import router as runtime_internal_router
 from app.api.usage import router as usage_router
+from app.api.wecom_kf import router as wecom_kf_router
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 
@@ -46,6 +48,7 @@ app.include_router(bot_runtime_router)
 app.include_router(runtime_internal_router)
 app.include_router(knowledge_router)
 app.include_router(knowledge_rerank_router)
+app.include_router(channel_accounts_router)
 app.include_router(chat_import_router)
 app.include_router(chat_analysis_router)
 app.include_router(auth_router)
@@ -59,6 +62,7 @@ app.include_router(billing_router)
 app.include_router(embedding_models_router)
 app.include_router(gateway_router)
 app.include_router(usage_router)
+app.include_router(wecom_kf_router)
 
 
 def _openai_error(status_code: int, code: str, message: str, param: str | None = None) -> dict:
@@ -111,6 +115,12 @@ async def request_validation_exception_handler(request: Request, exc: RequestVal
         return JSONResponse(
             status_code=422,
             content=_openai_error(422, "invalid_request_error", message, param or None),
+        )
+    path = request.url.path
+    if path.startswith("/channels/wecom-kf/") and path.endswith("/credentials"):
+        return JSONResponse(
+            status_code=422,
+            content={"detail": "请检查企业 ID、Secret、Token 和 EncodingAESKey 的格式"},
         )
     return JSONResponse(status_code=422, content={"detail": jsonable_encoder(exc.errors())})
 
@@ -167,5 +177,12 @@ asgi_app = CORSMiddleware(
     allow_origins=settings.allowed_origins,
     allow_credentials=False,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Request-ID", "Idempotency-Key"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "X-Request-ID",
+        "Idempotency-Key",
+        "X-SuperNova-No-Reply",
+    ],
+    expose_headers=["X-SuperNova-Channel-Result"],
 )
