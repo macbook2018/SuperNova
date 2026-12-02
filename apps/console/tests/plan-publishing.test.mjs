@@ -1,0 +1,93 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { chromium } from 'playwright-core'
+import { createServer } from 'vite'
+
+test('billing managers publish plans and tenants see the effective catalog', async t => {
+  const server = await createServer({
+    server: { host: '127.0.0.1', port: 0 },
+    define: { 'import.meta.env.VITE_API_BASE_URL': JSON.stringify('/test-api') },
+  })
+  await server.listen()
+  t.after(() => server.close())
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN })
+  t.after(() => browser.close())
+
+  const plans = []
+  const errors = []
+  const button = (page, name) => page.getByRole('button', { name, exact: true })
+
+  async function enterWorkspace(account, permissions) {
+    const page = await browser.newPage()
+    page.on('pageerror', error => errors.push(error.message))
+    const user = { id: account, display_name: account, email: account + '@example.invalid' }
+    const tenant = { id: account + '-workspace', name: '测试工作空间', role: 'owner' }
+    await page.addInitScript(session => {
+      localStorage.setItem('supernova.auth.session.v1', JSON.stringify(session))
+    }, { access_token: account, user, tenant })
+    await page.route('https://**/*', route => route.abort())
+    await page.route('**/test-api/**', route => {
+      const req = route.request()
+      const path = new URL(req.url()).pathname.slice('/test-api'.length)
+      if (req.headers().authorization !== 'Bearer ' + account) return route.fulfill({ status: 401 })
+      if (path === '/auth/me') return route.fulfill({ json: { user, tenant } })
+      if (path === '/admin/platform/access') return route.fulfill({ json: { permissions } })
+      if (path === '/billing/plans') return route.fulfill({ json: plans.filter(plan => plan.status === 'active') })
+      if (path === '/admin/billing/plans' && req.method() === 'POST') {
+        if (!permissions.includes('platform.billing.manage')) return route.fulfill({ status: 403 })
+        const plan = { ...req.postDataJSON(), id: 'published-id', currency_exponent: 2 }
+        plans.push(plan)
+        return route.fulfill({ status: 201, json: plan })
+      }
+      if (['/usage/summary', '/billing/entitlements'].includes(path)) {
+        return route.fulfill({ contentType: 'application/json', body: 'null' })
+      }
+      return route.fulfill({ json: [] })
+    })
+    await Promise.all([
+      page.waitForResponse(response => response.url().endsWith('/test-api/admin/platform/access')),
+      page.goto(server.resolvedUrls.local[0]),
+    ])
+    return page
+  }
+
+  const manager = await enterWorkspace('manager', ['platform.billing.manage'])
+  await button(manager, '套餐管理').click()
+  await manager.getByText('暂无已发布套餐', { exact: true }).waitFor()
+  await manager.getByLabel('套餐名称').fill('年度测试套餐')
+  await manager.getByLabel('套餐编码').fill('annual-test')
+  await manager.getByLabel('版本号').fill('2')
+  await manager.getByLabel('计费周期').selectOption('year')
+  await manager.getByLabel('每期价格（人民币元）').fill('219.39')
+  const quotas = [
+    ['API 请求（次）', 'api_requests', 1234], ['平台模型请求（次）', 'platform_model_requests', 33],
+    ['平台输入 Token', 'platform_input_tokens', 9000], ['平台输出 Token', 'platform_output_tokens', 0],
+  ]
+  for (const [label, , units] of quotas) await manager.getByLabel(label).fill(String(units))
+  await button(manager, '发布套餐').click()
+  await manager.getByRole('status').filter({ hasText: '已发布「年度测试套餐」版本 2' }).waitFor()
+  await manager.getByRole('heading', { name: '年度测试套餐' }).waitFor()
+  assert.equal(plans.length, 1)
+  const [plan] = plans
+  assert.equal(plan.currency, 'CNY')
+  assert.equal(plan.subscription_price_minor, 21939)
+  assert.equal(plan.billing_interval, 'year')
+  assert.deepEqual(plan.entitlements, quotas.map(([, resource_code, units]) => ({
+    resource_code, unit: resource_code.endsWith('_tokens') ? 'tokens' : 'requests',
+    included_units: units, hard_limit_units: units, overage_rate_minor_per_unit: '0', overage_behavior: 'block',
+  })))
+
+  for (const [account, permissions] of [['tenant', []], ['finance-reader', ['platform.billing.read']]]) {
+    const viewer = await enterWorkspace(account, permissions)
+    await button(viewer, '套餐与账单').click()
+    const catalog = viewer.getByRole('region', { name: '可用套餐' })
+    await catalog.getByRole('heading', { name: '年度测试套餐' }).waitFor()
+    await catalog.getByText('annual-test · v2', { exact: true }).waitFor()
+    assert.match(await catalog.innerText(), /219\.39 \/ 年/)
+    assert.match(await catalog.innerText(), /1,234/)
+    for (const name of ['套餐管理', '管理套餐', '发布套餐']) {
+      assert.equal(await button(viewer, name).count(), 0)
+    }
+  }
+  assert.deepEqual(errors, [])
+})

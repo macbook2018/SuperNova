@@ -6,6 +6,8 @@ import KnowledgeLexicalIndex from './components/KnowledgeLexicalIndex.vue'
 import KnowledgeChunkPreview from './components/KnowledgeChunkPreview.vue'
 import ChatImportsView from './components/ChatImportsView.vue'
 import BillingOrders from './components/BillingOrders.vue'
+import BillingPlanCatalog from './components/BillingPlanCatalog.vue'
+import BillingPlanPublisher from './components/BillingPlanPublisher.vue'
 import PaymentReconciliation from './components/PaymentReconciliation.vue'
 import BotInstancesView from './components/BotInstancesView.vue'
 import PlatformAdminView from './components/PlatformAdminView.vue'
@@ -45,7 +47,7 @@ import {
   type UsageSummary,
 } from './lib/api'
 
-type Page = 'overview' | 'personas' | 'bots' | 'providers' | 'knowledge' | 'knowledgeDetail' | 'chatImports' | 'api' | 'billing' | 'usage' | 'settings' | 'paymentReconciliation' | 'platformAdmin' | 'platformAccess'
+type Page = 'overview' | 'personas' | 'bots' | 'providers' | 'knowledge' | 'knowledgeDetail' | 'chatImports' | 'api' | 'billing' | 'usage' | 'settings' | 'planAdmin' | 'paymentReconciliation' | 'platformAdmin' | 'platformAccess'
 type PersonaView = Persona & { color: string }
 type KnowledgeBaseView = KnowledgeBase & { color: string; docs: KnowledgeDocument[] }
 
@@ -73,6 +75,7 @@ const titles: Record<Page, string> = {
   chatImports: '聊天文本分析',
   api: 'API 接口',
   billing: '套餐与账单',
+  planAdmin: '套餐管理',
   paymentReconciliation: '支付对账',
   usage: '用量与账单',
   settings: '账户设置',
@@ -89,6 +92,7 @@ const descriptions: Record<Page, string> = {
   chatImports: '导入历史聊天文本，提炼人格表达风格与业务知识；不保存聊天记录。',
   api: '使用一个用户级 API Key，通过 OpenAI 兼容接口调用多个独立人格。',
   billing: '管理订阅、余额和发票，核对订单与用量。',
+  planAdmin: '发布套餐价格和每个订阅周期的资源额度。',
   paymentReconciliation: '按 UTC 交易日核对渠道记录和平台账本。',
   usage: '查看真实模型调用次数、输入输出 Token、响应时间和未计量请求。',
   settings: '查看账户资料与安全设置。',
@@ -122,6 +126,7 @@ const nav = [
     label: '平台管理',
     items: [
       { key: 'platformAdmin' as Page, label: '平台模型管理', icon: Settings2 },
+      { key: 'planAdmin' as Page, label: '套餐管理', icon: Wallet },
       { key: 'paymentReconciliation' as Page, label: '支付对账', icon: Wallet },
       { key: 'platformAccess' as Page, label: '平台权限管理', icon: ShieldCheck },
     ],
@@ -141,6 +146,7 @@ const platformOperationsRead = ref(false)
 const visibleNav = computed(() => nav.map(group => ({
   ...group,
   items: group.items.filter(item => {
+    if (item.key === 'planAdmin') return platformBillingManage.value
     if (item.key === 'paymentReconciliation') return platformBillingRead.value
     if (item.key === 'platformAdmin') return platformAdminAccess.value
     if (item.key === 'platformAccess') return platformRbacAccess.value
@@ -152,8 +158,11 @@ const personas = ref<PersonaView[]>([])
 const providers = ref<ModelProvider[]>([])
 const platformModels = ref<PlatformModel[]>([])
 const embeddingModels = ref<PlatformEmbeddingModel[]>([])
-const billingView = ref<'orders' | 'usage'>('orders')
+const billingView = ref<'plans' | 'orders' | 'usage'>('plans')
 const billingPlans = ref<BillingPlan[]>([])
+const plansLoading = ref(false)
+const plansError = ref('')
+let planRequest = 0
 const billingEntitlements = ref<BillingEntitlements | null>(null)
 const billingUsage = ref<BillingShadowUsageSummary | null>(null)
 const billingLedger = ref<BillingLedgerTransaction[]>([])
@@ -283,6 +292,7 @@ async function loadPlatformAdminAccess() {
       || access.permissions.includes('platform.models.manage')
     platformBillingRead.value = access.permissions.includes('platform.billing.read')
     platformBillingManage.value = access.permissions.includes('platform.billing.manage')
+    if (!platformBillingManage.value && page.value === 'planAdmin') page.value = 'overview'
     if (!platformBillingRead.value && page.value === 'paymentReconciliation') page.value = 'overview'
     platformRbacManage.value = access.permissions.includes('platform.rbac.manage')
     platformAuditRead.value = access.permissions.includes('platform.audit.read')
@@ -308,7 +318,7 @@ async function loadPlatformAdminAccess() {
     platformTenantsManage.value = false
     platformAnalyticsRead.value = false
     platformOperationsRead.value = false
-    if (page.value === 'platformAdmin' || page.value === 'platformAccess' || page.value === 'paymentReconciliation') page.value = 'overview'
+    if (page.value === 'platformAdmin' || page.value === 'platformAccess' || page.value === 'planAdmin' || page.value === 'paymentReconciliation') page.value = 'overview'
   }
 }
 
@@ -337,19 +347,34 @@ async function loadKnowledgeDetail(showError = false) {
     if (serial === detailRequest) knowledgeLoading.value = false
   }
 }
+async function loadPlanCatalog() {
+  if (!authenticated.value) return
+  const serial = ++planRequest
+  plansLoading.value = true
+  plansError.value = ''
+  try {
+    const plans = await request<BillingPlan[]>('/billing/plans')
+    if (serial === planRequest) billingPlans.value = plans
+  } catch (error) {
+    if (serial !== planRequest) return
+    billingPlans.value = []
+    plansError.value = error instanceof Error ? error.message : '读取套餐失败'
+  } finally {
+    if (serial === planRequest) plansLoading.value = false
+  }
+}
 async function loadBilling(showError = false) {
   if (!authenticated.value) return
   const requestId = ++billingRequest
   billingLoading.value = true
   try {
-    const [plans, entitlements, usage, ledger] = await Promise.all([
-      request<BillingPlan[]>('/billing/plans'),
+    const [entitlements, usage, ledger] = await Promise.all([
       request<BillingEntitlements>('/billing/entitlements'),
       request<BillingShadowUsageSummary>('/billing/usage'),
       request<BillingLedgerTransaction[]>('/billing/ledger?limit=10'),
+      loadPlanCatalog(),
     ])
     if (requestId !== billingRequest) return
-    billingPlans.value = plans
     billingEntitlements.value = entitlements
     billingUsage.value = usage
     billingLedger.value = ledger
@@ -449,11 +474,14 @@ async function logout() {
   platformBillingManage.value = false
   billingRequest++
   billingLoading.value = false
+  planRequest++
+  plansLoading.value = false
+  plansError.value = ''
   billingPlans.value = []
   billingEntitlements.value = null
   billingUsage.value = null
   billingLedger.value = []
-  billingView.value = 'orders'
+  billingView.value = 'plans'
   platformRbacAccess.value = false
   platformRbacManage.value = false
   platformAuditRead.value = false
@@ -475,6 +503,7 @@ function go(next: Page) {
   query.value = ''
   if (next === 'usage' || next === 'overview') void loadUsage()
   if (next === 'billing') void loadBilling()
+  if (next === 'planAdmin' && platformBillingManage.value) void loadPlanCatalog()
 }
 
 const personaModal = ref(false)
@@ -1074,6 +1103,11 @@ async function revokeKey(key: ApiKey) {
     <div class="info"><ShieldCheck :size="17"/><div><b>BYOK 凭据安全</b><small>此处 API Key 使用 Fernet 加密后存入当前工作空间。平台统一模型由平台管理员在「平台模型管理」中单独配置，两类密钥互不共享。</small></div></div>
    </template>
 
+   <template v-else-if="page==='planAdmin' && platformBillingManage">
+    <BillingPlanPublisher @published="loadPlanCatalog()" />
+    <BillingPlanCatalog :plans="billingPlans" :loading="plansLoading" :error="plansError" @refresh="loadPlanCatalog()" />
+   </template>
+
    <PaymentReconciliation v-else-if="page==='paymentReconciliation' && platformBillingRead" :can-manage="platformBillingManage" />
    <PlatformAdminView v-else-if="page==='platformAdmin'" />
    <PlatformAccessView v-else-if="page==='platformAccess'" :can-manage="platformRbacManage" :can-audit="platformAuditRead" :can-read-users="platformUsersRead" :can-read-tenants="platformTenantsRead" :can-manage-tenants="platformTenantsManage" :can-read-analytics="platformAnalyticsRead" :can-read-operations="platformOperationsRead" />
@@ -1177,10 +1211,14 @@ async function revokeKey(key: ApiKey) {
 
    <template v-else-if="page==='billing'">
     <div class="billing-tabs" aria-label="账单视图">
+     <button :aria-pressed="billingView==='plans'" @click="billingView='plans'">可用套餐</button>
      <button :aria-pressed="billingView==='orders'" @click="billingView='orders'">交易与账单</button>
      <button :aria-pressed="billingView==='usage'" @click="billingView='usage'">权益与用量</button>
     </div>
-    <BillingOrders v-if="billingView==='orders' && currentTenant" :key="currentTenant.id" :tenant="currentTenant" :plans="billingPlans" :entitlements="billingEntitlements" @changed="loadBilling(true)" />
+    <BillingPlanCatalog v-if="billingView==='plans'" :plans="billingPlans" :loading="plansLoading" :error="plansError" @refresh="loadPlanCatalog()">
+     <button v-if="platformBillingManage" class="btn primary small" @click="go('planAdmin')">管理套餐</button>
+    </BillingPlanCatalog>
+    <BillingOrders v-else-if="billingView==='orders' && currentTenant" :key="currentTenant.id" :tenant="currentTenant" :plans="billingPlans" :entitlements="billingEntitlements" @changed="loadBilling(true)" />
     <template v-else>
     <section class="metric-strip">
      <div><small>当前套餐</small><b class="small-metric">{{billingEntitlements?.subscription?.plan_name ?? (billingEntitlements?.legacy_unmetered?'历史 BYOK':'未开通')}}</b></div>
@@ -1236,18 +1274,6 @@ async function revokeKey(key: ApiKey) {
       </div>
      </div>
      <div v-else class="empty"><b>暂无影子账本分录</b><small>平台模型产生可信 Token usage 并达到最小货币精度后，会生成成对平衡的影子分录。</small></div>
-    </section>
-    <section class="panel">
-     <div class="panel-title"><div><b>可用套餐</b><small>已发布套餐的价格版本与包含权益。</small></div></div>
-     <div v-if="billingPlans.length" class="kb-grid">
-      <article v-for="plan in billingPlans" :key="plan.id" class="kb-card">
-       <div class="kb-card-head"><span class="kb-icon purple"><Wallet :size="20"/></span><label class="running">{{plan.billing_interval==='month'?'月付':'年付'}}</label></div>
-       <h3>{{plan.name}}</h3><p>{{plan.code}} · v{{plan.revision}}</p>
-       <div class="kb-meta"><b>{{plan.currency}} {{formatMinorAmount(plan.subscription_price_minor, plan.currency, plan.currency_exponent)}}</b><span>{{plan.entitlements.length}} 项权益</span></div>
-       <footer><small><i></i>由平台发布</small></footer>
-      </article>
-     </div>
-     <div v-else class="empty"><b>暂无已发布套餐</b><small>平台管理员发布套餐后，将在这里展示价格和权益。</small></div>
     </section>
    </template>
 

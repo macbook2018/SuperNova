@@ -5,6 +5,11 @@ export const orderNames: Record<OrderKind, string> = {
   purchase: '购买套餐', renew: '续费', upgrade: '升级', downgrade: '降级', topup: '余额充值',
 }
 
+export const resourceNames: Record<string, string> = {
+  api_requests: 'API 请求', platform_model_requests: '平台模型请求',
+  platform_input_tokens: '平台输入 Token', platform_output_tokens: '平台输出 Token',
+}
+
 export function stateLabel(state: string) {
   const labels: Record<string, string> = {
     pending: '待确认', failed: '失败', paid: '已付款', partially_refunded: '部分退款',

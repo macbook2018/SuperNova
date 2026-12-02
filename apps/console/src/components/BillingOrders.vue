@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { apiRequest, type BillingEntitlements, type BillingPlan, type Tenant } from '../lib/api'
-import { amountLabel, currencyDigits, orderNames, positiveMinor, stateLabel, submitPayment,
+import { amountLabel, currencyDigits, orderNames, positiveMinor, resourceNames, stateLabel, submitPayment,
   type OrderKind, type PaymentOrder, type PaymentPolicy, type Statement } from '../lib/billing'
 
 const props = defineProps<{ tenant: Tenant; plans: BillingPlan[]; entitlements: BillingEntitlements | null }>()
@@ -16,10 +16,6 @@ const notice = ref('')
 const statement = ref<Statement | null>(null)
 const policy = ref<PaymentPolicy | null>(null)
 const digits = computed(() => policy.value?.currency_exponent ?? currencyDigits(policy.value?.currency ?? 'CNY'))
-const resourceNames: Record<string, string> = {
-  api_requests: 'API 请求', platform_model_requests: '平台模型请求',
-  platform_input_tokens: '平台输入 Token', platform_output_tokens: '平台输出 Token',
-}
 const entryNames: Record<string, string> = {
   payment: '收款', refund: '退款', overage: '超额扣费', wallet: '余额', subscription: '订阅',
 }
