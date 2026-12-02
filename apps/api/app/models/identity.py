@@ -81,6 +81,7 @@ class ApiKey(Base):
     __tablename__ = "api_keys"
     __table_args__ = (
         UniqueConstraint("key_hash", name="uq_api_keys_key_hash"),
+        UniqueConstraint("tenant_id", "id", name="uq_api_keys_tenant_id"),
         Index("ix_api_keys_owner_created", "tenant_id", "user_id", "created_at"),
     )
 

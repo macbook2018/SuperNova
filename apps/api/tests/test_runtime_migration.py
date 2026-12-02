@@ -13,8 +13,11 @@ from sqlalchemy.engine import make_url
 CONFIG = Path(__file__).resolve().parents[1] / "alembic.ini"
 STAGING_REVISION = "0020_persona_followup"
 DRAFT_REVISION = "0012_bot_runtime"
+RUNTIME_HEAD = "0021_merge_bot_runtime"
+CHANNEL_HEAD = "0023_wecom_kf"
 FINANCE_REVISION = "0023_payment_finance"
-RUNTIME_REVISION = "0021_merge_bot_runtime"
+FINANCE_HEAD = "0024_merge_finance_runtime"
+PHASE8_HEAD = "0024_merge_phase7_channels"
 
 
 def test_runtime_branches_converge():
@@ -22,8 +25,16 @@ def test_runtime_branches_converge():
     head = scripts.get_current_head()
     assert head is not None
     ancestors = {revision.revision for revision in scripts.walk_revisions(head=head)}
-    assert {STAGING_REVISION, DRAFT_REVISION, FINANCE_REVISION, RUNTIME_REVISION} <= ancestors
-    assert "0012_platform_rbac" in ancestors
+    assert {
+        STAGING_REVISION,
+        DRAFT_REVISION,
+        "0012_platform_rbac",
+        RUNTIME_HEAD,
+        CHANNEL_HEAD,
+        FINANCE_REVISION,
+        FINANCE_HEAD,
+        PHASE8_HEAD,
+    } <= ancestors
 
 
 @pytest.fixture
@@ -48,7 +59,17 @@ def empty_database():
 
 
 @pytest.mark.parametrize(
-    "previous", (None, STAGING_REVISION, DRAFT_REVISION, FINANCE_REVISION, RUNTIME_REVISION)
+    "previous",
+    (
+        None,
+        STAGING_REVISION,
+        DRAFT_REVISION,
+        RUNTIME_HEAD,
+        CHANNEL_HEAD,
+        FINANCE_REVISION,
+        FINANCE_HEAD,
+        PHASE8_HEAD,
+    ),
 )
 def test_runtime_upgrade_preserves_existing_data(empty_database, previous):
     engine = create_engine(empty_database)
@@ -75,6 +96,8 @@ def test_runtime_upgrade_preserves_existing_data(empty_database, previous):
                 "platform_roles",
                 "billing_payment_orders",
                 "billing_invoice_requests",
+                "channel_accounts",
+                "wecom_kf_messages",
             } <= tables
             assert "knowledge_query_mode" in {
                 col["name"] for col in inspect(conn).get_columns("personas")

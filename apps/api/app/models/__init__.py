@@ -22,6 +22,7 @@ from app.models.bot_runtime import (
     BotRuntimeEvent,
 )
 from app.models.catalog import KnowledgeBase, ModelProvider, Persona, PersonaKnowledgeBase
+from app.models.channel import ChannelAccount
 from app.models.chat_analysis import (
     ChatAnalysisJob,
     ChatAnalysisReviewEvent,
@@ -67,6 +68,7 @@ from app.models.platform_rbac import (
 )
 from app.models.rerank import PersonaRerankConfig, PersonaRerankGrant, RerankAttempt
 from app.models.usage import UsageRecord
+from app.models.wecom_kf import WeComBinding, WeComMessage, WeComWake
 
 __all__ = [
     "ApiKey",
@@ -85,6 +87,7 @@ __all__ = [
     "BillingReservation",
     "BillingReservationItem",
     "BillingUsageEvent",
+    "ChannelAccount",
     "ChatAnalysisJob",
     "ChatAnalysisReviewEvent",
     "FaqCandidate",
@@ -138,5 +141,8 @@ __all__ = [
     "TenantBillingPolicy",
     "TenantSubscription",
     "UsageRecord",
+    "WeComBinding",
+    "WeComMessage",
+    "WeComWake",
     "User",
 ]

@@ -25,10 +25,12 @@ export SUPERNOVA_IMAGE_TAG="$TAG"
 COMPOSE=(docker compose --project-name supernova-staging --env-file .env)
 services=(api knowledge-worker chat-import-worker console)
 release="releases/$TAG.env"
+api_image="macbook201808/supernova:api-$TAG"
 
 if [[ -f "$release" ]]; then
   COMPOSE+=(--env-file "$release")
   services+=(runtime-manager)
+  api_image="$(sed -n 's/^SUPERNOVA_API_IMAGE=//p' "$release")"
   while IFS='=' read -r _ image; do
     docker image inspect "$image" >/dev/null || { echo "Missing rollback image $image"; exit 1; }
   done < "$release"
@@ -39,6 +41,31 @@ else
   done
 fi
 COMPOSE+=(-f compose.staging.yaml)
+has_wecom="$(docker run --pull never --rm --network none --entrypoint python "$api_image" -c \
+  'import importlib.util; print("yes" if importlib.util.find_spec("app.wecom") else "no")')"
+if [[ "$has_wecom" == no ]]; then
+  # Earlier gateways treat every valid API key as a general tenant key, even for
+  # stopped channels. Preserve the restrictions on issued WeXTool credentials.
+  live_channel_keys="$("${COMPOSE[@]}" exec -T postgres sh -c \
+    'exec psql -qtA -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
+SELECT to_regclass('public.channel_accounts') IS NOT NULL AS has_channels \gset
+\if :has_channels
+SELECT count(*) FROM channel_accounts AS c JOIN api_keys AS k ON k.id = c.api_key_id
+WHERE c.platform = 'wechat' AND k.status = 'active' AND (k.expires_at IS NULL OR k.expires_at > now());
+\else
+SELECT 0;
+\endif
+SQL
+  )"
+  if [[ "$live_channel_keys" != 0 ]]; then
+    echo "Revoke the active personal WeChat channel keys before rolling back to a gateway without channel bindings."
+    exit 1
+  fi
+elif [[ "$has_wecom" != yes ]]; then
+  echo "Could not determine whether the target API supports channels."
+  exit 1
+fi
+
 if [[ ! -f "$release" ]]; then
   # Drain using the Phase 7 application before rolling back its control plane.
   active_bots="$("${COMPOSE[@]}" exec -T postgres sh -c \
@@ -58,11 +85,23 @@ SQL
   "${COMPOSE[@]}" stop runtime-manager
 fi
 
+if [[ "$has_wecom" == yes ]]; then
+  services+=(wecom-worker)
+else
+  "${COMPOSE[@]}" stop wecom-worker
+fi
 "${COMPOSE[@]}" up --pull never -d "${services[@]}"
 
 for attempt in $(seq 1 45); do
   if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18082/health/ready', timeout=3)" >/dev/null 2>&1 \
     && python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18083/healthz', timeout=3)" >/dev/null 2>&1; then
+    if [[ "$has_wecom" == yes ]]; then
+      worker_id="$("${COMPOSE[@]}" ps -q wecom-worker)"
+      if [[ -z "$worker_id" || "$(docker inspect -f '{{.State.Health.Status}}' "$worker_id")" != healthy ]]; then
+        sleep 2
+        continue
+      fi
+    fi
     if [[ -f "$release" ]]; then
       manager_id="$("${COMPOSE[@]}" ps -q runtime-manager)"
       if [[ "$(docker inspect -f '{{.State.Health.Status}}' "$manager_id")" != healthy ]]; then
