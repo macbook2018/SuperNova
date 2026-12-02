@@ -58,6 +58,28 @@ def snapshot(path):
         return data
 
 
+def compatible_acceptance(record):
+    # Reproduce the reviewed e64f644 release of the standalone runner offline.
+    original = snapshot(APP / "accept-phase7.py")
+    check(hashlib.sha256(original).hexdigest() == FILES["accept-phase7.py"][1],
+          "已安装验收脚本的指纹与 #50 不符。")
+    old = b"    result = subprocess.run(args, check=False, input=stdin, text=True, capture_output=True, timeout=120)\n"
+    replacement = b"""    # The Aliyun host runs this script with its system Python 3.6.8.
+    result = subprocess.run(
+        args, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        encoding="utf-8", timeout=120,
+    )
+"""
+    check(original.count(old) == 1, "验收脚本与预期版本不符。")
+    compatible = original.replace(old, replacement)
+    check(hashlib.sha256(compatible).hexdigest() ==
+          "b71ece708ed508b5a69b33fc26dfc89898b929d9a3415dd335fbad8b9d8aa3df",
+          "兼容版验收脚本指纹校验失败。")
+    runner = record / "accept.py"
+    runner.write_bytes(compatible)
+    return runner
+
+
 def run():
     check(os.geteuid() == 0, "请在阿里云主机的管理员终端运行。")
     trusted(APP.parent, stat.S_ISDIR)
@@ -86,10 +108,13 @@ def run():
         current_target = None
         if os.path.lexists(current):
             check(current.is_symlink() and current.lstat().st_uid == 0, "保留现有 .current-images.env，请核对其类型和属主。")
-            current_target = APP / current.readlink()
+            current_target = APP / os.readlink(str(current))
             check(current_target in (release, APP / "releases" / f"{OLD_SHA}.env"),
                   "保留现有 .current-images.env，请核对其指向的版本。")
             trusted(current_target, stat.S_ISREG)
+        already_deployed = deployed == NEW_SHA
+        if already_deployed:
+            check(current_target == release, "已部署 #50，但当前镜像清单与记录不一致，请核对主机。")
         changes = {}
         for name, (old_hash, new_hash) in FILES.items():
             path = APP / name
@@ -120,7 +145,7 @@ def run():
                 staged.chmod(0o700 if name.endswith(".sh") else 0o600)
             for name in changes:
                 os.replace(Path(scratch) / name, APP / name)
-        already_deployed = deployed == NEW_SHA and current_target == release
+        runner = compatible_acceptance(record)
     # The official deployment and acceptance scripts each take the same lock.
     env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
            "HOME": "/root", "LANG": "C.UTF-8"}
@@ -134,7 +159,7 @@ def run():
     receipt = record / "acceptance.jsonl"
     say(f"脱敏验收输出同时写入 {receipt}")
     with receipt.open("wb") as log, (record / "acceptance.stderr").open("wb") as errors:
-        with subprocess.Popen(["/usr/bin/python3", str(APP / "accept-phase7.py"), NEW_SHA],
+        with subprocess.Popen(["/usr/bin/python3", "-I", str(runner), NEW_SHA],
                               cwd=APP, env=env, stdout=subprocess.PIPE, stderr=errors) as process:
             for line in process.stdout:
                 log.write(line)
