@@ -20,7 +20,7 @@ def channel_error(code: str, message: str, status: int = 403) -> HTTPException:
 
 def enforce_direct_account(account: ChannelAccount) -> None:
     if account.platform != "wechat" or account.mode != "wextool":
-        raise channel_error("channel_wrong_route", "此账号未选择 WeXTool 直连")
+        raise channel_error("channel_wrong_route", "此账号未使用个人微信接入")
     if not account.enabled:
         raise channel_error("channel_stopped", "此渠道已停止，请在渠道控制台启用")
 
@@ -47,30 +47,17 @@ def channel_session_key(account: ChannelAccount, user: str) -> str:
 
 
 def filter_reason(account: ChannelAccount, payload: ChatCompletionRequest) -> str | None:
-    sender = payload.sender_profile.wxid if payload.sender_profile else None
-    group = (payload.user or "").endswith("@chatroom")
-    rules = account.group_rules.get(payload.user, {}) if group else {}
-    if not (rules.get("enabled") if group else account.private_enabled):
+    # The calling client decides which group messages to submit.
+    if (payload.user or "").endswith("@chatroom"):
+        return None
+    if not account.private_enabled:
         return "channel_conversation_disabled"
-    if rules.get("prevent_self_reply", account.prevent_self_reply):
+    if account.prevent_self_reply:
+        sender = payload.sender_profile.wxid if payload.sender_profile else None
         if sender is None:
             return "channel_sender_unavailable"
         if sender == account.account_wxid:
             return "channel_self_message"
-    if rules.get("require_at") and payload.mentioned_self is not True:
-        return "channel_mention_unavailable" if payload.mentioned_self is None else "channel_no_at"
-    if rules.get("allowlist") and sender not in rules["allowlist"]:
-        return "channel_sender_filtered"
-    keywords = rules.get("keywords")
-    if keywords:
-        content = payload.messages[-1].content
-        text = (
-            content
-            if isinstance(content, str)
-            else "\n".join(part.text for part in content if part.type == "text")
-        )
-        if not any(keyword in text for keyword in keywords):
-            return "channel_keyword_filtered"
     return None
 
 

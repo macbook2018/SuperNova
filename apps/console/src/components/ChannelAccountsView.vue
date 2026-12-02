@@ -90,7 +90,6 @@ const diagnostics: Record<string, string> = {
   channel_wrong_route: '请核对本账号的接入方式，停用另一条回复路径。',
   channel_stopped: '账号已停用。需要回复时请先启用。',
   channel_sender_unavailable: '请检查客户端是否上报实际发言人的 sender_profile.wxid。',
-  channel_mention_unavailable: '客户端未上报真实 @ 标记。请检查群规则与客户端上报能力。',
   api_key_not_active: '专用密钥已失效。请停用账号，在设置中换绑有效密钥。',
   persona_disabled: '请启用绑定的人格，或在停用渠道后换绑其他人格。',
   provider_timeout: '上游模型响应超时。请核对服务状态和供应商配置。',
@@ -210,7 +209,7 @@ onMounted(load)
           </div>
         </section>
         <div v-if="selected.mode === 'wextool'" class="setup">
-          <h3>WeXTool 连接信息</h3>
+          <h3>个人微信连接信息</h3>
           <div class="endpoint"><div><small>Base URL</small><code>{{ endpoint }}</code></div>
             <button aria-label="复制 Base URL" @click="emit('copy', endpoint)"><Copy :size="15" /></button></div>
           <div class="endpoint"><div><small>API Key</small><span>{{ keyInfo ? keyInfo.name + ' · ' + keyInfo.key_prefix + '…' : '绑定时保存的专用密钥' }}</span></div></div>
@@ -219,7 +218,7 @@ onMounted(load)
           <p>在 WeXTool 填好以上三项并启用账号，然后点击「开始收发验证」。</p>
           <details><summary>未收到预期的回复</summary>
             <p>请求计数未变时，请核对 Base URL、登录 wxid 和专用密钥。语音消息还需检查 WeXTool 的语音服务运行状态。普通图片需要支持视觉输入的人格模型。</p>
-            <p>WeXTool 0.3.15 对过滤结果会发送失败提示。要静默跳过消息，请在客户端先应用群规则。跨重投去重需要客户端为同一消息发送稳定的幂等键，并在微信发送端去重。</p>
+            <p>群聊触发条件请在调用软件中设置。跨重投去重需要客户端为同一消息发送稳定的幂等键，并在微信发送端去重。</p>
           </details>
           <div v-if="selected.audio_missing.length" class="audio-issues" role="status">
             <b>语音转写缺少配置</b><ul><li v-for="field in selected.audio_missing" :key="field">{{ audioLabels[field] || '平台配置' }} · <code>{{ field }}</code></li></ul>
@@ -228,22 +227,11 @@ onMounted(load)
         </div>
         <WecomSetup v-else-if="selected.mode === 'official'" :key="selected.id" :account-id="selected.id"
           :can-manage="canManage && selected.can_manage" :enabled="selected.enabled" @copy="emit('copy', $event)" @changed="load" />
-        <p v-else class="warning">AstrBot 微信适配器尚未接入。可编辑接入方式，切换至 WeXTool 直连。</p>
+        <p v-else class="warning">AstrBot 微信适配器尚未接入。</p>
         <dl class="policy"><div v-if="selected.last_activity_at"><dt>最近活动</dt><dd>{{ new Date(selected.last_activity_at).toLocaleString() }}</dd></div><div><dt>回复人格</dt><dd>{{ selected.persona_slug }}</dd></div>
           <div><dt>私聊回复</dt><dd>{{ selected.private_enabled ? '开启' : '关闭' }}</dd></div>
-          <div v-if="selected.platform === 'wechat'"><dt>已启用群聊</dt><dd>{{ Object.values(selected.group_rules).filter(rule => rule.enabled).length }} 个</dd></div>
-          <div v-else><dt>支持场景</dt><dd>一对一文字咨询</dd></div>
+          <div v-if="selected.platform === 'wecom_kf'"><dt>支持场景</dt><dd>一对一文字咨询</dd></div>
         </dl>
-        <details v-if="selected.platform === 'wechat' && Object.keys(selected.group_rules).length" class="group-summary">
-          <summary>查看各群规则</summary>
-          <dl v-for="(rule, groupId) in selected.group_rules" :key="groupId">
-            <dt>{{ groupId }} · {{ rule.enabled ? '开启' : '关闭' }}</dt>
-            <dd>触发方式 · {{ rule.require_at ? '需要真实 @ 标记' : '无需 @' }}</dd>
-            <dd>关键词 · {{ rule.keywords.join('、') || '不限' }}</dd>
-            <dd>发言人白名单 · {{ rule.allowlist.join('、') || '不限' }}</dd>
-            <dd>自回复过滤 · {{ rule.prevent_self_reply ? '开启' : '关闭' }}</dd>
-          </dl>
-        </details>
       </article>
     </div>
   </div>
@@ -269,10 +257,7 @@ onMounted(load)
 .policy dt { flex: 0 0 90px; }
 .policy dd { margin: 0; color: #17243b; overflow-wrap: anywhere; }
 .setup details { color: #52627a; font-size: 13px; margin-bottom: 14px; }
-.group-summary { margin-top: 12px; font-size: 13px; }
-.group-summary dl { margin: 8px 0; border-top: 1px solid var(--line); padding-top: 8px; overflow-wrap: anywhere; }
-.group-summary dd { margin: 4px 0; color: #52627a; }
-.group-summary summary, .setup summary { cursor: pointer; }
+.setup summary { cursor: pointer; }
 .setup p, .delivery-check p { line-height: 1.65; }
 .delivery-check p { font-size: 13px; color: #52627a; margin: 8px 0; }
 .check-deltas, .check-deltas div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }

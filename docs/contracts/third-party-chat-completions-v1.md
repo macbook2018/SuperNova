@@ -2,7 +2,7 @@
 
 依据：用户提供的《自定义模型 API 对接说明.md》（2026-11-22）。
 
-租户在渠道控制台选择个人微信、WeXTool 直连、当前登录微信的原生 wxid、专用 API Key 和已启用的人格，启动渠道。WeXTool 填写以 `/v1` 结尾的网关 Base URL、同一把 SuperNova API Key 和人格的 `slug`。使用绑定密钥请求 `GET /v1/models`，返回列表只包含此账号能够使用的绑定人格。未绑定密钥的通用客户端可以继续列出其工作空间可用的人格。
+租户在渠道控制台绑定「个人微信」，填写当前登录微信的原生 wxid，选择专用 API Key 和已启用的人格，启动渠道。WeXTool 填写以 `/v1` 结尾的网关 Base URL、同一把 SuperNova API Key 和人格的 `slug`。使用绑定密钥请求 `GET /v1/models`，返回列表只包含此账号能够使用的绑定人格。未绑定密钥的通用客户端可以继续列出其工作空间可用的人格。
 
 ## 1. Chat Completions
 
@@ -104,7 +104,7 @@ WeXTool 当前固定发送 `stream: false`。网关保留原有 OpenAI 兼容流
 
 ### 1.5 身份字段缺失
 
-- 通用客户端可以省略 `account_wxid` 和 `sender_profile`。绑定渠道的聊天请求缺少前者时返回 `channel_account_identity_missing`；开启防自回复时缺少实际发言人会触发 `channel_sender_unavailable`。
+- 通用客户端可以省略 `account_wxid` 和 `sender_profile`。绑定渠道的聊天请求缺少前者时返回 `channel_account_identity_missing`；私聊开启防自回复时缺少实际发言人会触发 `channel_sender_unavailable`。
 - 不允许把 `sender_profile.wxid` 填入 `account_wxid`。
 - 不允许把上一条消息的账号或联系人资料沿用到下一条消息。
 - 当请求包含 `account_wxid`、`sender_profile` 或 `speaker` 时，网关要求同时提供 `user`。
@@ -214,13 +214,13 @@ multipart 字段：
 
 工作空间所有者预先绑定登录账号和同租户专用密钥。服务端生成 `source_account_id`，收到请求后核验密钥、租户、当前接入模式、已启用状态、登录 wxid 和绑定人格。普通密钥报送本租户已绑定的 wxid 会收到 `channel_key_mismatch`。专用密钥报送其他 wxid 会收到 `channel_account_mismatch`。
 
-网关以 `tenant_id + platform + source_account_id + user` 的有序 JSON 数组，加会话命名空间后计算 SHA-256，将其作为会话标识写入渠道收件记录及 chat 用量。`user` 在私聊表示联系人，在群聊表示群。群成员交替发言归属同一群会话；白名单按本条 `sender_profile.wxid` 匹配。同一联系人或群从另一个登录微信上报时产生不同会话标识。ASR 请求只凭专用密钥归属渠道，其用量记录的会话字段为空。
+网关以 `tenant_id + platform + source_account_id + user` 的有序 JSON 数组，加会话命名空间后计算 SHA-256，将其作为会话标识写入渠道收件记录及 chat 用量。`user` 在私聊表示联系人，在群聊表示群。群成员交替发言归属同一群会话。同一联系人或群从另一个登录微信上报时产生不同会话标识。ASR 请求只凭专用密钥归属渠道，其用量记录的会话字段为空。
 
 跨轮上下文来自客户端为本会话提交的 `messages`。收件记录只保存标识摘要、请求指纹、状态、错误码和时间。成功重放使用现有 shadow 计量预留中的原始响应；没有将这些响应追加为聊天历史的读取路径。
 
 ### 3.1 私聊和群聊规则
 
-私聊可独立启停。群聊仅为已配置且启用的精确 `@chatroom` 会话生成回复。每群独立配置防自回复、成员白名单、关键词和 @。开启多项条件时需要全部满足；多个关键词命中任一即可。关键词仅检查本轮用户消息的文字段。防自回复依赖 `sender_profile.wxid`，在实际发送者缺失时保守跳过。收到“@客服”的文字不能证明原生 @，缺少 `mentioned_self` 的适配器会得到 `channel_mention_unavailable`。
+个人微信的群聊规则由调用软件执行。调用软件按群、发言人、关键词、@ 或防自回复设置筛选消息，再将符合条件的群消息发给网关。网关继续核验专用密钥、登录账号和人格；已保存的后台群规则不参与判断。私聊仍按后台的私聊开关和防自回复设置处理，开启防自回复时需要上报实际发言人的 `sender_profile.wxid`。
 
 ### 3.2 投递去重与客户端能力
 
@@ -247,7 +247,7 @@ multipart 字段：
 - 私聊文字：`user` 是对方会话标识，`account_wxid` 是当前登录微信账号。
 - 群聊：不同成员发言时 `user` 保持群 ID，`sender_profile.wxid` 随实际发言人变化。
 - 群 ID 含 `@chatroom` 时能够正常接收。
-- 通用请求可省略 `sender_profile`；绑定账号启用防自回复时，缺少实际发送者可在控制台查看原因。
+- 通用请求可省略 `sender_profile`；绑定账号启用私聊防自回复时，缺少实际发送者可在控制台查看原因。
 - 缺少 `account_wxid` 时不会沿用上一条消息的账号。
 - 微信标签按名称接收，允许空数组，去重并清理控制字符。
 - 图片/GIF：接受 content 数组和 Base64 Data URL，单条消息最多一个图片段，文件不超过 20 MiB。
