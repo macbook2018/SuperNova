@@ -252,6 +252,14 @@ class WeChatNative:
         except (InvalidSignature, ValueError):
             raise ValueError("invalid WeChat signature") from None
 
+    def verified_json(self, raw_body: bytes, headers: Mapping[str, str]) -> dict:
+        self._verify_signature(raw_body, headers)
+        return _json_object(raw_body)
+
+    def notification_order(self, raw_body: bytes, headers: Mapping[str, str]) -> UUID:
+        _, txn = self._notification(raw_body, headers, "transaction")
+        return UUID(_id(txn, "out_trade_no", 32))
+
     def _notification(
         self,
         raw_body: bytes,
@@ -286,6 +294,11 @@ class WeChatNative:
     ) -> ProviderEvent:
         envelope, txn = self._notification(raw_body, headers, "transaction")
         _match(envelope, event_type="TRANSACTION.SUCCESS")
+        return self.payment_event(
+            txn, _id(envelope, "id", 36), order_id, amount_minor, currency, transaction_id
+        )
+
+    def payment_event(self, txn, event_id, order_id, amount_minor, currency, transaction_id=None):
         _match(
             txn,
             mchid=self.mch_id,
@@ -299,7 +312,7 @@ class WeChatNative:
         if transaction_id is not None and reference != transaction_id:
             raise ValueError("WeChat original transaction mismatch")
         return ProviderEvent(
-            event_id=_id(envelope, "id", 36),
+            event_id=event_id,
             kind="payment.succeeded",
             merchant_id=self.mch_id,
             order_id=order_id,

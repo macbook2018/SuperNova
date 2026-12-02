@@ -88,6 +88,7 @@ class SubscriptionTermRead(BaseModel):
 
 
 class PolicyRead(PolicyUpdate):
+    wechat_native_enabled: bool
     simulator_enabled: bool
     last_subscription_term: SubscriptionTermRead | None
     currency: str

@@ -67,7 +67,7 @@ def alipay_check(env: Mapping[str, str]) -> None:
     )
 
 
-def wechat_check(env: Mapping[str, str]) -> None:
+def wechat_check(env: Mapping[str, str]) -> WeChatNative:
     cert = x509.load_pem_x509_certificate(_file(env, "WECHAT_MERCHANT_CERT_FILE"))
     now = datetime.now(UTC)
     if not cert.not_valid_before_utc <= now < cert.not_valid_after_utc:
@@ -75,7 +75,7 @@ def wechat_check(env: Mapping[str, str]) -> None:
     private = _file(env, "WECHAT_MERCHANT_PRIVATE_KEY_FILE")
     _key_pair(private, cert.public_key())
     secret = _file(env, "WECHAT_API_V3_KEY_FILE").removesuffix(b"\n").removesuffix(b"\r")
-    WeChatNative(
+    return WeChatNative(
         _required(env, "WECHAT_MCH_ID"),
         _required(env, "WECHAT_APP_ID"),
         format(cert.serial_number, "X"),

@@ -9,6 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.billing.money import currency_minor_unit_exponent
+from app.billing.payment_provider import wallet_mode
 from app.core.config import get_settings
 from app.models.billing import (
     BillingLedgerAccount,
@@ -127,6 +128,7 @@ def tenant_statement(db: Session, tenant_id: UUID, *, limit: int = 50, offset: i
         {
             "id": order.id,
             "kind": order.kind,
+            "provider": order.provider,
             "state": order.state,
             "currency": order.currency,
             "currency_exponent": order.currency_exponent,
@@ -160,7 +162,7 @@ def tenant_statement(db: Session, tenant_id: UUID, *, limit: int = 50, offset: i
     txns = db.scalars(
         select(BillingLedgerTransaction)
         .where(
-            BillingLedgerTransaction.mode == "sandbox",
+            BillingLedgerTransaction.mode == wallet_mode(),
             BillingLedgerTransaction.id.in_(own_postings),
         )
         .order_by(BillingLedgerTransaction.created_at.desc(), BillingLedgerTransaction.id.desc())
@@ -239,7 +241,7 @@ def tenant_statement(db: Session, tenant_id: UUID, *, limit: int = 50, offset: i
             .where(
                 BillingLedgerAccount.tenant_id == tenant_id,
                 BillingLedgerAccount.kind == "wallet",
-                BillingLedgerTransaction.mode == "sandbox",
+                BillingLedgerTransaction.mode == wallet_mode(),
             )
             .group_by(BillingLedgerAccount.currency)
         ).all()
@@ -248,7 +250,7 @@ def tenant_statement(db: Session, tenant_id: UUID, *, limit: int = 50, offset: i
         "orders": order_rows,
         "ledger": ledger,
         "wallet_balance_minor": balances,
-        "mode": "sandbox",
+        "mode": wallet_mode(),
         "offset": offset,
         "limit": limit,
     }

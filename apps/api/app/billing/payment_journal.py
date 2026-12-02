@@ -5,16 +5,17 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.billing.payment_provider import wallet_mode
 from app.models.billing import BillingLedgerAccount, BillingLedgerPosting, BillingLedgerTransaction
 from app.models.payments import PaymentOrder, PaymentRefund
 
 
-def _account_key(tenant_id: UUID, kind: str, currency: str) -> str:
-    return f"tenant:{tenant_id}:sandbox:{kind}:{currency}"
+def _account_key(tenant_id: UUID, kind: str, currency: str, mode: str) -> str:
+    return f"tenant:{tenant_id}:{mode}:{kind}:{currency}"
 
 
-def _account(db: Session, tenant_id: UUID, kind: str, currency: str) -> BillingLedgerAccount:
-    key = _account_key(tenant_id, kind, currency)
+def _account(db: Session, tenant_id: UUID, kind: str, currency: str, mode: str):
+    key = _account_key(tenant_id, kind, currency, mode)
     account = db.scalar(select(BillingLedgerAccount).where(BillingLedgerAccount.account_key == key))
     if account is None:
         account = BillingLedgerAccount(
@@ -25,18 +26,20 @@ def _account(db: Session, tenant_id: UUID, kind: str, currency: str) -> BillingL
     return account
 
 
-def wallet_balance_minor(db: Session, tenant_id: UUID, currency: str) -> int:
+def wallet_balance_minor(db: Session, tenant_id: UUID, currency: str, mode: str = "sandbox") -> int:
+    key = _account_key(tenant_id, "wallet", currency, mode)
     return int(
         db.scalar(
             select(func.coalesce(func.sum(BillingLedgerPosting.amount_minor), 0))
             .join(BillingLedgerAccount, BillingLedgerPosting.account_id == BillingLedgerAccount.id)
-            .where(BillingLedgerAccount.account_key == _account_key(tenant_id, "wallet", currency))
+            .where(BillingLedgerAccount.account_key == key)
         )
         or 0
     )
 
 
 def pending_topup_refunds_minor(db: Session, tenant_id: UUID, currency: str) -> int:
+    provider = "wechat_native" if wallet_mode() == "live" else "simulator"
     return int(
         db.scalar(
             select(func.coalesce(func.sum(PaymentRefund.amount_minor), 0))
@@ -45,6 +48,7 @@ def pending_topup_refunds_minor(db: Session, tenant_id: UUID, currency: str) -> 
                 PaymentOrder.tenant_id == tenant_id,
                 PaymentOrder.currency == currency,
                 PaymentOrder.kind == "topup",
+                PaymentOrder.provider == provider,
                 PaymentRefund.state == "pending",
             )
         )
@@ -64,6 +68,7 @@ def post_transaction(
     negative_account: str,
     amount_minor: int,
     metadata: dict | None = None,
+    mode: str = "sandbox",
 ) -> BillingLedgerTransaction:
     if amount_minor <= 0 or positive_account == negative_account:
         raise ValueError("a journal transaction requires a positive amount and distinct accounts")
@@ -84,11 +89,11 @@ def post_transaction(
             ).all()
         )
         expected = {
-            _account_key(tenant_id, positive_account, currency): amount_minor,
-            _account_key(tenant_id, negative_account, currency): -amount_minor,
+            _account_key(tenant_id, positive_account, currency, mode): amount_minor,
+            _account_key(tenant_id, negative_account, currency, mode): -amount_minor,
         }
         if (
-            existing.mode != "sandbox"
+            existing.mode != mode
             or existing.kind != kind
             or existing.currency != currency
             or existing.reference_id != reference_id
@@ -97,12 +102,12 @@ def post_transaction(
         ):
             raise ValueError("conflicting journal idempotency key")
         return existing
-    positive = _account(db, tenant_id, positive_account, currency)
-    negative = _account(db, tenant_id, negative_account, currency)
+    positive = _account(db, tenant_id, positive_account, currency, mode)
+    negative = _account(db, tenant_id, negative_account, currency, mode)
     journal = BillingLedgerTransaction(
         idempotency_key=idempotency_key,
         kind=kind,
-        mode="sandbox",
+        mode=mode,
         currency=currency,
         reference_id=reference_id,
         metadata_json=details,

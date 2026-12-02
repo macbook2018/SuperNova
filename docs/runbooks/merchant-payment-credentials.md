@@ -32,3 +32,29 @@ python -m app.billing.merchant_preflight wechat-direct
 4. 当前客户下单入口仍连接 Phase 5D 模拟器。上述命令和离线协议测试均不会开启真实收款。联调结果分别记录模拟、官方沙箱和授权实单的渠道订单号及对账证据。
 
 [支付宝电脑网站支付接入](https://developer.alibaba.com/docs/doc.htm?articleId=105899&docType=1&treeId=270) · [微信 Native 接入准备](https://pay.wechatpay.cn/doc/v3/merchant/4015614538) · [微信开发必要参数](https://pay.wechatpay.cn/doc/v3/merchant/4013070756) · [配置 APIv3 密钥](https://pay.wechatpay.cn/doc/v3/merchant/4012072195)
+
+## SuperNova 微信 Native 扫码收款
+
+默认关闭正式收款。准备启用时，将以下文件放在阿里云部署机的独立目录，只有管理员和 API 容器运行用户（UID 10001）应能读取。Compose 仅向 API 只读挂载此目录。不要将密钥写入 Git、页面或聊天。
+
+| 宿主目录内文件 | 内容 |
+| --- | --- |
+| apiclient_cert.pem | 商户 API 证书 |
+| apiclient_key.pem | 与证书对应的商户私钥 |
+| wechatpay_public.pem | 微信支付平台公钥 |
+| apiv3.key | 32 字节 APIv3 密钥 |
+
+在部署目录的环境文件中设置下列参数。通知域名使用当前可公网访问且证书有效的 API 域名。
+
+```dotenv
+SUPERNOVA_WECHAT_PAY_CERT_DIR=/opt/supernova-staging/wechat-pay
+SUPERNOVA_WECHAT_MCH_ID=<商户号>
+SUPERNOVA_WECHAT_APP_ID=<已绑定的AppID>
+SUPERNOVA_WECHAT_PAY_PUBLIC_KEY_ID=<PUB_KEY_ID_开头的微信支付公钥ID>
+SUPERNOVA_WECHAT_NATIVE_NOTIFY_URL=https://<API域名>/billing/payments/wechat-native/notify
+SUPERNOVA_WECHAT_NATIVE_ENABLED=false
+```
+
+沿用部署时的 Compose 项目名、环境文件与 compose.staging.yaml，先运行一次 API 容器命令 `python -m app.billing.merchant_preflight wechat-direct`。本地检查成功、确认 Native 产品已开通和通知 URL 路由正确后，将开关设为 true 并重建 API。收款验收使用指定租户和明确授权的金额。单独核对微信商户流水、订单号以及同租户正式钱包的入账记录。
+
+订单在数据库提交后才生成微信二维码。用户关闭弹窗后可从待付款订单继续扫码。微信签名通知自动结算，页面查询本地到账状态；如通知延迟，用「查单」向微信核实。测试资金和历史测试授权与正式余额分别记录。首版正式渠道包含收款和查单；自动原路退款及微信日账单下载另行接入。

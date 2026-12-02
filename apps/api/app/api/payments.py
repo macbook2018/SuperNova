@@ -11,7 +11,9 @@ from app.api.platform_admin import record_platform_audit, require_platform_permi
 from app.billing import commercial, finance, payments
 from app.billing.money import currency_minor_unit_exponent
 from app.billing.payment_journal import pending_topup_refunds_minor, wallet_balance_minor
-from app.billing.payment_provider import ProviderEvent, simulator_enabled
+from app.billing.payment_provider import ProviderEvent, simulator_enabled, wallet_mode
+from app.billing.wechat_native import get_native_provider
+from app.core.config import get_settings
 from app.models.billing import TenantBillingPolicy
 from app.models.payments import PaymentOrder
 from app.schemas.payments import (
@@ -146,22 +148,54 @@ def payment_webhook(
     return {"id": order.id, "state": order.state}
 
 
+@router.post("/billing/orders/{order_id}/wechat-native")
+def wechat_checkout(order_id: UUID, principal: BillingManager, db: DatabaseSession):
+    provider = get_native_provider()
+    order = payments._locked_order(db, principal.tenant.id, order_id)
+    checkout = provider.checkout(order)
+    db.commit()
+    return checkout
+
+
+@router.post("/billing/payments/wechat-native/notify", status_code=204)
+def wechat_notify(request: Request, db: DatabaseSession,
+                  raw: Annotated[bytes, Depends(callback_body)]):
+    provider = get_native_provider()
+    try:
+        order_id = provider.wire.notification_order(raw, request.headers)
+        tenant_id = db.scalar(select(PaymentOrder.tenant_id).where(PaymentOrder.id == order_id))
+        if tenant_id is None:
+            raise HTTPException(404, detail="payment_order_not_found")
+        order = payments._locked_order(db, tenant_id, order_id)
+        event = provider.wire.verify_payment(
+            raw, request.headers, order_id=order.id, amount_minor=order.amount_minor,
+            currency=order.currency, transaction_id=order.provider_reference,
+        )
+    except (TypeError, ValueError, KeyError):
+        raise HTTPException(400, detail="微信支付通知核验失败") from None
+    payments._apply_event(db, order, event, provider)
+    db.commit()
+
+
 def _policy(db: DatabaseSession, tenant_id: UUID) -> PolicyRead:
     policy = db.get(TenantBillingPolicy, tenant_id)
     currency = policy.currency if policy else "CNY"
     return PolicyRead(
         currency=currency,
         currency_exponent=currency_minor_unit_exponent(currency),
-        overage_enabled=policy.overage_enabled if policy else False,
+        overage_enabled=bool(
+            policy and policy.overage_enabled and policy.overage_wallet_mode == wallet_mode()
+        ),
         overage_budget_minor=policy.overage_budget_minor if policy else 0,
         overage_resource_codes=(policy.overage_resource_codes or []) if policy else [],
         overage_effective_at=policy.overage_effective_at if policy else None,
         overage_collection_available=commercial.overage_collection_available(),
         simulator_enabled=simulator_enabled(),
+        wechat_native_enabled=get_settings().wechat_native_enabled,
         last_subscription_term=commercial.latest_subscription_term(
             db, tenant_id, datetime.now(UTC)
         ),
-        balance_minor=wallet_balance_minor(db, tenant_id, currency),
+        balance_minor=wallet_balance_minor(db, tenant_id, currency, wallet_mode()),
         pending_refunds_minor=pending_topup_refunds_minor(db, tenant_id, currency),
     )
 

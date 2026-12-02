@@ -113,6 +113,9 @@ class TenantBillingPolicy(Base):
     legacy_byok_compatible: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false")
     )
+    overage_wallet_mode: Mapped[str] = mapped_column(
+        String(12), nullable=False, default="sandbox", server_default="sandbox"
+    )
     overage_effective_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     overage_resource_codes: Mapped[list | None] = mapped_column(JSON)
     overage_budget_minor: Mapped[int] = mapped_column(
@@ -380,6 +383,9 @@ class BillingReservation(Base):
     overage_authorized_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     overage_amount_exact: Mapped[Decimal] = mapped_column(
         Numeric(38, 14), nullable=False, server_default="0"
+    )
+    overage_wallet_mode: Mapped[str] = mapped_column(
+        String(12), nullable=False, default="sandbox", server_default="sandbox"
     )
     overage_snapshot: Mapped[dict | None] = mapped_column(JSON)
     overage_currency: Mapped[str | None] = mapped_column(String(3))
