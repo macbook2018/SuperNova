@@ -25,6 +25,8 @@ class UsageRecordRead(BaseModel):
 
     id: UUID
     request_id: str
+    tenant_id: UUID
+    bot_instance_id: UUID | None = None
     persona_slug: str
     provider_type: str
     model_name: str

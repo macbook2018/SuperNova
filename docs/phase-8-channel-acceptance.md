@@ -14,9 +14,21 @@
 
 ## 数据库与跨阶段联调
 
-本分支包含 `0021_channel_accounts → 0022_channel_gateway → 0023_wecom_kf`，父版本为集成基线的 `0020_persona_followup`。PostgreSQL 16 已验证从空库建库和从有租户数据的基线升级到上述单一 head。
+首个独立提交为 `10dab804bab938fd5fc913678dd467cafcae7f3a`。Phase 7 经 #50 合入后的集成提交为 `7c041599974f8a29cb2ae89090bea81728b06262`。同步时保留两条迁移链，增加 `0024_merge_phase7_channels`，其父版本分别为 `0021_merge_bot_runtime` 和 `0023_wecom_kf`。[PR #14 的 v1.0 契约](https://github.com/macbook2018/SuperNova/blob/b6238b092d2ac14660376a4a319d922e1dfc2422/docs/contracts/bot-runtime-v1.md) · [实际合入的 v1.1 契约](https://github.com/macbook2018/SuperNova/blob/7c041599974f8a29cb2ae89090bea81728b06262/docs/contracts/bot-runtime-v1.md)
 
-[PR #14 的 v1.0 契约](https://github.com/macbook2018/SuperNova/blob/b6238b092d2ac14660376a4a319d922e1dfc2422/docs/contracts/bot-runtime-v1.md)定义了由服务端绑定的实例、人格和渠道配置。[Phase 7 候选 #50 的 v1.1 契约](https://github.com/macbook2018/SuperNova/blob/c09e7aa6756a8d08e09c3bec5244ececb21ec880/docs/contracts/bot-runtime-v1.md)另要求 `source_account_id`。WeXTool 直连使用独立的渠道专用 Key，沿用统一人格网关。待 Phase 7 合入后，同步实际集成 SHA，保留双方已发布的迁移，通过前向 merge revision 收敛分支，并分别验证空库、Phase 7 和 Phase 8 数据库升级。共用 staging 按 7 → 8 → 5D 顺序部署，由总控记录部署 SHA、真机请求和验收结果。
+| 起点 | PostgreSQL 16.2 升级检查 |
+| --- | --- |
+| 空库 | 所有迁移执行成功，`alembic_version` 只有合并后的 head。 |
+| Phase 7 数据库 | 含机器人实例、租户、用户、成员及人格。升级后比较原记录，逐列一致。 |
+| Phase 8 数据库 | 含专用 Key 和已有收发统计的微信渠道。升级后账号、密钥及计数逐列一致。 |
+
+三条路径再次执行 `upgrade head` 均成功。同步后的后端全量 332 项通过；Ruff、Console 类型检查和生产构建、两条 Chromium 控制台流程及两份 Compose 配置校验均通过。
+
+在单一迁移 head 上，实际启动本地 AstrBot v4.29.4、FastAPI 和 PostgreSQL。一个新租户的同一 Persona 收到运行时和 WeXTool 直连两路 HTTP 调用，每路重放一次。固定回复的本地 BYOK 模型共收到两次调用。数据库记录两笔各 11 token 的用量，分别归属实例和渠道账号；微信渠道计数为收 1、生成 1、失败 0。运行时系统事件重放返回 `duplicate: true`；使用直连账号上报运行时渠道事件返回 `403 runtime_channel_unbound`。运行时请求 ID 为 `10e72c88-d45a-4949-b50b-8945a5ac91a4`，直连请求 ID 为 `cfec37ef-cbc4-482b-ab1f-fcee1dfd3d9a`。本次使用本机 AstrBot 子进程和协议客户端，微信终端送达仍待总控排期。
+
+## 共享 staging
+
+总控按 7 → 8 → 5D 顺序部署。首次 Phase 7 阿里云发布在部署命令返回 126 后结束，修复工作由 #53 跟进。Phase 8 真机验收需登记实际部署 SHA、微信端收件数及服务端请求 ID。[Phase 7 部署日志](https://github.com/macbook2018/SuperNova/actions/runs/46821831605/job/143260011703) · [部署修复 #53](https://github.com/macbook2018/SuperNova/pull/53)
 
 ## 复核入口
 

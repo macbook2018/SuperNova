@@ -265,7 +265,9 @@ def generate_reply(account, customer, text, job_id, session_factory):
         persona = db.get(Persona, current.persona_id)
         if persona is None or persona.tenant_id != tenant.id or not persona.enabled:
             raise ProviderError("wecom_persona_unavailable")
-        principal = GatewayPrincipal(api_key=key, tenant=tenant, user=user, channel=current)
+        principal = GatewayPrincipal(
+            api_key=key, tenant=tenant, user=user, identity_id=key.id, channel=current
+        )
         try:
             payload = ChatCompletionRequest(
                 model=persona.slug, user=customer, messages=[{"role": "user", "content": text}]

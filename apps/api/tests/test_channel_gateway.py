@@ -1,11 +1,14 @@
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from app.api import gateway
+from app.core.config import get_settings
 from app.main import app
 from app.models.billing import BillingUsageEvent
+from app.models.bot_runtime import BotInstance
 from app.models.channel import ChannelAccount
 from app.models.usage import ChannelChatReceipt, UsageRecord
+from app.runtime.security import issue_runtime_token
 from sqlalchemy import func, select
 from test_gateway import (
     FakeClient,
@@ -108,6 +111,77 @@ def test_separate_logins_session_boundary_and_delivery_replays(client, owner_and
             )
             == 2
         )
+
+
+def test_runtime_and_direct_channel_keep_distinct_routes_and_usage(
+    client,
+    owner_and_persona,
+    monkeypatch,
+):
+    owner, direct = owner_and_persona
+    admin = jwt_headers(owner)
+    channel, direct_headers = bind(client, owner, direct, "wxid_login")
+    hosted = create_persona(client, owner, direct["provider_id"], slug="runtime-persona")
+    created = client.post(
+        "/bot-instances",
+        headers=admin,
+        json={
+            "name": "运行时联调",
+            "persona_id": hosted["id"],
+        },
+    )
+    assert created.status_code == 201, created.text
+    bot_id = UUID(created.json()["id"])
+    monkeypatch.setattr(get_settings(), "runtime_jwt_secret", "runtime-integration-test-" * 2)
+    with app.state.test_session_factory() as db:
+        bot = db.get(BotInstance, bot_id)
+        bot.desired_state = bot.actual_state = "running"
+        token = issue_runtime_token(db, bot, "chat.completions")
+        db.commit()
+
+    public = "/v1/chat/completions"
+    internal = "/internal/runtime/v1/chat/completions"
+    event_id = str(uuid4())
+    direct_headers["Idempotency-Key"] = event_id
+    runtime_headers = {"Authorization": f"Bearer {token}", "Idempotency-Key": event_id}
+    direct_body = message("wxid_login")
+    # The runtime resolves its own Persona even when the caller names the direct channel's.
+    runtime_body = {"model": direct["slug"], "messages": direct_body["messages"]}
+    assert client.post(public, headers=runtime_headers, json=direct_body).status_code == 401
+    assert client.post(internal, headers=direct_headers, json=runtime_body).status_code == 401
+    for route, headers, body, persona in (
+        (public, direct_headers, direct_body, direct),
+        (internal, runtime_headers, runtime_body, hosted),
+    ):
+        first = client.post(route, headers=headers, json=body)
+        assert first.status_code == 200, first.text
+        assert first.json()["model"] == persona["slug"]
+        replay = client.post(route, headers=headers, json=body)
+        assert replay.status_code == 200 and replay.json() == first.json()
+    assert len(FakeClient.calls) == 2
+    with app.state.test_session_factory() as db:
+        records = db.scalars(select(UsageRecord)).all()
+        assert len(records) == 2
+        assert {
+            (r.persona_id, r.bot_instance_id, r.channel_account_id, r.api_key_id) for r in records
+        } == {
+            (UUID(direct["id"]), None, UUID(channel["id"]), UUID(channel["api_key_id"])),
+            (UUID(hosted["id"]), bot_id, None, None),
+        }
+        assert db.scalar(select(func.count()).select_from(ChannelChatReceipt)) == 1
+        assert set(
+            db.scalars(
+                select(BillingUsageEvent.source_usage_record_id).where(
+                    BillingUsageEvent.resource_code == "api_requests"
+                )
+            )
+        ) == {r.id for r in records}
+    client.patch(
+        f"/personas/{direct['id']}", headers=admin, json={"enabled": False}
+    ).raise_for_status()
+    stopped = client.post(public, headers=direct_headers, json=direct_body)
+    assert stopped.status_code == 403 and stopped.json()["error"]["code"] == "model_disabled"
+    assert len(FakeClient.calls) == 2
 
 
 def test_group_rules_use_native_metadata_and_real_speaker(client, owner_and_persona):

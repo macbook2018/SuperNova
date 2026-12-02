@@ -79,9 +79,12 @@ logger = structlog.get_logger()
 
 @dataclass(frozen=True)
 class GatewayPrincipal:
-    api_key: ApiKey
+    api_key: ApiKey | None
     user: User
     tenant: Tenant
+    identity_id: UUID
+    bot_instance_id: UUID | None = None
+    bound_persona_id: UUID | None = None
     channel: ChannelAccount | None = None
     channel_session_id: str | None = None
     direct_event_key: str | None = None
@@ -160,7 +163,14 @@ def get_gateway_principal(
 
     api_key.last_used_at = now
     db.commit()
-    return GatewayPrincipal(api_key=api_key, user=user, tenant=tenant, channel=channel)
+    return GatewayPrincipal(
+        api_key=api_key,
+        user=user,
+        tenant=tenant,
+        identity_id=api_key.id,
+        bound_persona_id=channel.persona_id if channel else None,
+        channel=channel,
+    )
 
 
 GatewayPrincipalDependency = Annotated[GatewayPrincipal, Depends(get_gateway_principal)]
@@ -274,12 +284,12 @@ def _resolve_persona(
     principal: GatewayPrincipal,
     model_slug: str,
 ) -> ResolvedModel:
-    persona = db.scalar(
-        select(Persona).where(
-            Persona.tenant_id == principal.tenant.id,
-            Persona.slug == model_slug,
-        )
-    )
+    query = select(Persona).where(Persona.tenant_id == principal.tenant.id)
+    if principal.bound_persona_id is not None:
+        query = query.where(Persona.id == principal.bound_persona_id)
+    else:
+        query = query.where(Persona.slug == model_slug)
+    persona = db.scalar(query)
     if persona is None:
         raise HTTPException(
             status_code=404,
@@ -464,7 +474,8 @@ def _record_usage(
         request_id=request_id,
         tenant_id=principal.tenant.id,
         user_id=principal.user.id,
-        api_key_id=principal.api_key.id,
+        api_key_id=principal.api_key.id if principal.api_key else None,
+        bot_instance_id=principal.bot_instance_id,
         persona_id=persona.id,
         channel_account_id=principal.channel.id if principal.channel else None,
         channel_session_id=principal.channel_session_id,
@@ -1110,20 +1121,26 @@ def _check_channel_chat(
     channel: ChannelAccount,
     payload: ChatCompletionRequest,
 ) -> None:
-    if channel.tenant_id != principal.tenant.id or channel.api_key_id != principal.api_key.id:
+    if (
+        principal.api_key is None
+        or channel.tenant_id != principal.tenant.id
+        or channel.api_key_id != principal.api_key.id
+    ):
         raise channel_error("channel_key_mismatch", "渠道账号与网关身份不匹配")
     if not payload.user or payload.stream or payload.messages[-1].role != "user":
         raise channel_error(
             "channel_message_invalid", "渠道需要 user 会话标识和以用户消息结尾的非流式请求", 422
         )
-    slug = db.scalar(
-        select(Persona.slug).where(
+    binding = db.execute(
+        select(Persona.slug, Persona.enabled).where(
             Persona.tenant_id == channel.tenant_id,
             Persona.id == channel.persona_id,
         )
-    )
-    if payload.model != slug:
+    ).one_or_none()
+    if binding is None or payload.model != binding.slug:
         raise channel_error("channel_persona_mismatch", "model 必须使用渠道所绑定的人格 slug")
+    if not binding.enabled:
+        raise channel_error("model_disabled", "该人格已停用，无法调用")
 
 
 def run_channel_chat(
@@ -1142,7 +1159,10 @@ def run_channel_chat(
         raise channel_error("channel_stopped", "渠道或私聊回复已停止")
     _check_channel_chat(db, principal, channel, payload)
     actor = replace(
-        principal, channel=channel, channel_session_id=channel_session_key(channel, payload.user)
+        principal,
+        channel=channel,
+        bound_persona_id=channel.persona_id,
+        channel_session_id=channel_session_key(channel, payload.user),
     )
     raw_key = _validated_event_key(idempotency_key, request_id)
     return _gateway_chat(
@@ -1180,7 +1200,7 @@ def _gateway_chat(
         fingerprint_payload["supernova_wechat_identity"] = identity_fingerprint
     request_hash = fingerprint_gateway_request(
         fingerprint_payload,
-        api_key_id=principal.api_key.id,
+        api_key_id=principal.identity_id,
         persona_id=persona.id,
         model_source=resolved.model_source,
         price_version_id=resolved.price_version_id,
