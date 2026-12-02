@@ -1236,7 +1236,7 @@ async function revokeKey(key: ApiKey) {
     <template v-else>
     <section class="metric-strip">
      <div><small>当前套餐</small><b class="small-metric">{{billingEntitlements?.subscription?.plan_name ?? (billingEntitlements?.legacy_unmetered?'历史 BYOK':'未开通')}}</b></div>
-     <div><small>订阅状态</small><b class="small-metric">{{billingEntitlements?.subscription?.status==='sandbox'?'测试订阅':billingEntitlements?.subscription?.status==='active'?'有效':billingEntitlements?.subscription?.status==='trialing'?'试用':billingEntitlements?.legacy_unmetered?'兼容模式':'未订阅'}}</b></div>
+     <div><small>订阅状态</small><b class="small-metric">{{billingEntitlements?.subscription?.status==='sandbox'?'测试订阅':['active','wechat_paid'].includes(billingEntitlements?.subscription?.status ?? '')?'有效':billingEntitlements?.subscription?.status==='trialing'?'试用':billingEntitlements?.legacy_unmetered?'兼容模式':'未订阅'}}</b></div>
      <div><small>{{pointQuota?'本月剩余 AI 点数':'API 请求剩余'}}</small><b>{{billingEntitlements?.legacy_unmetered?'不限':(pointQuota ?? apiRequestQuota)?.remaining_units.toLocaleString() ?? '—'}}</b></div>
      <div><small>可用平台模型</small><b>{{platformModels.length}}</b></div>
     </section>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { apiRequest, type BillingEntitlements, type BillingPlan, type Tenant } from '../lib/api'
 import { amountLabel, currencyDigits, orderNames, positiveMinor, resourceNames, stateLabel, submitPayment,
   type OrderKind, type PaymentOrder, type PaymentPolicy, type Statement } from '../lib/billing'
@@ -24,6 +24,44 @@ const budget = ref('')
 const resources = ref<string[]>([])
 const offset = ref(0)
 const limit = 20
+const checkout = ref<{order_id: string; amount_minor: number; qr_image: string} | null>(null)
+let timer: ReturnType<typeof setTimeout> | undefined
+let disposed = false
+
+function stopCheckout() {
+  if (timer) clearTimeout(timer)
+  checkout.value = null
+}
+
+async function watchPayment(id: string) {
+  if (disposed || checkout.value?.order_id !== id) return
+  try {
+    const order = await apiRequest<PaymentOrder>(`/billing/orders/${id}`)
+    if (disposed || checkout.value?.order_id !== id) return
+    if (order.state !== 'pending') {
+      stopCheckout()
+      notice.value = `订单状态 · ${stateLabel(order.state)}`
+      await load(0)
+      emit('changed')
+      return
+    }
+  } catch { /* The order stays resumable after a network interruption. */ }
+  if (!disposed && checkout.value?.order_id === id) {
+    timer = setTimeout(() => watchPayment(id), 4000)
+  }
+}
+
+async function openCheckout(id: string) {
+  stopCheckout()
+  const qr = await apiRequest<NonNullable<typeof checkout.value>>(
+    `/billing/orders/${id}/wechat-native`, { method: 'POST' },
+  )
+  if (disposed) return
+  checkout.value = qr
+  timer = setTimeout(() => watchPayment(id), 4000)
+}
+
+onUnmounted(() => { disposed = true; stopCheckout() })
 const selectedOrderId = ref('')
 const action = ref<'refund' | 'invoice' | null>(null)
 const refund = ref('')
@@ -34,7 +72,7 @@ const current = computed(() => props.entitlements?.subscription)
 const last = computed(() => policy.value?.last_subscription_term)
 const choices = computed<OrderKind[]>(() => {
   if (!last.value) return ['topup', 'purchase']
-  return last.value.status === 'sandbox' ? ['topup', 'renew', 'upgrade', 'downgrade'] : ['topup']
+  return ['wechat_paid', 'sandbox'].includes(last.value.status) ? ['topup', 'renew', 'upgrade', 'downgrade'] : ['topup']
 })
 const eligiblePlans = computed(() => {
   const previous = props.plans.find(plan => plan.id === last.value?.plan_id)
@@ -98,6 +136,7 @@ async function createOrder() {
   topup.value = ''
   planId.value = ''
   await load(0)
+  if (policy.value.wechat_native_enabled) await openCheckout(order.id)
 }
 async function queryOrder(id: string) {
   const order = await apiRequest<PaymentOrder>(`/billing/orders/${id}/query`, { method: 'POST' })
@@ -163,19 +202,19 @@ onMounted(() => perform(() => load()))
   <section class="panel billing-panel">
     <div class="panel-title"><div><b>账户余额与订阅</b></div><button class="btn secondary small" :disabled="busy" @click="refresh()">刷新</button></div>
     <div class="usage-mini-grid">
-      <div><small>测试余额</small><b>{{ policy ? amountLabel(policy.balance_minor, policy.currency, digits) : '—' }}</b></div>
+      <div><small>{{ policy?.simulator_enabled ? '测试余额' : '账户余额' }}</small><b>{{ policy ? amountLabel(policy.balance_minor, policy.currency, digits) : '—' }}</b></div>
       <div><small>退款处理中</small><b>{{ policy ? amountLabel(policy.pending_refunds_minor, policy.currency, digits) : '—' }}</b></div>
       <div><small>当前套餐</small><b>{{ current?.plan_name ?? '未订阅' }}</b></div>
       <div v-if="last"><small>{{ last.cancel_at_period_end ? '计划取消日期' : '已付至' }}</small><b>{{ new Date(last.current_period_end).toLocaleDateString() }}</b></div>
     </div>
-    <p v-if="policy && !policy.simulator_enabled">当前环境已关闭测试收款。</p>
+    <p v-if="policy && !policy.simulator_enabled && !policy.wechat_native_enabled">微信扫码收款尚未开通。</p>
     <div v-if="owner && policy?.simulator_enabled && last?.status === 'sandbox' && !last.cancel_at_period_end" class="billing-actions">
       <button v-if="!confirmCancel" class="btn secondary small" :disabled="busy" @click="confirmCancel = true">到期取消订阅</button>
       <template v-else><span>最后一个已付周期结束后停止订阅？</span><button class="btn secondary small" :disabled="busy" @click="confirmCancel = false">保留订阅</button><button class="btn primary small" :disabled="busy" @click="perform(cancelSubscription)">确认到期取消</button></template>
     </div>
   </section>
-  <section v-if="owner && policy?.simulator_enabled" class="panel billing-panel">
-    <div class="panel-title"><div><b>创建测试订单</b><small>测试资金由支付模拟器确认。</small></div></div>
+  <section v-if="owner && (policy?.simulator_enabled || policy?.wechat_native_enabled)" class="panel billing-panel">
+    <div class="panel-title"><div><b>{{ policy?.wechat_native_enabled ? '微信扫码支付' : '创建测试订单' }}</b><small>{{ policy?.wechat_native_enabled ? '支付成功后自动到账。' : '测试资金由支付模拟器确认。' }}</small></div></div>
     <p v-if="['renew', 'upgrade', 'downgrade'].includes(kind)">此订单预付下一完整周期，当前已付权益持续到期。</p>
     <form class="billing-form" @submit.prevent="perform(createOrder)">
       <label>交易类型<select v-model="kind" @change="planId = ''"><option v-for="type in choices" :key="type" :value="type">{{ orderNames[type] }}</option></select></label>
@@ -183,6 +222,13 @@ onMounted(() => perform(() => load()))
       <label v-else>套餐版本<select v-model="planId" required><option value="" disabled>请选择套餐</option><option v-for="plan in eligiblePlans" :key="plan.id" :value="plan.id">{{plan.name}} v{{plan.revision}} · {{amountLabel(plan.subscription_price_minor, plan.currency, plan.currency_exponent)}} / {{plan.billing_interval === 'month' ? '月' : '年'}}</option></select></label>
       <button class="btn primary" :disabled="busy || !policy || !entitlements">创建订单</button>
     </form>
+  </section>
+  <section v-if="checkout" class="panel billing-panel" aria-label="微信支付二维码">
+    <div class="panel-title"><b>微信扫码支付 {{ amountLabel(checkout.amount_minor, 'CNY', 2) }}</b>
+      <button class="btn secondary small" @click="stopCheckout">关闭二维码</button>
+    </div>
+    <img :src="checkout.qr_image" width="196" height="196" alt="微信支付订单二维码">
+    <p>等待微信确认付款 · {{ checkout.order_id }}</p>
   </section>
   <section class="panel billing-panel">
     <div class="panel-title"><div><b>订单与发票</b><small>展开订单号可查看原交易和退款凭证。</small></div></div>
@@ -205,7 +251,8 @@ onMounted(() => perform(() => load()))
         <td>{{ amountLabel(row.amount_minor, row.currency, row.currency_exponent) }}<small v-if="row.refunded_minor">已退 {{ amountLabel(row.refunded_minor, row.currency, row.currency_exponent) }}</small></td>
         <td>{{ stateLabel(row.state) }}<small v-if="row.benefit_status === 'conflict' && row.state !== 'refunded'">已付款，权益周期冲突，可申请退款。</small></td>
         <td><div v-if="owner" class="billing-actions">
-          <button class="btn secondary small" :disabled="busy || !policy?.simulator_enabled" @click="perform(() => queryOrder(row.id))">查单</button>
+          <button v-if="row.provider === 'wechat_native' && row.state === 'pending' && policy?.wechat_native_enabled" class="btn secondary small" :disabled="busy" @click="perform(() => openCheckout(row.id))">扫码支付</button>
+          <button class="btn secondary small" :disabled="busy || !(policy?.simulator_enabled || policy?.wechat_native_enabled)" @click="perform(() => queryOrder(row.id))">查单</button>
           <template v-if="['paid','partially_refunded'].includes(row.state)">
             <button class="btn secondary small" :disabled="busy || !policy?.simulator_enabled || !refundableMinor(row)" @click="startAction(row.id, 'refund')">申请退款</button>
             <button v-if="!row.invoice" class="btn secondary small" :disabled="busy" @click="startAction(row.id, 'invoice')">申请开票</button>

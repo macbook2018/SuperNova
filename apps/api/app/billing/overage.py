@@ -19,6 +19,7 @@ from app.billing.payment_journal import (
     post_transaction,
     wallet_balance_minor,
 )
+from app.billing.payment_provider import wallet_mode
 from app.billing.pricing import quote_resource_overage, round_invoice_minor
 from app.core.config import get_settings
 from app.models.billing import BillingAuditEvent, BillingPlan, BillingReservation
@@ -91,18 +92,20 @@ def reserve_money(db, reservation, subscription, policy, snapshot):
             BillingReservation.subscription_id == subscription.id,
             BillingReservation.overage_currency == policy.currency,
             BillingReservation.period_start == reservation.period_start,
+            BillingReservation.overage_wallet_mode == wallet_mode(),
         )
     ).one()
     if spent + term_holds + hold > cap:
         raise _error(429, "overage_cap_exceeded", "已达到本订阅周期授权的超额消费上限")
     tenant_id, currency = subscription.tenant_id, policy.currency
     available = (
-        wallet_balance_minor(db, tenant_id, currency)
+        wallet_balance_minor(db, tenant_id, currency, wallet_mode())
         - held_wallet_minor(db, tenant_id, currency)
         - pending_topup_refunds_minor(db, tenant_id, currency)
     )
     if hold > available:
-        raise _error(402, "wallet_balance_insufficient", "测试钱包可用余额不足")
+        raise _error(402, "wallet_balance_insufficient", "钱包可用余额不足")
+    reservation.overage_wallet_mode = wallet_mode()
     reservation.overage_authorized_at = datetime.now(UTC)
     reservation.overage_snapshot = snapshot
     reservation.overage_currency = currency
@@ -119,8 +122,9 @@ def settle_money(db: Session, reservation, usage_record, trusted_usage, *, was_r
     if (
         not overage_collection_available()
         or reservation.overage_authorized_at is None
-        or _aware(reservation.overage_authorized_at)
-        < get_settings().billing_sandbox_overage_effective_at
+        or reservation.overage_wallet_mode != wallet_mode()
+        or (wallet_mode() == "sandbox" and _aware(reservation.overage_authorized_at)
+            < get_settings().billing_sandbox_overage_effective_at)
     ):
         db.add(
             BillingAuditEvent(
@@ -159,6 +163,7 @@ def settle_money(db: Session, reservation, usage_record, trusted_usage, *, was_r
             BillingReservation.tenant_id == reservation.tenant_id,
             BillingReservation.subscription_id == reservation.subscription_id,
             BillingReservation.overage_currency == reservation.overage_currency,
+            BillingReservation.overage_wallet_mode == reservation.overage_wallet_mode,
         )
     )
     exact_amount = sum(charges, Decimal(0))
@@ -175,7 +180,8 @@ def settle_money(db: Session, reservation, usage_record, trusted_usage, *, was_r
             currency=reservation.overage_currency,
             kind="usage_overage",
             reference_id=res_id,
-            idempotency_key=f"sandbox-overage:{res_id}",
+            idempotency_key=f"{reservation.overage_wallet_mode}-overage:{res_id}",
+            mode=reservation.overage_wallet_mode,
             positive_account="usage",
             negative_account="wallet",
             amount_minor=amount,

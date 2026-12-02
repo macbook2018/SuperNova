@@ -15,7 +15,7 @@ from app.billing.payment_journal import (
     post_transaction,
     wallet_balance_minor,
 )
-from app.billing.payment_provider import ProviderEvent, get_payment_provider
+from app.billing.payment_provider import ProviderEvent, _simulator, get_payment_provider
 from app.models.billing import BillingAuditEvent, BillingPlan, TenantBillingPolicy
 from app.models.identity import Tenant
 from app.models.payments import PaymentEvent, PaymentOrder, PaymentRefund
@@ -130,6 +130,8 @@ def create_order(
     )
     db.add(order)
     db.flush()
+    if provider.name == "wechat_native" and currency != "CNY":
+        raise HTTPException(422, detail="微信扫码支付仅支持人民币")
     provider.stage_instruction(db, order)
     db.add(
         BillingAuditEvent(
@@ -227,13 +229,15 @@ def _apply_payment(db: Session, order: PaymentOrder, event: ProviderEvent) -> No
     if event.kind == "payment.failed":
         order.state = "failed"
         return
+    mode = "live" if order.provider == "wechat_native" else "sandbox"
     journal = post_transaction(
         db,
         tenant_id=order.tenant_id,
         currency=order.currency,
         kind="payment",
         reference_id=str(order.id),
-        idempotency_key=f"sandbox:pay:{order.id}",
+        idempotency_key=f"{mode}:pay:{order.id}",
+        mode=mode,
         positive_account="wallet" if order.kind == "topup" else "subscription",
         negative_account="clearing",
         amount_minor=order.amount_minor,
@@ -292,8 +296,7 @@ def _apply_refund(
         commercial.apply_subscription_refund(db, order, refund)
 
 
-def _apply_event(db: Session, order: PaymentOrder, event: ProviderEvent) -> bool:
-    provider = get_payment_provider()
+def _apply_event(db: Session, order: PaymentOrder, event: ProviderEvent, provider) -> bool:
     if (
         order.provider != provider.name
         or event.merchant_id != provider.merchant_id
@@ -357,7 +360,7 @@ def _apply_event(db: Session, order: PaymentOrder, event: ProviderEvent) -> bool
 
 
 def accept_callback(db: Session, raw_body: bytes, signature: str) -> PaymentOrder:
-    provider = get_payment_provider()
+    provider = _simulator()
     if len(raw_body) > PAYMENT_EVENT_MAX_BYTES:
         raise HTTPException(status_code=413, detail="payment_event_too_large")
     event = provider.verify(raw_body, signature)
@@ -365,7 +368,7 @@ def accept_callback(db: Session, raw_body: bytes, signature: str) -> PaymentOrde
     if tenant_id is None:
         raise HTTPException(status_code=404, detail="payment_order_not_found")
     order = _locked_order(db, tenant_id, event.order_id)
-    _apply_event(db, order, event)
+    _apply_event(db, order, event, provider)
     return order
 
 
@@ -378,7 +381,7 @@ def query_order(
         raise HTTPException(status_code=409, detail="payment_merchant_mismatch")
     applied = []
     for event in provider.query(db, order):
-        if _apply_event(db, order, event):
+        if _apply_event(db, order, event, provider):
             applied.append(event.event_id)
     if applied:
         db.add(

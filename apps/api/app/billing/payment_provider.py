@@ -52,10 +52,18 @@ class PaymentProvider(Protocol):
     def query(self, db: Session, order: PaymentOrder) -> Iterable[ProviderEvent]: ...
 
 
+def wallet_mode() -> str:
+    settings = get_settings()
+    if settings.wechat_native_enabled or settings.environment.lower() in {"prod", "production"}:
+        return "live"
+    return "sandbox"
+
+
 def simulator_enabled() -> bool:
     settings = get_settings()
     return bool(
-        settings.payment_simulator_enabled
+        not settings.wechat_native_enabled
+        and settings.payment_simulator_enabled
         and settings.environment.lower() in {"development", "test", "local"}
         and len(settings.payment_simulator_secret) >= 32
         and 1 <= len(settings.payment_simulator_merchant.strip()) <= 100
@@ -167,6 +175,10 @@ def _simulator() -> SimulatorProvider:
 
 
 def get_payment_provider() -> PaymentProvider:
+    if get_settings().wechat_native_enabled:
+        from app.billing.wechat_native import get_native_provider
+
+        return get_native_provider()
     return _simulator()
 
 

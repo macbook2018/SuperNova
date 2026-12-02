@@ -8,7 +8,7 @@ from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.billing.payment_provider import simulator_enabled
+from app.billing.payment_provider import simulator_enabled, wallet_mode
 from app.billing.pricing import plan_is_effective
 from app.core.config import get_settings
 from app.models.billing import (
@@ -40,7 +40,7 @@ def _error(status: int, code: str, message: str) -> HTTPException:
 def current_subscription_statuses() -> tuple[str, ...]:
     if simulator_enabled():
         return ("active", "trialing", "sandbox")
-    return ("active", "trialing")
+    return ("active", "trialing", "wechat_paid")
 
 
 def _lock_tenant(db: Session, tenant_id: UUID):
@@ -98,8 +98,8 @@ def quote_subscription(db: Session, tenant_id: UUID, kind: str, plan_id: UUID):
         if last:
             raise _error(409, "subscription_exists", "已有已付套餐，请选择续费或变更套餐")
     elif kind in {"renew", "upgrade", "downgrade"}:
-        if not last or last.status != "sandbox":
-            raise _error(409, "sandbox_subscription_required", "请先购买测试套餐")
+        if not last or last.status != ("wechat_paid" if wallet_mode() == "live" else "sandbox"):
+            raise _error(409, "sandbox_subscription_required", "请先购买当前渠道的套餐")
         previous = db.get(BillingPlan, last.plan_id)
         old_months = 12 if previous.billing_interval == "year" else 1
         new_months = 12 if plan.billing_interval == "year" else 1
@@ -136,12 +136,13 @@ def apply_subscription_payment(db: Session, order):
     now = datetime.now(UTC)
     snap = order.pricing_snapshot
     last = latest_subscription_term(db, order.tenant_id, now)
+    paid_status = "wechat_paid" if getattr(order, "provider", "") == "wechat_native" else "sandbox"
     anchor = snap.get("previous_term_id")
     if anchor:
         previous = db.get(TenantSubscription, UUID(anchor))
         stale = (
             previous is None
-            or previous.status != "sandbox"
+            or previous.status != paid_status
             or (last is not None and last.id != previous.id)
         )
     else:
@@ -163,7 +164,7 @@ def apply_subscription_payment(db: Session, order):
     term = TenantSubscription(
         tenant_id=order.tenant_id,
         plan_id=order.plan_id,
-        status="sandbox",
+        status=paid_status,
         current_period_start=start,
         current_period_end=_period_end(start, snap["billing_interval"]),
     )
@@ -211,6 +212,8 @@ def cancel_subscription(db: Session, tenant_id: UUID, *, actor_user_id: UUID) ->
 
 def overage_collection_available() -> bool:
     settings = get_settings()
+    if settings.wechat_native_enabled:
+        return True
     start = settings.billing_sandbox_overage_effective_at
     return (
         simulator_enabled()
@@ -239,13 +242,15 @@ def set_overage_policy(
     ):
         raise _error(422, "invalid_overage_policy", "开启超额须指定收费资源和正数周期上限")
     if enabled and not overage_collection_available():
-        raise _error(409, "sandbox_overage_disabled", "测试超额计费尚未启用或未到生效时间")
+        raise _error(409, "sandbox_overage_disabled", "超额计费尚未启用或未到生效时间")
     policy = db.get(TenantBillingPolicy, tenant_id)
     if policy is None:
         policy = TenantBillingPolicy(tenant_id=tenant_id, legacy_byok_compatible=True)
         db.add(policy)
     codes = sorted(set(resource_codes))
-    if (policy.overage_enabled, policy.overage_budget_minor, policy.overage_resource_codes) == (
+    if (policy.overage_wallet_mode, policy.overage_enabled, policy.overage_budget_minor,
+        policy.overage_resource_codes) == (
+        wallet_mode(),
         enabled,
         budget_minor,
         codes,
@@ -262,11 +267,13 @@ def set_overage_policy(
             .where(
                 BillingReservation.tenant_id == tenant_id,
                 BillingReservation.period_end > datetime.now(UTC),
+                BillingReservation.overage_wallet_mode == wallet_mode(),
             )
             .group_by(BillingReservation.subscription_id, BillingReservation.period_start)
         )
         if any(total > budget_minor for _, total in committed):
             raise _error(409, "overage_cap_below_committed", "新上限低于本期已扣和已预留金额")
+    policy.overage_wallet_mode = wallet_mode()
     policy.overage_enabled = enabled
     policy.overage_budget_minor = budget_minor
     policy.overage_resource_codes = codes
@@ -275,7 +282,7 @@ def set_overage_policy(
         BillingAuditEvent(
             tenant_id=tenant_id,
             actor_user_id=actor_user_id,
-            action="sandbox_overage_consent",
+            action=f"{wallet_mode()}_overage_consent",
             subject_type="tenant_billing_policy",
             subject_id=str(tenant_id),
             reason="租户更新超额授权",
@@ -292,8 +299,13 @@ def set_overage_policy(
 
 def prepaid_resource_allowed(policy, subscription, entitlement) -> bool:
     return (
-        subscription.status == "sandbox"
-        and policy is not None
+        policy is not None
+        and policy.overage_wallet_mode == wallet_mode()
+        and (
+            subscription.status == "sandbox" and wallet_mode() == "sandbox"
+            or subscription.status in {"wechat_paid", "active", "trialing"}
+            and wallet_mode() == "live" and entitlement.resource_code == "ai_points"
+        )
         and policy.overage_enabled
         and policy.overage_effective_at is not None
         and _aware(policy.overage_effective_at) <= datetime.now(UTC)
@@ -309,6 +321,7 @@ def held_wallet_minor(db: Session, tenant_id: UUID, currency: str) -> int:
             select(func.coalesce(func.sum(BillingReservation.overage_hold_minor), 0)).where(
                 BillingReservation.tenant_id == tenant_id,
                 BillingReservation.overage_currency == currency,
+                BillingReservation.overage_wallet_mode == wallet_mode(),
                 BillingReservation.state.in_(("held", "unknown")),
             )
         )

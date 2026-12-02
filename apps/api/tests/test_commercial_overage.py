@@ -400,3 +400,42 @@ def test_annual_points_months_stay_anchored_across_leap_day():
     assert allowance_window(term, True, february - timedelta(seconds=1)) == (start, february)
     assert allowance_window(term, True, february) == (february, march)
     assert allowance_window(term, True, march) == (march, start.replace(month=4, day=30))
+
+
+def test_live_overage_requires_fresh_consent_and_only_spends_live_funds(db, monkeypatch):
+    tenant, actor, order, price = setup_tenant(db, wallet=10000, cap=1000)
+    term = db.get(TenantSubscription, order.subscription_id)
+    term.status = "wechat_paid"
+    for item in db.scalars(select(BillingPlanEntitlement)):
+        db.delete(item)
+    db.add(BillingPlanEntitlement(
+        plan_id=order.plan_id, resource_code="ai_points", unit="点",
+        included_units=800, overage_behavior="prepaid",
+        overage_rate_minor_per_unit=Decimal("0.0008"),
+    ))
+    db.commit()
+    monkeypatch.setenv("SUPERNOVA_WECHAT_NATIVE_ENABLED", "true")
+    get_settings.cache_clear()
+
+    def call():
+        return reserve(db, tenant, "paid", source="platform", price=price,
+                       prompt=2000, completion=200)
+
+    with pytest.raises(HTTPException) as denied:
+        call()
+    assert denied.value.detail["code"] == "quota_exceeded"
+    set_overage_policy(db, tenant, enabled=True, budget_minor=1000, resource_codes=["ai_points"],
+                       actor_user_id=actor)
+    db.commit()
+    with pytest.raises(HTTPException) as empty:
+        call()
+    assert empty.value.detail["code"] == "wallet_balance_insufficient"
+    post_transaction(db, tenant_id=tenant, currency="CNY", mode="live", kind="payment",
+                     reference_id="native-test", idempotency_key="native-test",
+                     positive_account="wallet", negative_account="clearing", amount_minor=1000)
+    db.commit()
+    res = call()
+    finish(db, tenant, actor, res, source="platform",
+           usage={"prompt_tokens": 2000, "completion_tokens": 200})
+    assert wallet_balance_minor(db, tenant, "CNY", "live") == 998
+    assert wallet_balance_minor(db, tenant, "CNY", "sandbox") == 10000

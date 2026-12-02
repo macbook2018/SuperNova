@@ -48,6 +48,8 @@ class Settings(BaseSettings):
     billing_sandbox_overage_enabled: bool = False
     billing_sandbox_overage_effective_at: datetime | None = None
     billing_subscription_enforcement_enabled: bool = True
+    wechat_native_enabled: bool = False
+    wechat_native_notify_url: str = ""
     payment_simulator_enabled: bool = False
     payment_simulator_secret: str = ""
     payment_simulator_merchant: str = ""
