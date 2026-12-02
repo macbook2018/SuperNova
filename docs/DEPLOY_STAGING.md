@@ -86,7 +86,7 @@ The platform model pool uses server-side credentials. The Console stores only a 
 
    ```bash
    cd /opt/supernova-staging
-   docker compose --project-name supernova-staging --env-file .env -f compose.staging.yaml up -d --no-deps --force-recreate api knowledge-worker chat-import-worker
+   docker compose --project-name supernova-staging --env-file .env --env-file .current-images.env -f compose.staging.yaml up -d --no-deps --force-recreate api knowledge-worker chat-import-worker
    ```
 
 5. In the platform admin page, create a model using the same `credential_ref` (for example, `deepseek-primary`), publish a current price version, and only then enable it.
@@ -115,7 +115,7 @@ The image publisher reads the repository secrets below.
 - DOCKERHUB_USERNAME = macbook201808.
 - DOCKERHUB_TOKEN = Docker Hub publishing token.
 
-The workflow publishes SHA-tagged images with the existing Docker Hub credentials. Keep STAGING_DEPLOY_ENABLED=false until the new host, its deployment key, pinned host key, object storage and .env are verified. Do not reuse an old SHA tag built with a different Console API origin. After the new host is ready, manually dispatch CI on the current Phase 6 branch. Do not merge or deploy the Phase 7 draft as part of this infrastructure cutover.
+The workflow publishes SHA-tagged images with the existing Docker Hub credentials. Keep STAGING_DEPLOY_ENABLED=false until the new host, its deployment key, pinned host key, object storage and .env are verified. Do not reuse an old SHA tag built with a different Console API origin. After the new host is ready, manually dispatch CI on the current Phase 6 branch. Phase 7 ships through this same integration branch after review.
 
 ## CI and automatic deployment
 
@@ -125,13 +125,17 @@ Before enabling deployment, verify GitHub Actions can actually allocate hosted r
 
 ## Deploy and rollback behavior
 
-- Deployment pulls immutable SHA-tagged images; the server never builds source code.
+- API, Console and AstrBot are pulled by registry digest. The first deployment records the three digests in `releases/<sha>.env`. A retry of the same SHA reuses these exact digests. Successful deployment links `.current-images.env` to the active manifest. Use `--env-file .env --env-file .current-images.env` when recreating services.
 - PostgreSQL and Redis data use dedicated named volumes.
 - Before every Alembic upgrade, the script writes a PostgreSQL custom-format backup under /opt/supernova-staging/backups and keeps the latest three.
-- API, Console, Knowledge Worker and Chat Import Worker health checks must pass before the new SHA is recorded as the last successful deployment.
+- API, Console, Knowledge Worker, Chat Import Worker and Runtime Manager health checks must pass before the new SHA is recorded as the last successful deployment.
 - On failure, inspect logs and the backup. The script does not automatically restore database data.
 - Application image rollback is available with ./rollback-staging.sh (or pass an explicit SHA). It does not reverse Alembic migrations or restore database contents. Use it only when the previous application version is compatible with the current schema.
 - Never run docker compose down -v, docker system prune -a, or global volume/image cleanup on the Alibaba Cloud staging host.
+
+### Phase 7 acceptance
+
+Each Phase 7 deployment on Alibaba Cloud runs the deployed Console in two isolated Chrome sessions. The driver exchanges commands privately with `python3 ./accept-phase7.py <deployed-sha> --browser` on the staging host. Dispatch CI on the integrated release branch to repeat the check. The SSH job records sanitized results in the workflow summary. Its deployment step and two-tenant acceptance step report separately. A missing BYOK fixture leaves acceptance incomplete. The runtime signing key is generated once on existing Phase 6 hosts and stored in the mode-600 server environment file.
 
 ## Resource monitoring
 

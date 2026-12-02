@@ -27,25 +27,51 @@ if ! flock -w 1200 9; then
 fi
 echo "Acquired Staging deployment lock."
 
+umask 077
 chmod 600 .env
-export SUPERNOVA_IMAGE_TAG="$TAG"
-mkdir -p backups
-COMPOSE=(docker compose --project-name supernova-staging --env-file .env -f compose.staging.yaml)
+# Existing Phase 6 hosts have no runtime signing key. Generate it only once,
+# under the deployment lock, without evaluating or printing the server's .env.
+if ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?SUPERNOVA_RUNTIME_JWT_SECRET[[:space:]]*=' .env; then
+  tmp_env="$(mktemp "$APP_DIR/.env.XXXXXXXX")"
+  trap 'rm -f "$tmp_env"' EXIT
+  cat .env > "$tmp_env"
+  jwt_secret="$(openssl rand -hex 32)"
+  printf '\nSUPERNOVA_RUNTIME_JWT_SECRET=%s\n' "$jwt_secret" >> "$tmp_env"
+  unset jwt_secret
+  mv "$tmp_env" .env
+fi
 
+export SUPERNOVA_IMAGE_TAG="$TAG"
+mkdir -p backups releases
+release="releases/$TAG.env"
+repository=macbook201808/supernova
+if [[ $# == 4 ]]; then
+  for digest in "${@:2}"; do
+    [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid registry digest"; exit 2; }
+  done
+  release_tmp="$(mktemp releases/.images.XXXXXXXX)"
+  printf 'SUPERNOVA_API_IMAGE=%s@%s\nSUPERNOVA_CONSOLE_IMAGE=%s@%s\nSUPERNOVA_ASTRBOT_RUNTIME_IMAGE=%s@%s\n' \
+    "$repository" "$2" "$repository" "$3" "$repository" "$4" > "$release_tmp"
+  if [[ -e "$release" ]]; then
+    if ! cmp -s "$release" "$release_tmp"; then
+      echo "This commit already has a release. Reusing the original tested image digests."
+    fi
+    rm -f "$release_tmp"
+  else
+    mv "$release_tmp" "$release"
+  fi
+elif [[ $# != 1 || ! -f "$release" ]]; then
+  echo "Provide the CI registry digests for API, Console and AstrBot on first deployment."
+  exit 2
+fi
+COMPOSE=(docker compose --project-name supernova-staging --env-file .env --env-file "$release" -f compose.staging.yaml)
 "${COMPOSE[@]}" config --quiet
 
-API_IMAGE="macbook201808/supernova:api-${TAG}"
-CONSOLE_IMAGE="macbook201808/supernova:console-${TAG}"
-
-echo "Pulling immutable API and Console images from Docker Hub..."
-"${COMPOSE[@]}" pull api console
-
-for image in "$API_IMAGE" "$CONSOLE_IMAGE"; do
-  if ! docker image inspect "$image" >/dev/null 2>&1; then
-    echo "Required staging image is missing after Docker Hub pull: $image"
-    exit 1
-  fi
-done
+while IFS='=' read -r _ image_ref; do
+  [[ "$image_ref" =~ ^macbook201808/supernova@sha256:[0-9a-f]{64}$ ]] || exit 2
+  echo "Release $TAG image $image_ref"
+  docker pull "$image_ref"
+done < "$release"
 
 "${COMPOSE[@]}" up -d postgres redis
 
@@ -102,14 +128,17 @@ find backups -maxdepth 1 -type f -name 'pre-*.dump' -printf '%T@ %p\n' \
   | xargs -r rm -f --
 
 PREVIOUS_TAG="$(cat .last_successful_tag 2>/dev/null || true)"
-if [[ -n "$PREVIOUS_TAG" ]]; then
+if [[ -n "$PREVIOUS_TAG" && "$PREVIOUS_TAG" != "$TAG" ]]; then
   printf '%s\n' "$PREVIOUS_TAG" > .previous_successful_tag
 fi
 
+echo "Database revisions before upgrade:"
+"${COMPOSE[@]}" run --rm --no-deps api alembic current
 echo "Applying Alembic migrations for ${TAG}..."
 "${COMPOSE[@]}" run --rm --no-deps api alembic upgrade head
+"${COMPOSE[@]}" run --rm --no-deps api alembic current
 
-"${COMPOSE[@]}" up -d --remove-orphans api knowledge-worker chat-import-worker console
+"${COMPOSE[@]}" up -d --remove-orphans api knowledge-worker chat-import-worker runtime-manager console
 
 if ! wait_for_service_health api; then
   echo "Deployment failed. Previous application tag: ${PREVIOUS_TAG:-none}"
@@ -131,12 +160,18 @@ if ! wait_for_service_health chat-import-worker; then
   echo "Database backup retained at: ${BACKUP_FILE}"
   exit 1
 fi
+if ! wait_for_service_health runtime-manager; then
+  echo "Runtime Manager failed its health check."
+  echo "Database backup retained at: ${BACKUP_FILE}"
+  exit 1
+fi
 
 wait_for_url "http://127.0.0.1:18082/health/ready" "API"
 wait_for_url "http://127.0.0.1:18083/healthz" "Console"
 
 printf '%s\n' "$TAG" > .last_successful_tag.tmp
 mv .last_successful_tag.tmp .last_successful_tag
+ln -sfn "$release" .current-images.env
 
 echo "Deployment successful: ${TAG}"
 echo "Database backup: ${BACKUP_FILE}"

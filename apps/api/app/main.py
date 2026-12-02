@@ -11,6 +11,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.api.api_keys import router as api_keys_router
 from app.api.auth import router as auth_router
 from app.api.billing import router as billing_router
+from app.api.bot_chat import router as bot_chat_router
+from app.api.bot_runtime import router as bot_runtime_router
 from app.api.catalog import router as catalog_router
 from app.api.chat_analysis import router as chat_analysis_router
 from app.api.chat_import import router as chat_import_router
@@ -23,6 +25,7 @@ from app.api.platform_admin import router as platform_admin_router
 from app.api.platform_analytics import router as platform_analytics_router
 from app.api.platform_models import router as platform_models_router
 from app.api.platform_operations import router as platform_operations_router
+from app.api.runtime_internal import router as runtime_internal_router
 from app.api.usage import router as usage_router
 from app.core.config import get_settings
 from app.core.logging import configure_logging
@@ -38,6 +41,9 @@ app = FastAPI(
 )
 app.state.settings = settings
 app.include_router(health_router)
+app.include_router(bot_chat_router)
+app.include_router(bot_runtime_router)
+app.include_router(runtime_internal_router)
 app.include_router(knowledge_router)
 app.include_router(knowledge_rerank_router)
 app.include_router(chat_import_router)
