@@ -100,13 +100,14 @@ services:
         max-file: "2"
 
   api:
-    image: macbook201808/supernova:api-${SUPERNOVA_IMAGE_TAG:-staging-latest}
+    image: ${SUPERNOVA_API_IMAGE:-macbook201808/supernova:api-${SUPERNOVA_IMAGE_TAG:-staging-latest}}
     restart: unless-stopped
     init: true
     mem_limit: 256m
     cpus: 0.50
     environment:
       <<: *app-environment
+      SUPERNOVA_RUNTIME_JWT_SECRET: ${SUPERNOVA_RUNTIME_JWT_SECRET:?Set SUPERNOVA_RUNTIME_JWT_SECRET in .env}
       SUPERNOVA_RERANK_BASE_URL: "${SUPERNOVA_RERANK_BASE_URL:-}"
       SUPERNOVA_RERANK_MODEL: "${SUPERNOVA_RERANK_MODEL:-}"
       SUPERNOVA_RERANK_CREDENTIAL_REF: "${SUPERNOVA_RERANK_CREDENTIAL_REF:-}"
@@ -140,7 +141,7 @@ services:
         max-file: "3"
 
   knowledge-worker:
-    image: macbook201808/supernova:api-${SUPERNOVA_IMAGE_TAG:-staging-latest}
+    image: ${SUPERNOVA_API_IMAGE:-macbook201808/supernova:api-${SUPERNOVA_IMAGE_TAG:-staging-latest}}
     restart: unless-stopped
     init: true
     command: ["python", "-m", "app.knowledge.worker"]
@@ -165,7 +166,7 @@ services:
         max-file: "2"
 
   chat-import-worker:
-    image: macbook201808/supernova:api-${SUPERNOVA_IMAGE_TAG:-staging-latest}
+    image: ${SUPERNOVA_API_IMAGE:-macbook201808/supernova:api-${SUPERNOVA_IMAGE_TAG:-staging-latest}}
     restart: unless-stopped
     init: true
     command: ["python", "-m", "app.chat_import.worker"]
@@ -189,8 +190,46 @@ services:
         max-size: 5m
         max-file: "2"
 
+  runtime-manager:
+    image: ${SUPERNOVA_API_IMAGE:-macbook201808/supernova:api-${SUPERNOVA_IMAGE_TAG:-staging-latest}}
+    restart: unless-stopped
+    init: true
+    user: "0:0"
+    command: ["python", "-m", "app.runtime.worker_manager"]
+    environment:
+      SUPERNOVA_ENVIRONMENT: development
+      SUPERNOVA_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-supernova}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-supernova}
+      SUPERNOVA_RUNTIME_JWT_SECRET: ${SUPERNOVA_RUNTIME_JWT_SECRET:?Set SUPERNOVA_RUNTIME_JWT_SECRET in .env}
+      SUPERNOVA_RUNTIME_GATEWAY_BASE_URL: http://api:8000/internal/runtime/v1
+      SUPERNOVA_RUNTIME_GATEWAY_COMPOSE_PROJECT: supernova-staging
+      SUPERNOVA_RUNTIME_DATA_ROOT: /opt/supernova/runtime
+      SUPERNOVA_ASTRBOT_RUNTIME_IMAGE: ${SUPERNOVA_ASTRBOT_RUNTIME_IMAGE:-macbook201808/supernova:astrbot-${SUPERNOVA_IMAGE_TAG:-bootstrap}}
+      SUPERNOVA_RUNTIME_WORKER_POLL_SECONDS: ${SUPERNOVA_RUNTIME_WORKER_POLL_SECONDS:-2}
+      SUPERNOVA_RUNTIME_WORKER_LEASE_SECONDS: ${SUPERNOVA_RUNTIME_WORKER_LEASE_SECONDS:-180}
+      SUPERNOVA_RUNTIME_MEMORY_LIMIT: ${SUPERNOVA_RUNTIME_MEMORY_LIMIT:-512m}
+      SUPERNOVA_RUNTIME_CPU_LIMIT: ${SUPERNOVA_RUNTIME_CPU_LIMIT:-1.0}
+      SUPERNOVA_RUNTIME_PIDS_LIMIT: ${SUPERNOVA_RUNTIME_PIDS_LIMIT:-128}
+      SUPERNOVA_RUNTIME_DISK_LIMIT_BYTES: ${SUPERNOVA_RUNTIME_DISK_LIMIT_BYTES:-2147483648}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /opt/supernova/runtime:/opt/supernova/runtime
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.runtime.worker_manager", "--check"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "2"
+
   console:
-    image: macbook201808/supernova:console-${SUPERNOVA_IMAGE_TAG:-staging-latest}
+    image: ${SUPERNOVA_CONSOLE_IMAGE:-macbook201808/supernova:console-${SUPERNOVA_IMAGE_TAG:-staging-latest}}
     restart: unless-stopped
     mem_limit: 32m
     cpus: 0.10

@@ -7,6 +7,7 @@ import KnowledgeChunkPreview from './components/KnowledgeChunkPreview.vue'
 import ChatImportsView from './components/ChatImportsView.vue'
 import BillingOrders from './components/BillingOrders.vue'
 import PaymentReconciliation from './components/PaymentReconciliation.vue'
+import BotInstancesView from './components/BotInstancesView.vue'
 import PlatformAdminView from './components/PlatformAdminView.vue'
 import PlatformAccessView from './components/PlatformAccessView.vue'
 import {
@@ -44,7 +45,7 @@ import {
   type UsageSummary,
 } from './lib/api'
 
-type Page = 'overview' | 'personas' | 'providers' | 'knowledge' | 'knowledgeDetail' | 'chatImports' | 'api' | 'billing' | 'usage' | 'settings' | 'paymentReconciliation' | 'platformAdmin' | 'platformAccess'
+type Page = 'overview' | 'personas' | 'bots' | 'providers' | 'knowledge' | 'knowledgeDetail' | 'chatImports' | 'api' | 'billing' | 'usage' | 'settings' | 'paymentReconciliation' | 'platformAdmin' | 'platformAccess'
 type PersonaView = Persona & { color: string }
 type KnowledgeBaseView = KnowledgeBase & { color: string; docs: KnowledgeDocument[] }
 
@@ -65,6 +66,7 @@ const authForm = ref({ email: '', password: '', display_name: '', workspace_name
 const titles: Record<Page, string> = {
   overview: '工作台总览',
   personas: '人格管理',
+  bots: '机器人实例',
   providers: '我的模型供应商（BYOK）',
   knowledge: '知识库',
   knowledgeDetail: '知识库详情',
@@ -80,6 +82,7 @@ const titles: Record<Page, string> = {
 const descriptions: Record<Page, string> = {
   overview: '查看工作空间中的人格、模型供应商和资源状态。',
   personas: '创建和管理独立 AI 人格，为每个人格配置模型与行为方式。',
+  bots: '绑定人格、管理 AstrBot 运行状态，并向实例发送测试消息。',
   providers: '配置由你自己承担 API 费用的模型供应商和 API Key；与 SuperNova 平台模型池分开管理。',
   knowledge: '集中管理知识库资料空间，并关联到一个或多个 AI 人格。',
   knowledgeDetail: '管理文档导入、索引状态、混合检索与 RAG 来源。',
@@ -98,6 +101,7 @@ const nav = [
     items: [
       { key: 'overview' as Page, label: '工作台总览', icon: LayoutDashboard },
       { key: 'personas' as Page, label: '人格管理', icon: Bot },
+      { key: 'bots' as Page, label: '机器人实例', icon: Cpu },
       { key: 'knowledge' as Page, label: '知识库', icon: Database },
       { key: 'chatImports' as Page, label: '聊天文本分析', icon: MessageSquare },
     ],
@@ -1054,6 +1058,8 @@ async function revokeKey(key: ApiKey) {
     <div class="info"><AlertCircle :size="17"/><div><b>关于人格调用</b><small>所有人格共用当前用户的 API Key。第三方请求时，将人格调用标识填写在 model 字段中，例如 customer-support。</small></div></div>
    </template>
 
+   <BotInstancesView v-else-if="page==='bots' && currentTenant" :key="currentTenant.id" :personas="personas" @manage-personas="go('personas')" />
+
    <template v-else-if="page==='providers'">
     <section class="metric-strip"><div><small>供应商总数</small><b>{{providers.length}}</b></div><div><small>已启用</small><b class="green-text">{{providers.filter(p=>p.enabled).length}}</b></div><div><small>已保存密钥</small><b>{{providers.filter(p=>p.has_api_key).length}}</b></div><div><small>凭据安全</small><b class="small-metric">服务端加密</b></div></section>
     <section v-if="providers.length" class="kb-grid">
@@ -1259,7 +1265,7 @@ async function revokeKey(key: ApiKey) {
     <section class="panel settings"><div class="panel-title"><div><b>安全与隐私</b><small>保护你的账户和 API 资源</small></div></div><div class="setting-row"><ShieldCheck :size="18"/><div><b>登录密码</b><small>定期更新密码，保护账户安全</small></div><button class="btn secondary small" @click="notify('密码修改接口将在后续账户安全阶段接入')">修改密码</button></div><div class="setting-row"><KeyRound :size="18"/><div><b>API 密钥</b><small>管理第三方应用的访问凭证</small></div><a @click="go('api')">前往管理 →</a></div></section>
     <section class="panel settings"><div class="panel-title"><div><b>通知偏好</b><small>选择你希望接收的系统通知</small></div></div><div class="setting-row"><Bell :size="18"/><div><b>用量提醒</b><small>当 Token 额度即将耗尽时提醒我</small></div><span class="toggle on"></span></div><div class="setting-row"><MessageSquare :size="18"/><div><b>系统公告</b><small>接收产品更新和维护通知</small></div><span class="toggle"></span></div></section>
    </template>
-   <footer class="page-footer"><span>© 2026 SuperNova · 智能体服务平台</span><span>● 控制平面 API 已连接</span><span>OpenAI 兼容网关与 Token 计量已接入 · 知识库文档处理与 AstrBot Worker 待接入</span></footer>
+   <footer class="page-footer"><span>© 2026 SuperNova · 智能体服务平台</span><span>● 控制平面 API 已连接</span></footer>
   </div>
  </main>
 

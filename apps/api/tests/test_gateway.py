@@ -2210,3 +2210,110 @@ def test_audio_transcription_rejects_invalid_silk_before_upstream_call(
     assert response.json()["error"]["code"] == "invalid_silk_audio"
     assert FakeAudioClient.calls == []
 
+
+
+def test_runtime_gateway_meters_two_bots_and_replays_after_rotation(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.core.config import get_settings
+    from app.models.bot_runtime import BotInstance, BotRuntimeCredential
+    from app.runtime.security import issue_runtime_token
+
+    monkeypatch.setattr(get_settings(), "runtime_jwt_secret", "runtime-test-secret-" * 3)
+    monkeypatch.setattr(gateway, "resolve_platform_api_key", lambda ref: "platform-test-secret")
+    owners = [register(client, f"runtime-{i}@example.com") for i in range(2)]
+    provider = create_provider(client, owners[1])
+    byok = create_persona(client, owners[1], provider["id"], slug="shared-persona")
+    model_id = uuid4()
+    with app.state.test_session_factory() as db:
+        db.add(PlatformModel(
+            id=model_id, code="runtime-pool", display_name="Runtime test pool",
+            provider_type="deepseek", upstream_model_name="platform-chat",
+            base_url="https://api.deepseek.com", credential_ref="test-pool", enabled=True,
+        ))
+        db.flush()
+        db.add(PlatformModelPrice(
+            platform_model_id=model_id, revision=1, currency="CNY",
+            input_per_million_minor=200, output_per_million_minor=2000,
+            effective_from=datetime.now(UTC) - timedelta(days=1),
+        ))
+        db.commit()
+    platform = client.post("/personas", headers=jwt_headers(owners[0]), json={
+        "name": "Platform", "slug": "shared-persona", "system_prompt": "Platform persona.",
+        "model_source": "platform", "platform_model_id": str(model_id), "enabled": True,
+    })
+    assert platform.status_code == 201, platform.text
+    personas = [platform.json(), byok]
+
+    retrievals = []
+
+    def retrieve(db, *, tenant_id, persona_id, query):
+        retrievals.append((str(tenant_id), str(persona_id)))
+        return "Bound evidence.", [{"knowledge_base_id": str(persona_id)}]
+
+    monkeypatch.setattr(gateway, "retrieve_persona_context", retrieve)
+    FakeClient.calls = []
+    FakeClient.response = FakeResponse({
+        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+        "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10},
+    })
+    monkeypatch.setattr(gateway.httpx, "Client", FakeClient)
+    url = "/internal/runtime/v1/chat/completions"
+    body = {"model": "ignored", "messages": [{"role": "user", "content": "What is the policy?"}]}
+    request_key = str(uuid4())  # Both tenants can use the same key independently.
+    for i, (owner, persona) in enumerate(zip(owners, personas, strict=True)):
+        created = client.post("/bot-instances", headers=jwt_headers(owner), json={
+            "name": "Runtime test", "persona_id": persona["id"],
+        })
+        assert created.status_code == 201, created.text
+        bot_id = UUID(created.json()["id"])
+        with app.state.test_session_factory() as db:
+            bot = db.get(BotInstance, bot_id)
+            bot.desired_state = bot.actual_state = "running"
+            token = issue_runtime_token(db, bot, "chat.completions")
+            db.commit()
+        runtime_headers = {"Authorization": f"Bearer {token}", "Idempotency-Key": request_key}
+        reply = client.post(url, headers=runtime_headers, json=body)
+        assert reply.status_code == 200, reply.text
+        assert reply.json()["supernova"]["citations"] == [{"knowledge_base_id": persona["id"]}]
+        call = FakeClient.calls[-1]
+        assert persona["system_prompt"] in call["json"]["messages"][0]["content"]
+        assert call["headers"]["Authorization"] == (
+            "Bearer platform-test-secret" if i == 0 else "Bearer sk-provider-secret-1234"
+        )
+        with app.state.test_session_factory() as db:
+            old = db.scalar(select(BotRuntimeCredential).where(
+                BotRuntimeCredential.bot_instance_id == bot_id,
+            ))
+            old.revoked_at = datetime.now(UTC)
+            rotated = issue_runtime_token(db, db.get(BotInstance, bot_id), "chat.completions")
+            db.commit()
+        assert client.post(url, headers=runtime_headers, json=body).status_code == 401
+        runtime_headers["Authorization"] = f"Bearer {rotated}"
+        replay = client.post(url, headers=runtime_headers, json=body)
+        assert replay.status_code == 200 and replay.json() == reply.json()
+        assert len(FakeClient.calls) == i + 1
+        assert retrievals[-1] == (owner["tenant"]["id"], persona["id"])
+        records = client.get("/usage/records", headers=jwt_headers(owner)).json()
+        assert len(records) == 1
+        assert records[0]["tenant_id"] == owner["tenant"]["id"]
+        assert records[0]["bot_instance_id"] == str(bot_id)
+        assert records[0]["model_source"] == persona["model_source"]
+        assert records[0]["request_id"] == reply.headers["x-request-id"]
+        with app.state.test_session_factory() as db:
+            events = db.scalars(select(BillingUsageEvent).where(
+                BillingUsageEvent.source_usage_record_id == UUID(records[0]["id"])
+            )).all()
+            resource_codes = {event.resource_code for event in events}
+            assert "api_requests" in resource_codes
+            assert ("platform_input_tokens" in resource_codes) == (i == 0)
+        deletion = client.delete(f"/bot-instances/{bot_id}", headers=jwt_headers(owner))
+        assert deletion.status_code == 202
+        assert client.post(url, headers=runtime_headers, json=body).status_code == 401
+        with app.state.test_session_factory() as db:
+            db.delete(db.get(BotInstance, bot_id))
+            db.commit()
+        assert client.post(url, headers=runtime_headers, json=body).status_code == 401
+        historical = client.get("/usage/records", headers=jwt_headers(owner)).json()
+        assert historical[0]["bot_instance_id"] == str(bot_id)
+    assert len(retrievals) == len(FakeClient.calls) == 2

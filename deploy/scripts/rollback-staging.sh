@@ -18,25 +18,67 @@ if [[ ! -f .env ]]; then
   exit 1
 fi
 
+exec 9>"$APP_DIR/.deploy-staging.lock"
+flock -w 1200 9 || { echo "Timed out waiting for the staging deployment lock."; exit 75; }
 chmod 600 .env
 export SUPERNOVA_IMAGE_TAG="$TAG"
-COMPOSE=(docker compose --project-name supernova-staging --env-file .env -f compose.staging.yaml)
+COMPOSE=(docker compose --project-name supernova-staging --env-file .env)
+services=(api knowledge-worker chat-import-worker console)
+release="releases/$TAG.env"
 
-API_IMAGE="macbook201808/supernova:api-${TAG}"
-CONSOLE_IMAGE="macbook201808/supernova:console-${TAG}"
-for image in "$API_IMAGE" "$CONSOLE_IMAGE"; do
-  if ! docker image inspect "$image" >/dev/null 2>&1; then
-    echo "Rollback image is not available locally: $image"
-    echo "Rollback images are retained locally after successful deployments."
+if [[ -f "$release" ]]; then
+  COMPOSE+=(--env-file "$release")
+  services+=(runtime-manager)
+  while IFS='=' read -r _ image; do
+    docker image inspect "$image" >/dev/null || { echo "Missing rollback image $image"; exit 1; }
+  done < "$release"
+else
+  # Older Phase 6 releases have no digest file or Runtime Manager.
+  for name in api console; do
+    docker image inspect "macbook201808/supernova:$name-$TAG" >/dev/null
+  done
+fi
+COMPOSE+=(-f compose.staging.yaml)
+if [[ ! -f "$release" ]]; then
+  # Drain using the Phase 7 application before rolling back its control plane.
+  active_bots="$("${COMPOSE[@]}" exec -T postgres sh -c \
+    'exec psql -qtA -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
+SELECT to_regclass('public.bot_instances') IS NOT NULL AS migrated \gset
+\if :migrated
+SELECT count(*) FROM bot_instances WHERE desired_state <> 'stopped' OR actual_state NOT IN ('pending', 'stopped');
+\else
+SELECT 0;
+\endif
+SQL
+  )"
+  if [[ "$active_bots" != 0 ]]; then
+    echo "Stop Phase 7 instances before rolling back to a release without a Runtime Manager."
     exit 1
   fi
-done
+  "${COMPOSE[@]}" stop runtime-manager
+fi
 
-"${COMPOSE[@]}" up -d api knowledge-worker chat-import-worker console
+"${COMPOSE[@]}" up --pull never -d "${services[@]}"
 
 for attempt in $(seq 1 45); do
   if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18082/health/ready', timeout=3)" >/dev/null 2>&1 \
     && python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18083/healthz', timeout=3)" >/dev/null 2>&1; then
+    if [[ -f "$release" ]]; then
+      manager_id="$("${COMPOSE[@]}" ps -q runtime-manager)"
+      if [[ "$(docker inspect -f '{{.State.Health.Status}}' "$manager_id")" != healthy ]]; then
+        sleep 2
+        continue
+      fi
+      ln -sfn "$release" .current-images.env
+    else
+      rm -f .current-images.env
+    fi
+    previous="$(cat .last_successful_tag 2>/dev/null || true)"
+    if [[ -n "$previous" && "$previous" != "$TAG" ]]; then
+      printf '%s\n' "$previous" > .previous_successful_tag
+    fi
+    printf '%s\n' "$TAG" > .last_successful_tag.tmp
+    mv .last_successful_tag.tmp .last_successful_tag
     echo "Application containers rolled back to ${TAG}."
     echo "Database schema/data were NOT rolled back. Verify backward compatibility."
     exit 0
