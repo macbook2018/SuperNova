@@ -61,8 +61,7 @@ test('billing managers publish plans and tenants see the effective catalog', asy
   await manager.getByLabel('计费周期').selectOption('year')
   await manager.getByLabel('每期价格（人民币元）').fill('219.39')
   const quotas = [
-    ['API 请求（次）', 'api_requests', 1234], ['平台模型请求（次）', 'platform_model_requests', 33],
-    ['平台输入 Token', 'platform_input_tokens', 9000], ['平台输出 Token', 'platform_output_tokens', 0],
+    ['人格数量上限', 'persona_slots', 2], ['每月 AI 点数', 'ai_points', 1234],
   ]
   for (const [label, , units] of quotas) await manager.getByLabel(label).fill(String(units))
   await button(manager, '发布套餐').click()
@@ -74,8 +73,10 @@ test('billing managers publish plans and tenants see the effective catalog', asy
   assert.equal(plan.subscription_price_minor, 21939)
   assert.equal(plan.billing_interval, 'year')
   assert.deepEqual(plan.entitlements, quotas.map(([, resource_code, units]) => ({
-    resource_code, unit: resource_code.endsWith('_tokens') ? 'tokens' : 'requests',
-    included_units: units, hard_limit_units: units, overage_rate_minor_per_unit: '0', overage_behavior: 'block',
+    resource_code, unit: resource_code === 'ai_points' ? '点' : '个',
+    included_units: units, hard_limit_units: resource_code === 'ai_points' ? null : units,
+    overage_rate_minor_per_unit: resource_code === 'ai_points' ? '0.0008' : '0',
+    overage_behavior: resource_code === 'ai_points' ? 'prepaid' : 'block',
   })))
 
   for (const [account, permissions] of [['tenant', []], ['finance-reader', ['platform.billing.read']]]) {

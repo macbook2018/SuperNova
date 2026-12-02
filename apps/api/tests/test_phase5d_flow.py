@@ -304,7 +304,8 @@ def test_callback_replay_validates_business_fields_and_never_regresses_paid_stat
     foreign_statement = ok(client.get("/billing/statement", headers=_headers(other)))
     assert order["id"] not in json.dumps(foreign_statement)
 
-    declined = ok(purchase(client, owner, "declined", kind="topup", amount_minor=500))
+    assert purchase(client, owner, "too-small", kind="topup", amount_minor=999).status_code == 422
+    declined = ok(purchase(client, owner, "declined", kind="topup", amount_minor=1500))
     ok(notify(client, *provider_event(sessions, declined["id"], "payment.failed")))
     state = ok(client.get(f"/billing/orders/{declined['id']}", headers=_headers(owner)))
     assert state["state"] == "failed" and state["payment_tx_id"] is None
@@ -315,7 +316,7 @@ def test_day_end_finds_undelivered_payment_and_review_retains_original_evidence(
     client, sessions = sqlite_client
     owner = _register(client, "day-end@example.com")
     finance = finance_user(client, sessions)
-    order = ok(purchase(client, owner, "unmatched-topup", kind="topup", amount_minor=850))
+    order = ok(purchase(client, owner, "unmatched-topup", kind="topup", amount_minor=1850))
     notice = provider_event(sessions, order["id"], "payment.succeeded")
     occurred_at = json.loads(notice[0])["occurred_at"]
     assert reconcile(client, owner, occurred_at).status_code == 403
@@ -411,7 +412,7 @@ def test_postgres_callback_and_refund_races(pg_sessions):
 def test_callback_retry_recovers_from_partial_journal_failure(sqlite_client):
     client, sessions = sqlite_client
     owner = _register(client, "retry-customer@example.com")
-    order = ok(purchase(client, owner, "retry-topup", kind="topup", amount_minor=55))
+    order = ok(purchase(client, owner, "retry-topup", kind="topup", amount_minor=1055))
     notice = provider_event(sessions, order["id"], "payment.succeeded")
 
     def fail_posting(_mapper, _connection, _target):
@@ -427,13 +428,13 @@ def test_callback_retry_recovers_from_partial_journal_failure(sqlite_client):
             assert db.scalar(select(func.count()).select_from(model)) == 0
         assert db.get(PaymentOrder, UUID(order["id"])).state == "pending"
     ok(notify(client, *notice))
-    assert ok(client.get("/billing/policy", headers=_headers(owner)))["balance_minor"] == 55
+    assert ok(client.get("/billing/policy", headers=_headers(owner)))["balance_minor"] == 1055
 
 
 def test_pause_preserves_orders_and_resume_posts_once(sqlite_client, monkeypatch):
     client, sessions = sqlite_client
     owner = _register(client, "paused@example.com")
-    order = ok(purchase(client, owner, "pause-topup", kind="topup", amount_minor=240))
+    order = ok(purchase(client, owner, "pause-topup", kind="topup", amount_minor=1240))
     notice = provider_event(sessions, order["id"], "payment.succeeded")
     monkeypatch.setenv("SUPERNOVA_PAYMENT_SIMULATOR_ENABLED", "false")
     get_settings.cache_clear()
@@ -445,4 +446,4 @@ def test_pause_preserves_orders_and_resume_posts_once(sqlite_client, monkeypatch
     get_settings.cache_clear()
     ok(notify(client, *notice))
     ok(notify(client, *notice))
-    assert ok(client.get("/billing/policy", headers=_headers(owner)))["balance_minor"] == 240
+    assert ok(client.get("/billing/policy", headers=_headers(owner)))["balance_minor"] == 1240

@@ -5,7 +5,12 @@ from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.billing.commercial import current_subscription_statuses, prepaid_resource_allowed
+from app.billing.commercial import (
+    _lock_tenant,
+    allowance_window,
+    current_subscription_statuses,
+    prepaid_resource_allowed,
+)
 from app.models.billing import (
     BillingPlan,
     BillingPlanEntitlement,
@@ -15,6 +20,7 @@ from app.models.billing import (
     TenantBillingPolicy,
     TenantSubscription,
 )
+from app.models.catalog import Persona
 from app.models.usage import UsageRecord
 from app.schemas.billing import (
     BillingEntitlementsRead,
@@ -74,6 +80,23 @@ def _period_usage(
     *,
     sandbox_term: UUID | None = None,
 ) -> int:
+    if resource_code == "persona_slots":
+        return db.scalar(select(func.count(Persona.id)).where(Persona.tenant_id == tenant_id))
+    if resource_code == "ai_points":
+        return int(db.scalar(
+            select(func.coalesce(func.sum(BillingReservationItem.consumed_units), 0))
+            .join(
+                BillingReservation,
+                BillingReservation.id == BillingReservationItem.reservation_id,
+            )
+            .where(
+                BillingReservation.tenant_id == tenant_id,
+                BillingReservation.subscription_id == sandbox_term,
+                BillingReservation.period_start == start,
+                BillingReservation.period_end == end,
+                BillingReservationItem.resource_code == resource_code,
+            )
+        ))
     if sandbox_term is not None:
         # A late completion belongs to the term that admitted the request.
         return int(db.scalar(
@@ -159,6 +182,20 @@ def _entitlement_map(db: Session, plan_id: UUID) -> dict[str, BillingPlanEntitle
     return {item.resource_code: item for item in rows}
 
 
+def check_persona_capacity(db: Session, tenant_id: UUID) -> None:
+    _lock_tenant(db, tenant_id)
+    current = get_current_subscription(db, tenant_id)
+    if current:
+        slot = _entitlement_map(db, current[1].id).get("persona_slots")
+        if slot is not None:
+            used = db.scalar(select(func.count(Persona.id)).where(Persona.tenant_id == tenant_id))
+            if used >= slot.included_units:
+                raise HTTPException(409, {
+                    "code": "persona_limit_reached",
+                    "message": f"当前套餐最多可创建 {slot.included_units} 个人格",
+                })
+
+
 def build_entitlement_snapshot(db: Session, tenant_id: UUID) -> BillingEntitlementsRead:
     policy = db.get(TenantBillingPolicy, tenant_id)
     if policy is None:
@@ -167,7 +204,8 @@ def build_entitlement_snapshot(db: Session, tenant_id: UUID) -> BillingEntitleme
             subscription=None,
             resources=[],
         )
-    current = get_current_subscription(db, tenant_id)
+    now = datetime.now(UTC)
+    current = get_current_subscription(db, tenant_id, now)
     if current is None:
         return BillingEntitlementsRead(
             legacy_unmetered=policy.legacy_byok_compatible,
@@ -176,22 +214,25 @@ def build_entitlement_snapshot(db: Session, tenant_id: UUID) -> BillingEntitleme
         )
     subscription, plan = current
     entitlements = _entitlement_map(db, plan.id)
+    start, end = allowance_window(subscription, "ai_points" in entitlements, now)
     resources = []
     for code, item in sorted(entitlements.items()):
         used = _period_usage(
             db,
             tenant_id,
-            subscription.current_period_start,
-            subscription.current_period_end,
+            start,
+            end,
             code,
-            sandbox_term=subscription.id if subscription.status == "sandbox" else None,
+            sandbox_term=(
+                subscription.id if subscription.status == "sandbox" or code == "ai_points" else None
+            ),
         )
         reserved = _reserved_usage(
             db,
             tenant_id=tenant_id,
             subscription_id=subscription.id,
-            period_start=subscription.current_period_start,
-            period_end=subscription.current_period_end,
+            period_start=start,
+            period_end=end,
             resource_code=code,
         )
         limit = _effective_limit(item)
@@ -229,7 +270,8 @@ def check_gateway_entitlements(
         # Preserve the pre-Phase-5B BYOK compatibility path.
         return
 
-    current = get_current_subscription(db, tenant_id)
+    now = datetime.now(UTC)
+    current = get_current_subscription(db, tenant_id, now)
     if current is None and model_source == "byok" and policy and policy.legacy_byok_compatible:
         return
     if current is None and not require_active_subscription:
@@ -256,11 +298,14 @@ def check_gateway_entitlements(
         )
 
     entitlements = _entitlement_map(db, plan.id)
+    start, end = allowance_window(subscription, "ai_points" in entitlements, now)
     required = ["api_requests"]
     if model_source == "platform":
         required.extend(
             ["platform_model_requests", "platform_input_tokens", "platform_output_tokens"]
         )
+    if "ai_points" in entitlements:
+        required = ["ai_points"] if model_source == "platform" else []
     for code in required:
         item = entitlements.get(code)
         if item is None:
@@ -274,10 +319,12 @@ def check_gateway_entitlements(
         used = _period_usage(
             db,
             tenant_id,
-            subscription.current_period_start,
-            subscription.current_period_end,
+            start,
+            end,
             code,
-            sandbox_term=subscription.id if subscription.status == "sandbox" else None,
+            sandbox_term=(
+                subscription.id if subscription.status == "sandbox" or code == "ai_points" else None
+            ),
         )
         limit = _effective_limit(item)
         requested = max_output_tokens if code == "platform_output_tokens" else 0

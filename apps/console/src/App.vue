@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { resourceNames } from './lib/billing'
 import { computed, onMounted, ref, watch } from 'vue'
 import PersonaRerank from './components/PersonaRerank.vue'
 import PersonaKnowledgeSearch from './components/PersonaKnowledgeSearch.vue'
@@ -389,6 +390,9 @@ async function loadBilling(showError = false) {
     if (requestId === billingRequest) billingLoading.value = false
   }
 }
+const pointQuota = computed(() =>
+  billingEntitlements.value?.resources.find(item => item.resource_code === 'ai_points'),
+)
 const apiRequestQuota = computed(() =>
   billingEntitlements.value?.resources.find(item => item.resource_code === 'api_requests') ?? null,
 )
@@ -1077,7 +1081,7 @@ async function revokeKey(key: ApiKey) {
     <section class="stats">
      <article><div><span class="ico blue"><Bot :size="18"/></span>我的人格<button @click="go('personas')"><MoreHorizontal :size="17"/></button></div><strong>{{personas.length}}<small>个</small></strong><footer><b>{{personas.filter(p=>p.enabled).length}} 个已启用</b><span>共创建</span></footer></article>
      <article><div><span class="ico purple"><Zap :size="18"/></span>本月 Token 消耗<button @click="go('usage')"><MoreHorizontal :size="17"/></button></div><strong>—</strong><footer><span>Phase 4 接入真实计量</span></footer></article>
-     <article><div><span class="ico green"><Wallet :size="18"/></span>剩余请求额度<button @click="go('billing')"><MoreHorizontal :size="17"/></button></div><strong>{{billingEntitlements?.legacy_unmetered?'不限':apiRequestQuota?.remaining_units.toLocaleString() ?? '—'}}</strong><footer><span>{{billingEntitlements?.subscription?.plan_name ?? (billingEntitlements?.legacy_unmetered?'历史 BYOK 兼容':'未开通订阅')}}</span><a @click="go('billing')">查看套餐 →</a></footer></article>
+     <article><div><span class="ico green"><Wallet :size="18"/></span>{{pointQuota?'本月剩余 AI 点数':'剩余请求额度'}}<button @click="go('billing')"><MoreHorizontal :size="17"/></button></div><strong>{{billingEntitlements?.legacy_unmetered?'不限':(pointQuota ?? apiRequestQuota)?.remaining_units.toLocaleString() ?? '—'}}</strong><footer><span>{{billingEntitlements?.subscription?.plan_name ?? (billingEntitlements?.legacy_unmetered?'历史 BYOK 兼容':'未开通订阅')}}</span><a @click="go('billing')">查看套餐 →</a></footer></article>
      <article><div><span class="ico amber"><Database :size="18"/></span>知识库文档<button @click="go('knowledge')"><MoreHorizontal :size="17"/></button></div><strong>{{totalDocs}}<small>份</small></strong><footer><span>{{kbs.length}} 个知识库</span><a @click="go('knowledge')">管理知识库 →</a></footer></article>
     </section>
     <section class="dashboard"><article class="panel chart-panel"><div class="panel-title"><div><b>本月 Token 用量</b><small>根据模型供应商返回的实际 usage 字段统计。</small></div><label class="running">真实计量</label></div><div class="usage-mini-grid"><div><small>输入 Token</small><b>{{usageSummary?.current_month.prompt_tokens.toLocaleString() ?? '—'}}</b></div><div><small>输出 Token</small><b>{{usageSummary?.current_month.completion_tokens.toLocaleString() ?? '—'}}</b></div><div><small>总 Token</small><b>{{usageSummary?.current_month.total_tokens.toLocaleString() ?? '—'}}</b></div></div><small class="usage-footnote">{{usageSummary?.current_month.unmetered_requests ?? 0}} 次请求暂未获得供应商 usage 统计，不计入 Token 总量。</small></article>
@@ -1233,7 +1237,7 @@ async function revokeKey(key: ApiKey) {
     <section class="metric-strip">
      <div><small>当前套餐</small><b class="small-metric">{{billingEntitlements?.subscription?.plan_name ?? (billingEntitlements?.legacy_unmetered?'历史 BYOK':'未开通')}}</b></div>
      <div><small>订阅状态</small><b class="small-metric">{{billingEntitlements?.subscription?.status==='sandbox'?'测试订阅':billingEntitlements?.subscription?.status==='active'?'有效':billingEntitlements?.subscription?.status==='trialing'?'试用':billingEntitlements?.legacy_unmetered?'兼容模式':'未订阅'}}</b></div>
-     <div><small>API 请求剩余</small><b>{{billingEntitlements?.legacy_unmetered?'不限':apiRequestQuota?.remaining_units.toLocaleString() ?? '—'}}</b></div>
+     <div><small>{{pointQuota?'本月剩余 AI 点数':'API 请求剩余'}}</small><b>{{billingEntitlements?.legacy_unmetered?'不限':(pointQuota ?? apiRequestQuota)?.remaining_units.toLocaleString() ?? '—'}}</b></div>
      <div><small>可用平台模型</small><b>{{platformModels.length}}</b></div>
     </section>
     <section class="panel">
@@ -1250,7 +1254,7 @@ async function revokeKey(key: ApiKey) {
      <div class="panel-title"><div><b>套餐资源额度</b><small>每次请求先预留额度，收到可信用量后按实际用量结算。</small></div></div>
      <div v-if="billingEntitlements?.resources.length" class="usage-mini-grid">
       <div v-for="item in billingEntitlements.resources" :key="item.resource_code">
-       <small>{{item.resource_code}}</small>
+       <small>{{resourceNames[item.resource_code] ?? item.resource_code}}</small>
        <b>{{item.used_units.toLocaleString()}} / {{item.included_units.toLocaleString()}}</b>
        <small>预留 {{item.reserved_units.toLocaleString()}} · 剩余 {{item.remaining_units.toLocaleString()}} {{item.unit}}</small>
       </div>

@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.billing.commercial import (
     _aware,
     _error,
+    ai_points,
     held_wallet_minor,
     overage_collection_available,
     prepaid_resource_allowed,
@@ -89,6 +90,7 @@ def reserve_money(db, reservation, subscription, policy, snapshot):
             BillingReservation.tenant_id == subscription.tenant_id,
             BillingReservation.subscription_id == subscription.id,
             BillingReservation.overage_currency == policy.currency,
+            BillingReservation.period_start == reservation.period_start,
         )
     ).one()
     if spent + term_holds + hold > cap:
@@ -138,6 +140,9 @@ def settle_money(db: Session, reservation, usage_record, trusted_usage, *, was_r
         "platform_input_tokens": (trusted_usage or {}).get("prompt_tokens", 0),
         "platform_output_tokens": (trusted_usage or {}).get("completion_tokens", 0),
     }
+    quantities["ai_points"] = ai_points(
+        quantities["platform_input_tokens"], quantities["platform_output_tokens"]
+    )
     charges = []
     details = {}
     for code, row in snapshot.items():

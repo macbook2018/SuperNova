@@ -21,6 +21,7 @@ from app.models.billing import (
 from app.models.identity import Tenant
 
 BILLABLE_RESOURCES = {
+    "ai_points",
     "api_requests",
     "platform_model_requests",
     "platform_input_tokens",
@@ -59,11 +60,29 @@ def latest_subscription_term(db: Session, tenant_id: UUID, now: datetime):
     )
 
 
-def _period_end(start: datetime, interval: str) -> datetime:
-    months = start.year * 12 + start.month - 1 + (12 if interval == "year" else 1)
+def _add_months(start: datetime, count: int) -> datetime:
+    months = start.year * 12 + start.month - 1 + count
     year, month = divmod(months, 12)
     day = min(start.day, monthrange(year, month + 1)[1])
     return start.replace(year=year, month=month + 1, day=day)
+
+
+def _period_end(start: datetime, interval: str) -> datetime:
+    return _add_months(start, 12 if interval == "year" else 1)
+
+
+def allowance_window(subscription, monthly: bool, now: datetime):
+    start, end = map(_aware, (subscription.current_period_start, subscription.current_period_end))
+    if not monthly:
+        return start, end
+    offset = (now.year - start.year) * 12 + now.month - start.month
+    if _add_months(start, offset) > now:
+        offset -= 1
+    return _add_months(start, offset), min(_add_months(start, offset + 1), end)
+
+
+def ai_points(prompt: int, completion: int) -> int:
+    return prompt + 4 * completion
 
 
 def quote_subscription(db: Session, tenant_id: UUID, kind: str, plan_id: UUID):
@@ -244,7 +263,7 @@ def set_overage_policy(
                 BillingReservation.tenant_id == tenant_id,
                 BillingReservation.period_end > datetime.now(UTC),
             )
-            .group_by(BillingReservation.subscription_id)
+            .group_by(BillingReservation.subscription_id, BillingReservation.period_start)
         )
         if any(total > budget_minor for _, total in committed):
             raise _error(409, "overage_cap_below_committed", "新上限低于本期已扣和已预留金额")

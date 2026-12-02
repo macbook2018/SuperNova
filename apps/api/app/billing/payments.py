@@ -92,6 +92,10 @@ def create_order(
         policy = db.get(TenantBillingPolicy, tenant_id)
         currency = policy.currency if policy else "CNY"
         exponent = currency_minor_unit_exponent(currency)
+        if currency == "CNY" and amount_minor < 1000:
+            raise HTTPException(
+                422, detail={"code": "topup_minimum", "message": "单次充值最低 10 元"}
+            )
         snapshot = {"revision": 1, "kind": "topup"}
     else:
         if (

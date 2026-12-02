@@ -46,7 +46,7 @@ def workspace(monkeypatch):
 
 
 def _settled_order(db, tenant_id, moment):
-    order = create_order(db, tenant_id, kind="topup", idempotency_key="topup", amount_minor=400)
+    order = create_order(db, tenant_id, kind="topup", idempotency_key="topup", amount_minor=1400)
     accept_callback(db, *simulate_event(db, order, kind="payment.succeeded", occurred_at=moment))
     db.commit()
     return order
@@ -66,11 +66,11 @@ def test_detects_balanced_but_incorrect_postings_against_an_independent_statemen
     event = db.scalars(select(SimulatorRecord).where(
         SimulatorRecord.order_id == order.id, SimulatorRecord.kind == "payment.succeeded"
     )).one()
-    event.amount_minor = 399
+    event.amount_minor = 1399
     db.commit()
 
     original = reconcile_day(db, actor, moment.date())
-    assert original["totals"]["CNY"]["provider_received_minor"] == 399
+    assert original["totals"]["CNY"]["provider_received_minor"] == 1399
     (difference,) = original["differences"]
     assert set(difference["reasons"]) == {"amount_minor_mismatch", "journal_posting_mismatch"}
     review_difference(db, actor, original["id"], difference["id"], "核对模拟器账单及钱包分录")
@@ -79,13 +79,13 @@ def test_detects_balanced_but_incorrect_postings_against_an_independent_statemen
     assert conflict.value.status_code == 409
     for posting in postings:
         posting.amount_minor *= -1
-    event.amount_minor = 400
+    event.amount_minor = 1400
     db.commit()
     clean = reconcile_day(db, actor, moment.date())
     assert clean["differences"] == []
     assert clean["matched"][0]["journal_id"] == str(order.payment_tx_id)
     assert (
-        get_report(db, original["id"])["differences"][0]["provider_rows"][0]["amount_minor"] == 399
+        get_report(db, original["id"])["differences"][0]["provider_rows"][0]["amount_minor"] == 1399
     )
     assert len(list_reports(db)) == 2
 
@@ -119,11 +119,11 @@ def test_refund_on_next_utc_day_keeps_original_receipt_and_invoice_snapshot(work
     (difference,) = reconcile_day(db, actor, refunded.date())["differences"]
     assert difference["reasons"] == ["reversal_reference_mismatch"]
     statement = tenant_statement(db, tenant_id)
-    assert statement["wallet_balance_minor"] == {"CNY": 275}
+    assert statement["wallet_balance_minor"] == {"CNY": 1275}
     current = statement["orders"][0]["invoice"]
     assert (current["status"], current["amount_minor"], current["current_net_minor"]) == (
         "refund_review",
-        400,
-        275,
+        1400,
+        1275,
     )
     assert not tenant_statement(db, uuid4())["ledger"]
