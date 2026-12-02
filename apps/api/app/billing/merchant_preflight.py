@@ -1,6 +1,7 @@
 """Check mounted merchant credentials locally, without sending or recording a payment."""
 
 import argparse
+import base64
 import json
 import os
 from collections.abc import Mapping
@@ -47,18 +48,34 @@ def _key_pair(private: bytes, public_key) -> None:
         raise ConfigError("merchant key pair mismatch")
 
 
-def alipay_check(env: Mapping[str, str]) -> None:
-    private = _file(env, "ALIPAY_PRIVATE_KEY_FILE")
-    registered = serialization.load_pem_public_key(_file(env, "ALIPAY_APP_PUBLIC_KEY_FILE"))
+def _alipay_pem(env, name, *, private=False):
+    data = _file(env, name).removeprefix(b"\xef\xbb\xbf").strip()
+    if data.startswith(b"-----BEGIN "):
+        return data
+    # The Alipay merchant console also exports unarmored base64 DER.
+    der = base64.b64decode(b"".join(data.split()), validate=True)
+    if private:
+        key = serialization.load_der_private_key(der, password=None)
+        return key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                 serialization.NoEncryption())
+    key = serialization.load_der_public_key(der)
+    return key.public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+
+
+def alipay_check(env: Mapping[str, str]) -> AlipayPagePay:
+    private = _alipay_pem(env, "ALIPAY_PRIVATE_KEY_FILE", private=True)
+    registered = serialization.load_pem_public_key(_alipay_pem(env, "ALIPAY_APP_PUBLIC_KEY_FILE"))
     _key_pair(private, registered)
     # The platform key verifies Alipay responses. It is distinct from the app's key.
-    platform = _file(env, "ALIPAY_PUBLIC_KEY_FILE")
+    platform = _alipay_pem(env, "ALIPAY_PUBLIC_KEY_FILE")
     verifier = serialization.load_pem_public_key(platform)
     if not isinstance(verifier, rsa.RSAPublicKey) or (
         verifier.public_numbers() == registered.public_numbers()
     ):
         raise ConfigError("expected the Alipay platform verification key")
-    AlipayPagePay(
+    return AlipayPagePay(
         _required(env, "ALIPAY_APP_ID"),
         _required(env, "ALIPAY_SELLER_ID"),
         private,

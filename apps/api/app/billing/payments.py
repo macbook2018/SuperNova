@@ -60,11 +60,12 @@ def create_order(
     *,
     kind: str,
     idempotency_key: str,
+    channel: str | None = None,
     plan_id: UUID | None = None,
     amount_minor: int | None = None,
     actor_user_id: UUID | None = None,
 ) -> PaymentOrder:
-    provider = get_payment_provider()
+    provider = get_payment_provider(channel)
     _validate_key(idempotency_key)
     if kind == "topup":
         _validate_amount(amount_minor)
@@ -82,7 +83,8 @@ def create_order(
     )
     if existing:
         if (
-            existing.kind != kind
+            (channel is not None and existing.provider != channel)
+            or existing.kind != kind
             or existing.plan_id != plan_id
             or (kind == "topup" and existing.amount_minor != amount_minor)
         ):
@@ -130,8 +132,8 @@ def create_order(
     )
     db.add(order)
     db.flush()
-    if provider.name == "wechat_native" and currency != "CNY":
-        raise HTTPException(422, detail="微信扫码支付仅支持人民币")
+    if provider.name in {"wechat_native", "alipay_page"} and currency != "CNY":
+        raise HTTPException(422, detail="当前支付渠道仅支持人民币")
     provider.stage_instruction(db, order)
     db.add(
         BillingAuditEvent(
@@ -180,10 +182,10 @@ def request_refund(
     idempotency_key: str,
     actor_user_id: UUID | None = None,
 ) -> PaymentRefund:
-    provider = get_payment_provider()
     _validate_key(idempotency_key)
     _validate_amount(amount_minor)
     order = _locked_order(db, tenant_id, order_id)
+    provider = get_payment_provider(order.provider)
     if order.merchant_id != provider.merchant_id or order.provider != provider.name:
         raise HTTPException(status_code=409, detail="payment_merchant_mismatch")
     existing = db.scalar(
@@ -229,7 +231,7 @@ def _apply_payment(db: Session, order: PaymentOrder, event: ProviderEvent) -> No
     if event.kind == "payment.failed":
         order.state = "failed"
         return
-    mode = "live" if order.provider == "wechat_native" else "sandbox"
+    mode = "live" if order.provider in {"wechat_native", "alipay_page"} else "sandbox"
     journal = post_transaction(
         db,
         tenant_id=order.tenant_id,
@@ -375,8 +377,8 @@ def accept_callback(db: Session, raw_body: bytes, signature: str) -> PaymentOrde
 def query_order(
     db: Session, tenant_id: UUID, order_id: UUID, *, actor_user_id: UUID | None = None
 ) -> PaymentOrder:
-    provider = get_payment_provider()
     order = _locked_order(db, tenant_id, order_id)
+    provider = get_payment_provider(order.provider)
     if provider.merchant_id != order.merchant_id or provider.name != order.provider:
         raise HTTPException(status_code=409, detail="payment_merchant_mismatch")
     applied = []

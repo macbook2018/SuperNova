@@ -164,6 +164,14 @@ const personas = ref<PersonaView[]>([])
 const providers = ref<ModelProvider[]>([])
 const platformModels = ref<PlatformModel[]>([])
 const embeddingModels = ref<PlatformEmbeddingModel[]>([])
+const checkoutPlan = ref<BillingPlan | null>(null)
+const canBuyPlan = computed(() => ['owner', 'admin'].includes(currentTenant.value?.role ?? ''))
+function chooseBillingPlan(plan: BillingPlan) {
+  if (!canBuyPlan.value) return
+  go('billing')
+  checkoutPlan.value = plan
+  billingView.value = 'orders'
+}
 const billingView = ref<'plans' | 'orders' | 'usage'>('plans')
 const billingPlans = ref<BillingPlan[]>([])
 const plansLoading = ref(false)
@@ -490,6 +498,7 @@ async function logout() {
   billingEntitlements.value = null
   billingUsage.value = null
   billingLedger.value = []
+  checkoutPlan.value = null
   billingView.value = 'plans'
   platformRbacAccess.value = false
   platformRbacManage.value = false
@@ -1114,7 +1123,7 @@ async function revokeKey(key: ApiKey) {
 
    <template v-else-if="page==='planAdmin' && platformBillingManage">
     <BillingPlanPublisher @published="loadPlanCatalog()" />
-    <BillingPlanCatalog :plans="billingPlans" :loading="plansLoading" :error="plansError" @refresh="loadPlanCatalog()" />
+    <BillingPlanCatalog :can-buy="canBuyPlan" @select="chooseBillingPlan" :plans="billingPlans" :loading="plansLoading" :error="plansError" @refresh="loadPlanCatalog()" />
    </template>
 
    <PaymentReconciliation v-else-if="page==='paymentReconciliation' && platformBillingRead" :can-manage="platformBillingManage" />
@@ -1229,14 +1238,14 @@ async function revokeKey(key: ApiKey) {
      <button :aria-pressed="billingView==='orders'" @click="billingView='orders'">交易与账单</button>
      <button :aria-pressed="billingView==='usage'" @click="billingView='usage'">权益与用量</button>
     </div>
-    <BillingPlanCatalog v-if="billingView==='plans'" :plans="billingPlans" :loading="plansLoading" :error="plansError" @refresh="loadPlanCatalog()">
+    <BillingPlanCatalog v-if="billingView==='plans'" :can-buy="canBuyPlan" @select="chooseBillingPlan" :plans="billingPlans" :loading="plansLoading" :error="plansError" @refresh="loadPlanCatalog()">
      <button v-if="platformBillingManage" class="btn primary small" @click="go('planAdmin')">管理套餐</button>
     </BillingPlanCatalog>
-    <BillingOrders v-else-if="billingView==='orders' && currentTenant" :key="currentTenant.id" :tenant="currentTenant" :plans="billingPlans" :entitlements="billingEntitlements" @changed="loadBilling(true)" />
+    <BillingOrders v-else-if="billingView==='orders' && currentTenant" :key="currentTenant.id" :tenant="currentTenant" :initial-plan="checkoutPlan" @selected="checkoutPlan = null" :plans="billingPlans" :entitlements="billingEntitlements" @changed="loadBilling(true)" />
     <template v-else>
     <section class="metric-strip">
      <div><small>当前套餐</small><b class="small-metric">{{billingEntitlements?.subscription?.plan_name ?? (billingEntitlements?.legacy_unmetered?'历史 BYOK':'未开通')}}</b></div>
-     <div><small>订阅状态</small><b class="small-metric">{{billingEntitlements?.subscription?.status==='sandbox'?'测试订阅':['active','wechat_paid'].includes(billingEntitlements?.subscription?.status ?? '')?'有效':billingEntitlements?.subscription?.status==='trialing'?'试用':billingEntitlements?.legacy_unmetered?'兼容模式':'未订阅'}}</b></div>
+     <div><small>订阅状态</small><b class="small-metric">{{billingEntitlements?.subscription?.status==='sandbox'?'测试订阅':['active','wechat_paid','alipay_paid'].includes(billingEntitlements?.subscription?.status ?? '')?'有效':billingEntitlements?.subscription?.status==='trialing'?'试用':billingEntitlements?.legacy_unmetered?'兼容模式':'未订阅'}}</b></div>
      <div><small>{{pointQuota?'本月剩余 AI 点数':'API 请求剩余'}}</small><b>{{billingEntitlements?.legacy_unmetered?'不限':(pointQuota ?? apiRequestQuota)?.remaining_units.toLocaleString() ?? '—'}}</b></div>
      <div><small>可用平台模型</small><b>{{platformModels.length}}</b></div>
     </section>

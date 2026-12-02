@@ -39,7 +39,7 @@ def wallet_balance_minor(db: Session, tenant_id: UUID, currency: str, mode: str 
 
 
 def pending_topup_refunds_minor(db: Session, tenant_id: UUID, currency: str) -> int:
-    provider = "wechat_native" if wallet_mode() == "live" else "simulator"
+    providers = ("wechat_native", "alipay_page") if wallet_mode() == "live" else ("simulator",)
     return int(
         db.scalar(
             select(func.coalesce(func.sum(PaymentRefund.amount_minor), 0))
@@ -48,7 +48,7 @@ def pending_topup_refunds_minor(db: Session, tenant_id: UUID, currency: str) -> 
                 PaymentOrder.tenant_id == tenant_id,
                 PaymentOrder.currency == currency,
                 PaymentOrder.kind == "topup",
-                PaymentOrder.provider == provider,
+                PaymentOrder.provider.in_(providers),
                 PaymentRefund.state == "pending",
             )
         )
