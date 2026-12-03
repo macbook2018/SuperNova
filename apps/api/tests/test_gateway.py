@@ -2300,7 +2300,7 @@ def test_runtime_gateway_meters_two_bots_and_replays_after_rotation(
     assert len(retrievals) == len(FakeClient.calls) == 2
 
 
-def test_trial_round_limit_replay_and_expired_key(client, monkeypatch):
+def test_trial_token_limit_replay_and_expired_key(client, monkeypatch):
     owner = register(client)
     provider = create_provider(client, owner)
     key = create_api_key(client, owner)
@@ -2309,7 +2309,7 @@ def test_trial_round_limit_replay_and_expired_key(client, monkeypatch):
         term = db.scalar(select(TenantSubscription).where(TenantSubscription.tenant_id == tenant))
         tier = db.get(BillingPlan, term.plan_id)
         tier.admin_only, tier.billing_interval, term.status = True, "day", "trialing"
-        for code, cap in [("persona_slots", 1), ("chat_rounds", 30)]:
+        for code, cap in [("persona_slots", 1), ("trial_tokens", 30000)]:
             db.add(BillingPlanEntitlement(plan_id=tier.id, resource_code=code, unit="个",
                                           included_units=cap, hard_limit_units=cap,
                                           overage_rate_minor_per_unit=0))
@@ -2327,14 +2327,20 @@ def test_trial_round_limit_replay_and_expired_key(client, monkeypatch):
     def chat(event):
         return client.post("/v1/chat/completions", json=payload,
                            headers={"Authorization": f"Bearer {key}", "Idempotency-Key": event})
-    for turn in range(30):
+    for turn in range(31):
         result = chat(f"turn-{turn}")
         assert result.status_code == 200, result.text
     assert chat("turn-29").status_code == 200
-    assert chat("turn-30").status_code == 429
-    assert len(FakeClient.calls) == 30
+    assert len(FakeClient.calls) == 31
     resources = client.get("/billing/entitlements", headers=jwt_headers(owner)).json()["resources"]
-    assert next(r for r in resources if r["resource_code"] == "chat_rounds")["used_units"] == 30
+    assert next(r for r in resources if r["resource_code"] == "trial_tokens")["used_units"] == 93
+    # Provider-reported input and output consume the pool, even above the estimate.
+    FakeClient.response = FakeResponse({
+        "choices": [{"message": {"content": "ok"}}],
+        "usage": {"prompt_tokens": 29000, "completion_tokens": 907},
+    })
+    assert chat("long-response").status_code == 200
+    assert chat("quota-spent").status_code == 429
     with app.state.test_session_factory() as db:
         term = db.get(TenantSubscription, term_id)
         term.current_period_start = datetime.now(UTC) - timedelta(days=2)
@@ -2343,4 +2349,4 @@ def test_trial_round_limit_replay_and_expired_key(client, monkeypatch):
     assert chat("turn-29").status_code == 403
     assert chat("fresh").status_code == 403
     assert client.post("/personas", headers=jwt_headers(owner), json=other).status_code == 403
-    assert len(FakeClient.calls) == 30
+    assert len(FakeClient.calls) == 32
