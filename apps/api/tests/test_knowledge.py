@@ -1,6 +1,7 @@
 from collections.abc import Generator
 
 import pytest
+from app.core.config import get_settings
 from app.db.base import Base
 from app.db.session import get_db
 from app.knowledge.chunking import chunk_blocks
@@ -82,6 +83,41 @@ def test_text_and_html_parsers_keep_clean_text_and_metadata() -> None:
     assert "Shipping takes 3 days" in html_blocks[0].text
     assert "secret" not in html_blocks[0].text
     assert html_blocks[0].metadata["title"] == "Help"
+
+
+def test_upload_limit_accepts_exactly_twenty_mib_and_keeps_legacy_documents(client, monkeypatch):
+    settings = get_settings()
+    limit = 20 * 1024**2
+    monkeypatch.setattr(settings, "knowledge_max_upload_bytes", 25 * 1024**2)
+    saved = []
+    monkeypatch.setattr("app.api.knowledge.put_object", lambda key, data, mime: saved.append(data))
+    auth = register(client, "upload-limit@example.com")
+    kb = create_kb(client, auth)
+    assert kb["max_upload_bytes"] == limit
+    path = f"/knowledge-bases/{kb['id']}/documents"
+    body = b"a" * limit
+    uploaded = client.post(path + "/upload", headers=headers(auth),
+                           files={"file": ("exact.txt", body, "text/plain")})
+    assert uploaded.status_code == 202 and uploaded.json()["file_size_bytes"] == limit
+    assert saved == [body]
+    for files in [
+        [("file", ("large.txt", body + b"b", "text/plain"))],
+        [("extra", ("first.txt", body, "text/plain")), ("file", ("next.txt", b"b", "text/plain"))],
+    ]:
+        response = client.post(path + "/upload", headers=headers(auth), files=files)
+        assert response.status_code == 413
+        assert response.json()["detail"]["limit_bytes"] == limit
+    assert len(saved) == 1
+
+    # A later reduction in the upload ceiling must not prevent downloading an accepted object.
+    monkeypatch.setattr(settings, "knowledge_max_upload_bytes", 1024)
+    monkeypatch.setattr(settings, "knowledge_max_url_bytes", 1024)
+    def stored(key, max_bytes):
+        assert max_bytes >= len(body)
+        return body
+    monkeypatch.setattr("app.api.knowledge.get_object", stored)
+    result = client.get(path + "/" + uploaded.json()["id"] + "/download", headers=headers(auth))
+    assert result.status_code == 200 and result.content == body
 
 
 def test_chunker_applies_overlap_and_stable_hashes() -> None:

@@ -77,7 +77,7 @@ const current = computed(() => props.entitlements?.subscription)
 const last = computed(() => policy.value?.last_subscription_term)
 const choices = computed<OrderKind[]>(() => {
   if (!last.value) return ['topup', 'purchase']
-  return ['wechat_paid', 'alipay_paid', 'sandbox'].includes(last.value.status) ? ['topup', 'renew', 'upgrade', 'downgrade'] : ['topup']
+  return ['wechat_paid', 'alipay_paid', 'sandbox', 'granted'].includes(last.value.status) ? ['topup', 'renew', 'upgrade', 'downgrade'] : ['topup']
 })
 const eligiblePlans = computed(() => {
   const previous = props.plans.find(plan => plan.id === last.value?.plan_id)

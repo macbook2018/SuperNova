@@ -16,6 +16,7 @@ async function setupBilling(t) {
   t.after(() => browser.close())
 
   const plans = []
+  const knowledgeBases = []
   const errors = []
   const orderRequests = []
 
@@ -35,6 +36,7 @@ async function setupBilling(t) {
       if (req.headers().authorization !== 'Bearer ' + account) return route.fulfill({ status: 401 })
       if (path === '/auth/me') return route.fulfill({ json: { user, tenant } })
       if (path === '/admin/platform/access') return route.fulfill({ json: { permissions } })
+      if (path === '/knowledge-bases') return route.fulfill({ json: knowledgeBases })
       if (path === '/billing/plans') return route.fulfill({ json: plans.filter(plan => plan.status === 'active') })
       if (path === '/admin/billing/plans' && req.method() === 'POST') {
         if (!permissions.includes('platform.billing.manage')) return route.fulfill({ status: 403 })
@@ -90,8 +92,83 @@ async function setupBilling(t) {
     return page
   }
 
-  return { enterWorkspace, errors, plans, orderRequests }
+  return { enterWorkspace, errors, plans, orderRequests, knowledgeBases }
 }
+
+test('user management grants a plan to the selected workspace and displays its expiry', async t => {
+  const { enterWorkspace, errors, plans } = await setupBilling(t)
+  plans.push({ id: 'monthly', name: '标准版', revision: 1, billing_interval: 'month', status: 'active' })
+  const admin = await enterWorkspace('grant-admin', ['platform.users.read', 'platform.billing.read', 'platform.billing.manage'])
+  const reader = await enterWorkspace('grant-reader', ['platform.users.read', 'platform.billing.read'])
+  const year = new Date().getUTCFullYear() + 2
+  const localExpiry = year + '-02-03T11:45'
+  const utcExpiry = year + '-02-03T03:45:00.000Z'
+  let granted
+  const user = { id: 'member', email: 'member@example.com', display_name: '会员账户', status: 'active', created_at: '2026-01-01T00:00:00Z' }
+  for (const page of [admin, reader]) {
+    await page.route('**/test-api/admin/platform/users?*', route => route.fulfill({json: {
+      items: [{...user, membership: {state: granted ? 'active' : 'none', expires_at: granted?.expires_at}}], total: 1,
+    }}))
+  }
+  await admin.route('**/test-api/admin/billing/users/member/membership', route => {
+    const req = route.request()
+    if (req.method() === 'GET') return route.fulfill({json: [
+      {id: 'personal', name: '个人工作空间', term_ends_at: null},
+      {id: 'team', name: '团队工作空间', term_ends_at: null},
+    ]})
+    assert.match(req.headers()['idempotency-key'], /^[a-f0-9-]{36}$/)
+    granted = req.postDataJSON()
+    return route.fulfill({status: 201, json: {plan_name: '标准版', current_period_end: granted.expires_at}})
+  })
+  await button(reader, '用户管理').click()
+  await reader.getByRole('cell', {name: '未开通'}).waitFor()
+  assert.equal(await button(reader, '开通会员').count(), 0)
+  await button(admin, '用户管理').click()
+  await button(admin.getByRole('row').filter({hasText: user.email}), '开通会员').click()
+  const form = admin.getByRole('dialog', {name: '开通会员'})
+  await form.getByRole('option', {name: '团队工作空间'}).waitFor({state:'attached'})
+  assert.equal(await form.getByLabel('工作空间',{exact:true}).inputValue(), '')
+  assert.equal(await button(form, '确认开通').isEnabled(), false)
+  await form.getByLabel('工作空间',{exact:true}).selectOption('team')
+  await form.getByLabel('有效期').selectOption('custom')
+  await form.getByLabel('到期时间（北京）').fill(localExpiry)
+  await form.getByLabel('开通备注（选填）').fill('客服赠送')
+  await button(form, '确认开通').click()
+  await admin.getByRole('cell', {name: '会员有效'}).waitFor()
+  assert.match(await admin.getByRole('row').filter({hasText:user.email}).innerText(), /11:45/)
+  assert.deepEqual(granted, {tenant_id:'team', plan_id:'monthly', expires_at:utcExpiry, reason:'客服赠送'})
+  assert.deepEqual(errors, [])
+})
+
+test('a multi-file knowledge upload checks the total before sending the first file', async t => {
+  const { enterWorkspace, knowledgeBases, errors } = await setupBilling(t)
+  const mib = 1024 ** 2
+  knowledgeBases.push({id:'kb-limit', name:'产品手册', description:'', enabled:true, documents_count:0,
+    embedding_source:'platform', embedding_dimensions:1536, max_upload_bytes:20*mib})
+  const page = await enterWorkspace('knowledge-member', [])
+  await page.route('**/knowledge-bases/kb-limit/usage', route => route.fulfill({json: {
+    active_chunks:0, embedding_tokens:0, embedding_requests:0, retrieval_requests:0, storage_bytes:0,
+  }}))
+  let requests = 0
+  await page.route('**/knowledge-bases/kb-limit/documents/upload', route => {
+    requests++
+    return route.fulfill({status:202,json:{id:'doc-'+requests}})
+  })
+  await button(page, '知识库').click()
+  await page.getByText('管理知识库 →', {exact:true}).click()
+  await page.getByText(/合计不超过 20 MB/).waitFor()
+  async function pick(sizes) {
+    const [chooser] = await Promise.all([page.waitForEvent('filechooser'), button(page,'上传文件').click()])
+    await chooser.setFiles(sizes.map((size,i)=>({name:'file-'+i+'.txt',mimeType:'text/plain',buffer:Buffer.alloc(size,65+i)})))
+  }
+  await pick([10*mib, 10*mib+1])
+  await page.getByText(/单次上传文件总大小不能超过 20 MB/).waitFor()
+  assert.equal(requests, 0)
+  await pick([10*mib, 10*mib])
+  await page.getByText(/已提交 2 份文档/).waitFor()
+  assert.equal(requests, 2)
+  assert.deepEqual(errors, [])
+})
 
 test('billing managers publish plans and tenants see the effective catalog', async t => {
   const { enterWorkspace, errors, plans } = await setupBilling(t)

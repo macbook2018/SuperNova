@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { apiRequest } from '../lib/api'
+import { apiRequest, type BillingSubscription } from '../lib/api'
+import MembershipGrantForm from './MembershipGrantForm.vue'
 
 interface PlatformOperations {
   checked_at: string
@@ -108,6 +109,7 @@ const props = defineProps<{
   canManage?: boolean
   canAudit?: boolean
   canReadUsers?: boolean
+  canGrantMembership?: boolean
   canReadTenants?: boolean
   canManageTenants?: boolean
   canReadAnalytics?: boolean
@@ -121,6 +123,7 @@ const userTotal = ref(0)
 const userOffset = ref(0)
 const userPageSize = 30
 const userDetail = ref<PlatformUserDetail | null>(null)
+const grantTarget = ref<PlatformUser | null>(null)
 const usersLoading = ref(false)
 const tenants = ref<PlatformTenant[]>([])
 const tenantSearch = ref('')
@@ -280,6 +283,11 @@ function startUserSearch() {
   userOffset.value = 0
   void searchUsers()
 }
+function membershipGranted(subscription: BillingSubscription) {
+  grantTarget.value = null
+  notify(`已开通${subscription.plan_name}，到期时间 ${beijingExpiry(subscription.current_period_end)}（北京）`)
+  void searchUsers()
+}
 async function selectUser(user: PlatformUser) {
   userId.value = user.id
   userDetail.value = null
@@ -392,7 +400,8 @@ onMounted(() => { void refresh() })
       <button class="rbac-button secondary" :disabled="loading" @click="refresh">刷新</button>
     </section>
     <div v-if="error" class="rbac-alert error">{{ error }}</div>
-    <div v-if="notice" class="rbac-alert success">{{ notice }}</div>
+    <div v-if="notice" class="rbac-alert success" role="status">{{ notice }}</div>
+    <MembershipGrantForm v-if="canGrantMembership && grantTarget" :key="grantTarget.id" :user="grantTarget" @close="grantTarget = null" @granted="membershipGranted" />
     <div v-if="!directoryOnly" class="rbac-tabs">
       <button v-if="canReadUsers" :class="{active:activeTab==='users'}" @click="activeTab='users';searchUsers()">平台用户</button>
       <button v-if="canReadTenants" :class="{active:activeTab==='tenants'}" @click="activeTab='tenants';searchTenants()">工作空间</button>
@@ -414,7 +423,9 @@ onMounted(() => { void refresh() })
           <td><span :class="user.status==='active'?'rbac-on':'rbac-off'">{{ user.status==='active'?'正常':'已禁用' }}</span></td>
           <td>{{ user.membership ? membershipLabels[user.membership.state] : '无权限' }}</td>
           <td>{{ user.membership?.expires_at ? beijingExpiry(user.membership.expires_at) : '—' }}</td>
-          <td>{{ user.tenant_count === null ? '无权限' : user.tenant_count }}</td><td>{{ new Date(user.created_at).toLocaleString() }}</td><td><button class="rbac-link" @click="selectUser(user)">{{ canManage ? '查看详情 / 授权' : '查看详情' }}</button></td></tr></tbody>
+          <td>{{ user.tenant_count === null ? '无权限' : user.tenant_count }}</td><td>{{ new Date(user.created_at).toLocaleString() }}</td>
+          <td><button class="rbac-link" @click="selectUser(user)">{{ canManage ? '查看详情 / 授权' : '查看详情' }}</button>
+            <button v-if="canGrantMembership && user.status === 'active'" class="rbac-link" @click="grantTarget = user">开通会员</button></td></tr></tbody>
       </table></div>
       <div class="rbac-pagination"><button class="rbac-button secondary" :disabled="usersLoading || userOffset===0" @click="userOffset=Math.max(0,userOffset-userPageSize);searchUsers()">上一页</button><span>{{ userTotal ? Math.floor(userOffset/userPageSize)+1 : 0 }} / {{ Math.max(1,Math.ceil(userTotal/userPageSize)) }} 页</span><button class="rbac-button secondary" :disabled="usersLoading || userOffset+userPageSize>=userTotal" @click="userOffset+=userPageSize;searchUsers()">下一页</button></div>
       <div v-if="userDetail" class="rbac-selected-user"><b>{{ userDetail.display_name }}</b><span>{{ userDetail.email }}</span><small>{{ userDetail.id }}</small><div v-if="userDetail.tenants.length"><b>所属工作空间</b><span v-for="tenant in userDetail.tenants" :key="tenant.tenant_id">{{ tenant.tenant_name }} · {{ tenant.membership_role }} · {{ tenant.membership_status }}</span></div><div v-else-if="canReadTenants">该用户尚未加入工作空间</div></div>

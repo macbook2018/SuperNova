@@ -165,6 +165,7 @@ class KnowledgeBaseUpdate(BaseModel):
 
 class KnowledgeBaseRead(BaseModel):
     id: UUID
+    max_upload_bytes: int
     name: str
     description: str
     embedding_source: str = "platform"

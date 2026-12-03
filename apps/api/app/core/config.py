@@ -7,6 +7,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _DEFAULT_JWT_SECRET = "local-development-only-secret-change-before-deploy-2026"
 _DEFAULT_ENCRYPTION_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+KNOWLEDGE_UPLOAD_CEILING = 20 * 1024 * 1024
 
 
 class Settings(BaseSettings):
@@ -60,7 +61,7 @@ class Settings(BaseSettings):
     s3_secret_key: str = "change-me-local-only"
     s3_bucket: str = "supernova-knowledge"
     s3_region: str = "us-east-1"
-    knowledge_max_upload_bytes: int = 25 * 1024 * 1024
+    knowledge_max_upload_bytes: int = KNOWLEDGE_UPLOAD_CEILING
     knowledge_max_url_bytes: int = 20 * 1024 * 1024
     knowledge_worker_poll_seconds: float = 2.0
     knowledge_worker_lease_seconds: int = 180
@@ -83,6 +84,10 @@ class Settings(BaseSettings):
     audio_transcription_timeout_seconds: float = 120.0
     audio_transcription_sample_rate: int = 24000
     audio_transcription_max_decoded_bytes: int = 64 * 1024 * 1024
+
+    @property
+    def knowledge_upload_limit_bytes(self) -> int:
+        return min(self.knowledge_max_upload_bytes, KNOWLEDGE_UPLOAD_CEILING)
 
     @property
     def platform_admin_email_set(self) -> frozenset[str]:
