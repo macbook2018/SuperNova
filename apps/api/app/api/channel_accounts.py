@@ -49,9 +49,9 @@ def _persona(db: Session, tenant_id: UUID, persona_id: UUID) -> Persona:
         )
     )
     if persona is None:
-        raise _error(404, "persona_not_found", "人格不存在")
+        raise _error(404, "persona_not_found", "助手不存在")
     if not persona.enabled:
-        raise _error(409, "persona_disabled", "请先启用绑定的人格")
+        raise _error(409, "persona_disabled", "请先启用绑定的助手")
     return persona
 
 
@@ -242,7 +242,7 @@ def update_account(
     if not changes:
         raise _error(422, "channel_empty_update", "请选择需要修改的设置")
     if account.enabled and {"mode", "persona_id", "api_key_id"} & changes.keys():
-        raise _error(409, "channel_stop_first", "请先停止渠道，再修改模式、人格或密钥")
+        raise _error(409, "channel_stop_first", "请先停止渠道，再修改模式、助手或密钥")
     _validate_route(
         account.platform,
         changes.get("mode", account.mode),

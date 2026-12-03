@@ -293,12 +293,12 @@ def _resolve_persona(
     if persona is None:
         raise HTTPException(
             status_code=404,
-            detail={"code": "model_not_found", "message": "指定的人格不存在或不属于当前用户"},
+            detail={"code": "model_not_found", "message": "指定的助手不存在或不属于当前用户"},
         )
     if not persona.enabled:
         raise HTTPException(
             status_code=403,
-            detail={"code": "model_disabled", "message": "该人格已停用，无法调用"},
+            detail={"code": "model_disabled", "message": "该助手已停用，无法调用"},
         )
 
     if persona.model_source == "platform":
@@ -307,7 +307,7 @@ def _resolve_persona(
                 status_code=409,
                 detail={
                     "code": "platform_model_not_configured",
-                    "message": "该人格的平台模型配置无效",
+                    "message": "该助手的平台模型配置无效",
                 },
             )
         model = db.get(PlatformModel, persona.platform_model_id)
@@ -316,7 +316,7 @@ def _resolve_persona(
                 status_code=409,
                 detail={
                     "code": "platform_model_disabled",
-                    "message": "该人格绑定的平台模型不存在或已停用",
+                    "message": "该助手绑定的平台模型不存在或已停用",
                 },
             )
         policy = db.get(TenantBillingPolicy, principal.tenant.id)
@@ -362,12 +362,12 @@ def _resolve_persona(
     if persona.model_source != "byok":
         raise HTTPException(
             status_code=409,
-            detail={"code": "model_source_invalid", "message": "该人格的模型来源配置无效"},
+            detail={"code": "model_source_invalid", "message": "该助手的模型来源配置无效"},
         )
     if persona.provider_id is None:
         raise HTTPException(
             status_code=409,
-            detail={"code": "model_provider_not_configured", "message": "该人格尚未配置模型供应商"},
+            detail={"code": "model_provider_not_configured", "message": "该助手尚未配置模型供应商"},
         )
 
     provider = db.scalar(
@@ -381,7 +381,7 @@ def _resolve_persona(
             status_code=409,
             detail={
                 "code": "model_provider_disabled",
-                "message": "该人格绑定的模型供应商不存在或已停用",
+                "message": "该助手绑定的模型供应商不存在或已停用",
             },
         )
     if not provider.api_key_ciphertext:
@@ -1138,9 +1138,9 @@ def _check_channel_chat(
         )
     ).one_or_none()
     if binding is None or payload.model != binding.slug:
-        raise channel_error("channel_persona_mismatch", "model 必须使用渠道所绑定的人格 slug")
+        raise channel_error("channel_persona_mismatch", "model 必须填写当前渠道绑定的助手调用标识")
     if not binding.enabled:
-        raise channel_error("model_disabled", "该人格已停用，无法调用")
+        raise channel_error("model_disabled", "该助手已停用，无法调用")
 
 
 def run_channel_chat(

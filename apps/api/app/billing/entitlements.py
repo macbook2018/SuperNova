@@ -192,7 +192,7 @@ def check_persona_capacity(db: Session, tenant_id: UUID) -> None:
             if used >= slot.included_units:
                 raise HTTPException(409, {
                     "code": "persona_limit_reached",
-                    "message": f"当前套餐最多可创建 {slot.included_units} 个人格",
+                    "message": f"当前套餐最多可创建 {slot.included_units} 个助手",
                 })
 
 

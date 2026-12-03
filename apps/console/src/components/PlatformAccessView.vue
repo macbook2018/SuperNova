@@ -453,14 +453,14 @@ onMounted(() => { void refresh() })
           <div><small>总 Token</small><b>{{ formatNumber(analytics.usage.total_tokens) }}</b><span>输入 {{ formatNumber(analytics.usage.prompt_tokens) }} · 输出 {{ formatNumber(analytics.usage.completion_tokens) }}</span></div>
         </div>
         <div class="rbac-analytics-grid">
-          <div class="rbac-analytics-block"><b>模型来源</b><table class="rbac-table"><thead><tr><th>来源</th><th>请求数</th><th>Token</th></tr></thead><tbody><tr v-for="item in analytics.by_model_source" :key="item.model_source"><td>{{ item.model_source==='platform'?'平台模型':'BYOK' }}</td><td>{{ formatNumber(item.requests) }}</td><td>{{ formatNumber(item.total_tokens) }}</td></tr></tbody></table></div>
+          <div class="rbac-analytics-block"><b>模型来源</b><table class="rbac-table"><thead><tr><th>来源</th><th>请求数</th><th>Token</th></tr></thead><tbody><tr v-for="item in analytics.by_model_source" :key="item.model_source"><td>{{ item.model_source==='platform'?'平台模型':'自定义模型' }}</td><td>{{ formatNumber(item.requests) }}</td><td>{{ formatNumber(item.total_tokens) }}</td></tr></tbody></table></div>
           <div class="rbac-analytics-block"><b>热门模型 Top 10</b><table class="rbac-table"><thead><tr><th>模型</th><th>请求数</th><th>Token</th></tr></thead><tbody><tr v-for="item in analytics.top_models" :key="item.provider_type+'-'+item.model_name"><td><b>{{ item.model_name }}</b><small>{{ item.provider_type }}</small></td><td>{{ formatNumber(item.requests) }}</td><td>{{ formatNumber(item.total_tokens) }}</td></tr></tbody></table><div v-if="!analytics.top_models.length" class="rbac-empty">暂无模型调用记录</div></div>
         </div>
         <div class="rbac-analytics-block"><b>每日调用趋势</b><div class="rbac-table-wrap"><table class="rbac-table"><thead><tr><th>日期</th><th>请求数</th><th>成功数</th><th>Token</th></tr></thead><tbody><tr v-for="item in analytics.daily" :key="item.date"><td>{{ item.date }}</td><td>{{ formatNumber(item.requests) }}</td><td>{{ formatNumber(item.successful_requests) }}</td><td>{{ formatNumber(item.total_tokens) }}</td></tr></tbody></table><div v-if="!analytics.daily.length" class="rbac-empty">所选周期暂无调用记录</div></div></div>
       </template>
     </section>
     <section v-if="canReadOperations && activeTab==='operations'" class="rbac-panel">
-      <header><div><b>系统与 Worker 监控</b><small>检查 PostgreSQL、Redis 连接，并汇总知识库、聊天导入和人格/FAQ 分析队列。</small></div><button class="rbac-button secondary" :disabled="operationsLoading" @click="loadOperations">刷新状态</button></header>
+      <header><div><b>系统与 Worker 监控</b><small>检查 PostgreSQL、Redis 连接，并汇总知识库、聊天导入和助手/FAQ 分析队列。</small></div><button class="rbac-button secondary" :disabled="operationsLoading" @click="loadOperations">刷新状态</button></header>
       <div v-if="operationsLoading" class="rbac-empty">正在检查依赖服务与任务队列…</div>
       <template v-else-if="operations">
         <div class="rbac-ops-summary"><span :class="operations.overall==='healthy'?'rbac-on':'rbac-off'">{{ operations.overall==='healthy'?'运行正常':'需要关注' }}</span><small>检查时间：{{ new Date(operations.checked_at).toLocaleString() }}</small></div>
@@ -468,7 +468,7 @@ onMounted(() => { void refresh() })
           <div v-for="(status,name) in operations.dependencies" :key="name"><small>{{ name==='postgres'?'PostgreSQL':name==='redis'?'Redis':name }}</small><b :class="status==='ok'?'ops-ok':'ops-error'">{{ status==='ok'?'连接正常':'连接异常' }}</b></div>
         </div>
         <div class="rbac-analytics-block"><b>任务队列状态</b><div class="rbac-table-wrap"><table class="rbac-table"><thead><tr><th>队列</th><th>任务总数</th><th>状态分布</th><th>过期租约</th></tr></thead><tbody>
-          <tr v-for="(queue,name) in operations.queues" :key="name"><td><b>{{ name==='knowledge_ingestion'?'知识库索引':name==='chat_import'?'聊天记录导入':name==='chat_analysis'?'人格与 FAQ 分析':name }}</b></td><td>{{ formatNumber(queue.total) }}</td><td><span v-for="(count,status) in queue.status_counts" :key="status" class="ops-status">{{ status }}：{{ count }}</span><span v-if="!Object.keys(queue.status_counts).length">暂无任务</span></td><td><span :class="queue.stale_leases?'ops-error':'ops-ok'">{{ queue.stale_leases }}</span></td></tr>
+          <tr v-for="(queue,name) in operations.queues" :key="name"><td><b>{{ name==='knowledge_ingestion'?'知识库索引':name==='chat_import'?'聊天记录导入':name==='chat_analysis'?'助手与 FAQ 分析':name }}</b></td><td>{{ formatNumber(queue.total) }}</td><td><span v-for="(count,status) in queue.status_counts" :key="status" class="ops-status">{{ status }}：{{ count }}</span><span v-if="!Object.keys(queue.status_counts).length">暂无任务</span></td><td><span :class="queue.stale_leases?'ops-error':'ops-ok'">{{ queue.stale_leases }}</span></td></tr>
         </tbody></table></div></div>
         <div class="rbac-security-note">说明：过期租约表示任务仍处于运行状态，但 Worker 的执行租约已过期；本页展示队列和依赖连接状态，不将数据库任务状态误认为 Worker 进程心跳。</div>
       </template>

@@ -35,7 +35,7 @@ async function perform(page, task) {
   let path, submit, expected
   if (task.action === 'create') {
     await page.getByLabel('实例名称').fill(task.name)
-    await page.getByLabel('绑定人格').selectOption(task.persona_id)
+    await page.getByLabel('绑定助手').selectOption(task.persona_id)
     path = '/bot-instances'
     submit = button('创建实例')
     expected = 201

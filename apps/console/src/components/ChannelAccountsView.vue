@@ -83,7 +83,7 @@ async function checkDelivery(account: ChannelAccount, start: boolean) {
 const diagnostics: Record<string, string> = {
   channel_account_identity_missing: '请检查 WeXTool 当前登录的账号，确认它随聊天请求上报 account_wxid。',
   channel_account_mismatch: 'WeXTool 登录的 wxid 与绑定不同，请核对账号和专用密钥。',
-  channel_persona_mismatch: '请将客户端的 model 改为下方人格调用标识。',
+  channel_persona_mismatch: '请将客户端的 model 改为下方助手调用标识。',
   wecom_credentials_missing: '请在微信客服接入中保存应用凭据。',
   wecom_callback_unverified: '请在企业微信管理后台保存回调 URL，完成验签后再启用账号。',
   wecom_reply_window_expired: '客户回复窗口已过期。请等客户再次发起咨询。',
@@ -91,7 +91,7 @@ const diagnostics: Record<string, string> = {
   channel_stopped: '账号已停用。需要回复时请先启用。',
   channel_sender_unavailable: '请检查客户端是否上报实际发言人的 sender_profile.wxid。',
   api_key_not_active: '专用密钥已失效。请停用账号，在设置中换绑有效密钥。',
-  persona_disabled: '请启用绑定的人格，或在停用渠道后换绑其他人格。',
+  persona_disabled: '请启用绑定的助手，或在停用渠道后换绑其他助手。',
   provider_timeout: '上游模型响应超时。请核对服务状态和供应商配置。',
   provider_connection_error: '网关连接上游失败。请检查模型供应商地址和服务状态。',
   provider_http_error: '上游拒绝了请求。图片消息需使用支持图像输入的模型。',
@@ -160,8 +160,8 @@ onMounted(load)
       :account="form === 'edit' ? selected : undefined" :personas="personas" :api-keys="apiKeys"
       @saved="saved" @cancel="form=null" @create-persona="emit('createPersona')" @create-key="emit('createKey')" />
     <div v-else-if="loaded && !accounts.length" class="panel empty">
-      <MessageSquare :size="26" /><b>还没有微信渠道</b>
-      <small>{{ canManage ? '绑定登录账号和一个已启用的人格后，就可以开始接收消息。' : '请工作空间所有者绑定账号。' }}</small>
+      <MessageSquare :size="26" /><b>还没有微信账号</b>
+      <small>{{ canManage ? '绑定登录账号和一个已启用的助手后，就可以开始接收消息。' : '请工作空间所有者绑定账号。' }}</small>
     </div>
     <div v-else-if="selected" class="channels-layout">
       <aside class="panel accounts">
@@ -213,11 +213,11 @@ onMounted(load)
           <div class="endpoint"><div><small>Base URL</small><code>{{ endpoint }}</code></div>
             <button aria-label="复制 Base URL" @click="emit('copy', endpoint)"><Copy :size="15" /></button></div>
           <div class="endpoint"><div><small>API Key</small><span>{{ keyInfo ? keyInfo.name + ' · ' + keyInfo.key_prefix + '…' : '绑定时保存的专用密钥' }}</span></div></div>
-          <div class="endpoint"><div><small>model（人格调用标识）</small><code>{{ selected.persona_slug }}</code></div>
-            <button aria-label="复制人格调用标识" @click="emit('copy', selected.persona_slug)"><Copy :size="15" /></button></div>
+          <div class="endpoint"><div><small>model（助手调用标识）</small><code>{{ selected.persona_slug }}</code></div>
+            <button aria-label="复制助手调用标识" @click="emit('copy', selected.persona_slug)"><Copy :size="15" /></button></div>
           <p>在 WeXTool 填好以上三项并启用账号，然后点击「开始收发验证」。</p>
           <details><summary>未收到预期的回复</summary>
-            <p>请求计数未变时，请核对 Base URL、登录 wxid 和专用密钥。语音消息还需检查 WeXTool 的语音服务运行状态。普通图片需要支持视觉输入的人格模型。</p>
+            <p>请求计数未变时，请核对 Base URL、登录 wxid 和专用密钥。语音消息还需检查 WeXTool 的语音服务运行状态。普通图片需要支持视觉输入的助手模型。</p>
             <p>群聊触发条件请在调用软件中设置。跨重投去重需要客户端为同一消息发送稳定的幂等键，并在微信发送端去重。</p>
           </details>
           <div v-if="selected.audio_missing.length" class="audio-issues" role="status">
@@ -228,7 +228,7 @@ onMounted(load)
         <WecomSetup v-else-if="selected.mode === 'official'" :key="selected.id" :account-id="selected.id"
           :can-manage="canManage && selected.can_manage" :enabled="selected.enabled" @copy="emit('copy', $event)" @changed="load" />
         <p v-else class="warning">AstrBot 微信适配器尚未接入。</p>
-        <dl class="policy"><div v-if="selected.last_activity_at"><dt>最近活动</dt><dd>{{ new Date(selected.last_activity_at).toLocaleString() }}</dd></div><div><dt>回复人格</dt><dd>{{ selected.persona_slug }}</dd></div>
+        <dl class="policy"><div v-if="selected.last_activity_at"><dt>最近活动</dt><dd>{{ new Date(selected.last_activity_at).toLocaleString() }}</dd></div><div><dt>回复助手</dt><dd>{{ selected.persona_slug }}</dd></div>
           <div><dt>私聊回复</dt><dd>{{ selected.private_enabled ? '开启' : '关闭' }}</dd></div>
           <div v-if="selected.platform === 'wecom_kf'"><dt>支持场景</dt><dd>一对一文字咨询</dd></div>
         </dl>

@@ -75,19 +75,19 @@ async function save() {
           <input v-model.trim="wxid" required :disabled="!!initial" maxlength="255"
             :placeholder="mode === 'official' ? '企业微信分配的客服账号 ID' : 'WeXTool 当前登录的微信账号标识'">
         </label>
-        <label class="full">回复人格<select v-model="personaId" :disabled="initial?.enabled" required>
-          <option disabled value="">选择已启用的人格</option>
+        <label class="full">回复助手<select v-model="personaId" :disabled="initial?.enabled" required>
+          <option disabled value="">选择已启用的助手</option>
           <option v-for="p in personas.filter(item => item.enabled)" :key="p.id" :value="p.id">{{ p.name }} · {{ p.slug }}</option>
         </select></label>
         <div v-if="!personas.some(p => p.enabled)" class="full">
-          <button type="button" class="btn secondary small" @click="emit('createPersona')">创建人格</button>
+          <button type="button" class="btn secondary small" @click="emit('createPersona')">创建助手</button>
         </div>
-        <small v-if="initial?.enabled" class="full">停用账号后可更换人格或专用密钥。</small>
+        <small v-if="initial?.enabled" class="full">停用账号后可更换助手或专用密钥。</small>
         <template v-if="mode !== 'official'">
           <label class="full">账号专用 API Key<select v-model="keyId" :disabled="initial?.enabled" required>
             <option disabled value="">选择一把专用于该微信账号的密钥</option>
             <option v-for="key in availableKeys" :key="key.id" :value="key.id">{{ key.name }} · {{ key.key_prefix }}…{{ key.status !== 'active' ? '（失效）' : '' }}</option>
-          </select><small>绑定后，此密钥的微信请求将归属该账号，并限制到所选人格。</small>
+          </select><small>绑定后，此密钥的微信请求将归属该账号，并限制到所选助手。</small>
           <small v-if="initial && keyId !== initial.api_key_id" class="key-change">保存后原密钥将立即撤销。请同步更新客户端的 API Key。</small></label>
           <div v-if="!initial?.enabled" class="full"><button class="btn secondary small" type="button" @click="emit('createKey')"><Plus :size="14" />创建专用 API Key</button></div>
         </template>

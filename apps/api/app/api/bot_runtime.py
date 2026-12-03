@@ -167,12 +167,12 @@ def create_bot_instance(
     if persona is None:
         raise HTTPException(
             status_code=404,
-            detail={"code": "persona_not_found", "message": "指定的人格不存在"},
+            detail={"code": "persona_not_found", "message": "指定的助手不存在"},
         )
     if not persona.enabled:
         raise HTTPException(
             status_code=409,
-            detail={"code": "persona_disabled", "message": "已停用的人格不能绑定到新机器人"},
+            detail={"code": "persona_disabled", "message": "已停用的助手不能绑定到新机器人"},
         )
 
     item = BotInstance(
@@ -223,7 +223,7 @@ def update_bot_instance(
             status_code=409,
             detail={
                 "code": "bot_runtime_busy",
-                "message": "只有停止状态的机器人才能修改名称或绑定人格",
+                "message": "只有停止状态的机器人才能修改名称或绑定助手",
             },
         )
 
@@ -238,12 +238,12 @@ def update_bot_instance(
         if persona is None:
             raise HTTPException(
                 status_code=404,
-                detail={"code": "persona_not_found", "message": "指定的人格不存在"},
+                detail={"code": "persona_not_found", "message": "指定的助手不存在"},
             )
         if not persona.enabled:
             raise HTTPException(
                 status_code=409,
-                detail={"code": "persona_disabled", "message": "已停用的人格不能绑定到机器人"},
+                detail={"code": "persona_disabled", "message": "已停用的助手不能绑定到机器人"},
             )
         persona_changed = persona.id != bot.persona_id
 

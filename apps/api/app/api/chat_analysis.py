@@ -208,7 +208,7 @@ def _validate_analysis_model(db, principal, payload: ChatAnalysisStart) -> str:
     if provider is None or not provider.enabled or not provider.api_key_ciphertext:
         raise _conflict("analysis_provider_unavailable", "所选模型供应商未启用或未配置 API Key")
     if provider.provider_type == "anthropic":
-        raise _conflict("analysis_provider_not_supported", "人格学习暂不支持 Anthropic 原生协议")
+        raise _conflict("analysis_provider_not_supported", "助手学习暂不支持 Anthropic 原生协议")
     try:
         decrypt_provider_api_key(provider.api_key_ciphertext)
         validate_public_service_url(provider.base_url)

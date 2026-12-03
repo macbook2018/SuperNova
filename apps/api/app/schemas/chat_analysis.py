@@ -31,7 +31,7 @@ class ChatAnalysisStart(BaseModel):
                 or self.platform_model_id is not None
                 or not self.model_name
             ):
-                raise ValueError("BYOK 模式必须选择供应商并填写模型名称")
+                raise ValueError("使用自定义模型时必须选择供应商并填写模型名称")
         return self
 
 

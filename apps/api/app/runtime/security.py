@@ -183,7 +183,7 @@ def authenticate_runtime_token(
             status_code=403,
             detail={
                 "code": "runtime_not_ready",
-                "message": "机器人未处于可对话状态，或绑定的人格已停用",
+                "message": "机器人未处于可对话状态，或绑定的助手已停用",
             },
         )
 

@@ -171,10 +171,10 @@ async function loadEvents(bot: Instance) {
     <h2>创建实例</h2>
     <form v-if="enabledPersonas.length" class="editor" @submit.prevent="save()">
       <label>实例名称<input v-model="name" required maxlength="100"></label>
-      <label>绑定人格<select v-model="personaId" required><option disabled value="">选择人格</option><option v-for="p in enabledPersonas" :key="p.id" :value="p.id">{{ p.name }}</option></select></label>
+      <label>绑定助手<select v-model="personaId" required><option disabled value="">选择助手</option><option v-for="p in enabledPersonas" :key="p.id" :value="p.id">{{ p.name }}</option></select></label>
       <button class="btn primary" :disabled="busy || !name.trim() || !personaId">创建实例</button>
     </form>
-    <div v-else>请先创建并启用一个人格。 <button class="btn secondary small" @click="$emit('managePersonas')">管理人格</button></div>
+    <div v-else>请先创建并启用一个助手。 <button class="btn secondary small" @click="$emit('managePersonas')">管理助手</button></div>
   </section>
   <section class="panel bots">
     <div class="title-row"><h2>我的实例</h2><button class="btn secondary small" :disabled="busy" @click="refresh">刷新状态</button></div>
@@ -192,7 +192,7 @@ async function loadEvents(bot: Instance) {
       </div>
       <h3>{{ selected.name }}</h3>
       <dl>
-        <div><dt>绑定人格</dt><dd>{{ personaName(selected.persona_id) }}</dd></div>
+        <div><dt>绑定助手</dt><dd>{{ personaName(selected.persona_id) }}</dd></div>
         <div><dt>运行状态</dt><dd>{{ states[selected.actual_state] }}</dd></div>
         <div><dt>目标状态</dt><dd>{{ states[selected.desired_state] }}</dd></div>
         <div><dt>最近心跳</dt><dd>{{ selected.last_heartbeat_at ? new Date(selected.last_heartbeat_at).toLocaleString() : '尚未收到' }}</dd></div>
@@ -209,7 +209,7 @@ async function loadEvents(bot: Instance) {
       </div>
       <form v-if="editing && canEdit" class="editor" @submit.prevent="save(selected)">
         <label>新名称<input v-model="editName" required maxlength="100"></label>
-        <label>改绑人格<select v-model="editPersonaId" required><option v-for="p in enabledPersonas" :key="p.id" :value="p.id">{{ p.name }}</option></select></label>
+        <label>改绑助手<select v-model="editPersonaId" required><option v-for="p in enabledPersonas" :key="p.id" :value="p.id">{{ p.name }}</option></select></label>
         <button class="btn primary small" :disabled="busy || !editName.trim() || !enabledPersonas.some(p => p.id === editPersonaId)">保存配置</button>
         <button type="button" class="btn secondary small" :disabled="busy" @click="editing = false">取消</button>
       </form>

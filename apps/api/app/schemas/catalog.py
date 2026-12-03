@@ -115,11 +115,11 @@ class KnowledgeBaseCreate(BaseModel):
         if self.embedding_source == "platform" and self.embedding_provider_id is not None:
             raise ValueError("平台 Embedding 模式不能绑定租户供应商")
         if self.embedding_source == "byok" and self.platform_embedding_model_id is not None:
-            raise ValueError("BYOK Embedding 模式不能绑定平台模型")
+            raise ValueError("自定义 Embedding 不能绑定平台模型")
         if self.embedding_source == "byok" and (
             self.embedding_provider_id is None or self.embedding_model_name is None
         ):
-            raise ValueError("BYOK Embedding 模式必须选择供应商并填写 Embedding 模型名称")
+            raise ValueError("自定义 Embedding 必须选择供应商并填写 Embedding 模型名称")
         return self
 
 

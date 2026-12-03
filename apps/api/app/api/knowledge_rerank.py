@@ -12,7 +12,7 @@ from app.knowledge import rerank
 from app.models.catalog import KnowledgeBase, Persona, PersonaKnowledgeBase
 from app.models.rerank import PersonaRerankConfig, PersonaRerankGrant, RerankAttempt
 
-router = APIRouter(prefix="/personas/{persona_id}/knowledge-rerank", tags=["人格知识精排"])
+router = APIRouter(prefix="/personas/{persona_id}/knowledge-rerank", tags=["助手知识精排"])
 
 
 class Destination(BaseModel):
@@ -70,7 +70,7 @@ def _owner(db, principal, persona_id, *, lock=False):
         Persona.tenant_id == principal.tenant.id, Persona.id == persona_id
     )
     if db.scalar(query.with_for_update() if lock else query) is None:
-        raise HTTPException(404, detail={"code": "persona_not_found", "message": "人格不存在"})
+        raise HTTPException(404, detail={"code": "persona_not_found", "message": "助手不存在"})
     return principal.tenant.id
 
 
@@ -138,7 +138,7 @@ def save_policy(
             409,
             detail={
                 "code": "rerank_scope_invalid",
-                "message": "只能授权已保存并绑定到当前人格的启用知识库",
+                "message": "只能授权已保存并绑定到当前助手的启用知识库",
             },
         )
     row = db.get(PersonaRerankConfig, (tenant_id, persona_id))

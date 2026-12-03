@@ -82,7 +82,7 @@ function onToggle(event: Event) {
     <p v-if="action === 'load'">正在读取配置…</p>
     <fieldset v-if="state" :disabled="!!action">
       <legend>精排供应商</legend>
-      <label>凭据来源<select v-model="source"><option value="byok">我的供应商（BYOK）</option>
+      <label>凭据来源<select v-model="source"><option value="byok">自定义模型</option>
         <option value="platform" :disabled="!state.platform">平台精排模型{{ state.platform ? '' : '（未配置）' }}</option></select></label>
       <template v-if="source === 'byok'">
         <label>供应商<select v-model="providerId"><option value="">请选择供应商</option>

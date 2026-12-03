@@ -49,7 +49,7 @@ test('a member compares live channel counters without mixing accounts or disclos
   })
   await page.goto(server.resolvedUrls.local[0])
   const button = name => page.getByRole('button', { name, exact: true })
-  await button('微信渠道').click()
+  await button('微信账号').click()
   await button('开始收发验证').waitFor()
   assert.equal(await button('编辑设置').count(), 0)
   direct.received_count += 5 // the list view is older than the first detail GET
