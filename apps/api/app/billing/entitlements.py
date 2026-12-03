@@ -198,7 +198,7 @@ def require_current_subscription(db: Session, tenant_id: UUID):
     if current is None or current[1].status != "active":
         raise HTTPException(403, {
             "code": "subscription_required",
-            "message": "当前工作空间没有有效套餐，请开通套餐或联系管理员。",
+            "message": "当前工作空间没有有效套餐，请开通套餐或联系客服。",
         })
     return current
 

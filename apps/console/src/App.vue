@@ -23,6 +23,7 @@ import {
 } from 'lucide-vue-next'
 import {
   API_BASE_URL,
+  ApiError,
   apiRequest,
   downloadApiFile,
   clearStoredSession,
@@ -57,7 +58,8 @@ const botInstancesVisible = import.meta.env.VITE_BOT_INSTANCES_UI === 'true'
 const page = ref<Page>('overview')
 const mobileOpen = ref(false)
 const query = ref('')
-const toast = ref('')
+const membershipNotice = '当前工作空间没有有效套餐，请开通套餐或联系客服。'
+const toast = ref<{ message: string; centered: boolean } | null>(null)
 let toastTimer: number | undefined
 const authenticated = ref(false)
 const currentUser = ref<User | null>(null)
@@ -248,10 +250,10 @@ const personaRatio = computed(() =>
   personas.value.length ? personas.value.filter(persona => persona.enabled).length / personas.value.length * 100 : 0,
 )
 
-function notify(message: string) {
-  toast.value = message
+function notify(message: string, centered = false) {
+  toast.value = { message, centered }
   if (toastTimer) window.clearTimeout(toastTimer)
-  toastTimer = window.setTimeout(() => { toast.value = '' }, 2600)
+  toastTimer = window.setTimeout(() => { toast.value = null }, centered ? 4000 : 2600)
 }
 async function copy(value: string, message = '已复制到剪贴板') {
   try {
@@ -562,7 +564,7 @@ function newPersonaSlug(): string {
 function editPersona(persona?: PersonaView) {
   if (!persona && billingEntitlements.value && (!billingEntitlements.value.subscription ||
       Date.parse(billingEntitlements.value.subscription.current_period_end) <= Date.now())) {
-    notify('请先开通有效套餐，再创建助手。')
+    notify(membershipNotice, true)
     return
   }
   editingId.value = persona?.id ?? null
@@ -686,7 +688,11 @@ async function savePersona() {
     personaModal.value = false
     await loadWorkspace()
   } catch (error) {
-    notify(error instanceof Error ? error.message : '保存助手失败')
+    if (!editingId.value && error instanceof ApiError && error.code === 'subscription_required') {
+      notify(membershipNotice, true)
+    } else {
+      notify(error instanceof Error ? error.message : '保存助手失败')
+    }
   }
 }
 async function togglePersona(persona: PersonaView) {
@@ -1404,6 +1410,33 @@ async function revokeKey(key: ApiKey) {
  </section></div>
  <div v-if="keyModal" class="modal-backdrop" @click.self="keyModal=false"><section class="modal small-modal"><div class="modal-title"><div><small>USER API KEY</small><h2>创建 API Key</h2><p>{{page === 'channels' ? '请为此登录账号创建专用密钥，复制明文后返回绑定表单。' : '该密钥绑定当前用户和工作空间，可供后续多个 AI 助手共用。'}}</p></div><button @click="keyModal=false"><X :size="18"/></button></div><div class="form-grid"><label class="full">密钥名称 <b>*</b><input v-model="newKeyName" maxlength="80" placeholder="例如：生产环境业务系统"></label></div><div class="modal-actions"><button class="btn secondary" @click="keyModal=false">取消</button><button class="btn primary" @click="createApiKey"><Plus :size="15"/>创建密钥</button></div></section></div>
  <div v-if="secretModal" class="modal-backdrop" @click.self="secretModal=false;newApiKeySecret=''"><section class="modal small-modal"><div class="modal-title"><div><small>SECRET CREATED</small><h2>请立即保存 API Key</h2><p>出于安全考虑，关闭窗口后将无法再次查看完整密钥。</p></div><button @click="secretModal=false;newApiKeySecret=''"><X :size="18"/></button></div><div class="key-field secret-field"><code>{{newApiKeySecret}}</code><button @click="copy(newApiKeySecret,'API Key 已复制')"><Copy :size="16"/></button></div><p class="warning"><AlertCircle :size="14"/>请将密钥保存在安全的密码管理器中，不要提交到代码仓库。</p><div class="modal-actions"><button class="btn secondary" @click="copy(newApiKeySecret,'API Key 已复制')"><Copy :size="15"/>复制密钥</button><button class="btn primary" @click="secretModal=false;newApiKeySecret=''">我已保存</button></div></section></div>
- <Transition name="toast"><div v-if="toast" class="toast"><CheckCircle2 :size="17"/>{{toast}}</div></Transition>
+ <Transition name="toast">
+  <div v-if="toast" class="toast" :class="{ 'membership-notice': toast.centered }"
+       :role="toast.centered ? 'alert' : 'status'">
+   <AlertCircle v-if="toast.centered" :size="21" aria-hidden="true"/>
+   <CheckCircle2 v-else :size="17" aria-hidden="true"/>
+   <span>{{ toast.message }}</span>
+  </div>
+ </Transition>
 </div>
 </template>
+
+<style scoped>
+.toast.membership-notice {
+  top: 50%;
+  bottom: auto;
+  transform: translate(-50%, -50%);
+  width: max-content;
+  max-width: calc(100vw - 32px);
+  padding: 14px 20px;
+  gap: 10px;
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.5;
+  pointer-events: none;
+}
+.membership-notice svg {
+  flex-shrink: 0;
+  color: #f6d38d;
+}
+</style>

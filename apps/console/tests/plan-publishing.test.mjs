@@ -123,6 +123,45 @@ test('workspace navigation, page titles and assistant settings use the same labe
   assert.deepEqual(errors, [])
 })
 
+test('assistant creation shows the centered membership notice before and after submission', async t => {
+  const { enterWorkspace } = await setupBilling(t)
+  const notice = '当前工作空间没有有效套餐，请开通套餐或联系客服。'
+  async function checkNotice(page) {
+    const alert = page.getByRole('alert').filter({ hasText: notice })
+    await alert.waitFor()
+    const box = await alert.boundingBox()
+    const viewport = page.viewportSize()
+    assert.ok(Math.abs(box.x + box.width / 2 - viewport.width / 2) < 2)
+    assert.ok(Math.abs(box.y + box.height / 2 - viewport.height / 2) < 2)
+    assert.ok(box.x >= 0 && box.x + box.width <= viewport.width)
+    assert.equal(await alert.evaluate(el => getComputedStyle(el).fontSize), '17px')
+  }
+
+  const free = await enterWorkspace('free-owner', [])
+  await Promise.all([free.waitForResponse(r => r.url().endsWith('/test-api/usage/summary')), free.reload()])
+  await button(free, '新建助手').first().click()
+  await checkNotice(free)
+
+  const stale = await enterWorkspace('expired-while-editing', [], {
+    status: 'granted', current_period_end: new Date(Date.now() + 86400000).toISOString(),
+  })
+  await stale.route('**/test-api/platform/models', route => route.fulfill({json: [{
+    id: 'model', display_name: '测试模型', model_name: 'test-model', currency: 'CNY',
+    input_per_million_minor: 100, output_per_million_minor: 100,
+  }]}))
+  await stale.route('**/test-api/personas', route => route.request().method() === 'POST'
+    ? route.fulfill({status: 403, json: {detail: {code: 'subscription_required', message: '套餐失效'}}})
+    : route.fulfill({json: []}))
+  await Promise.all([stale.waitForResponse(r => r.url().endsWith('/test-api/usage/summary')), stale.reload()])
+  await button(stale, '新建助手').first().click()
+  await stale.getByLabel('助手名称').fill('测试')
+  await stale.getByLabel('系统提示词').fill('测试提示词')
+  await stale.setViewportSize({width: 390, height: 844})
+  await button(stale, '保存助手').click()
+  await checkNotice(stale)
+  assert.equal(await stale.getByLabel('助手名称').inputValue(), '测试')
+})
+
 test('user management grants a plan to the selected workspace and displays its expiry', async t => {
   const { enterWorkspace, errors, plans } = await setupBilling(t)
   plans.push({ id: 'monthly', name: '标准版', revision: 1, billing_interval: 'month', status: 'active' })

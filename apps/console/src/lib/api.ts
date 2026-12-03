@@ -480,11 +480,19 @@ function errorMessage(payload: unknown, fallback: string): string {
   return fallback
 }
 
+export class ApiError extends Error {
+  constructor(message: string, readonly code?: string) {
+    super(message)
+  }
+}
+
 async function parseResponse<T>(response: Response): Promise<T> {
   if (response.status === 204) return undefined as T
   const payload = await response.json().catch(() => null)
   if (!response.ok) {
-    throw new Error(errorMessage(payload, `请求失败（HTTP ${response.status}）`))
+    const code = payload?.detail?.code ?? payload?.error?.code
+    throw new ApiError(errorMessage(payload, `请求失败（HTTP ${response.status}）`),
+      typeof code === 'string' ? code : undefined)
   }
   return payload as T
 }
