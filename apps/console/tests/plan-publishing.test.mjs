@@ -20,7 +20,7 @@ async function setupBilling(t) {
   const errors = []
   const orderRequests = []
 
-  async function enterWorkspace(account, permissions) {
+  async function enterWorkspace(account, permissions, subscription = null) {
     const orders = []
     const page = await browser.newPage()
     page.on('pageerror', error => errors.push(error.message))
@@ -52,7 +52,7 @@ async function setupBilling(t) {
       } })
       if (path === '/billing/statement') return route.fulfill({ json: { orders, ledger: [] } })
       if (path === '/billing/entitlements') return route.fulfill({ json: {
-        legacy_unmetered: false, subscription: null, resources: [],
+        legacy_unmetered: false, subscription, resources: [],
       } })
       if (path === '/billing/orders' && req.method() === 'POST') {
         const payload = req.postDataJSON()
@@ -97,7 +97,9 @@ async function setupBilling(t) {
 
 test('workspace navigation, page titles and assistant settings use the same labels', async t => {
   const { enterWorkspace, errors } = await setupBilling(t)
-  const page = await enterWorkspace('workspace-owner', [])
+  const page = await enterWorkspace('workspace-owner', [], {
+    plan_name: '标准版', status: 'granted', current_period_end: new Date(Date.now() + 86400000).toISOString(),
+  })
   const nav = page.getByRole('navigation')
   for (const group of ['工作空间', '模型设置', '开发者中心']) {
     await nav.getByText(group, { exact: true }).waitFor()
