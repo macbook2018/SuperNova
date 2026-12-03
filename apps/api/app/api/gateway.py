@@ -36,7 +36,11 @@ from app.audio.silk import (
     decode_silk_to_wav,
 )
 from app.billing.credentials import resolve_platform_api_key
-from app.billing.entitlements import check_gateway_entitlements
+from app.billing.entitlements import (
+    check_gateway_entitlements,
+    check_trial_rounds,
+    require_current_subscription,
+)
 from app.billing.metering import (
     estimate_input_token_upper_bound,
     finalize_gateway_request,
@@ -731,7 +735,6 @@ def list_models(
     personas = db.scalars(statement.order_by(Persona.created_at.desc())).all()
 
     data = []
-    settings = get_settings()
     for persona in personas:
         try:
             resolved = _resolve_persona(db, principal, persona.slug)
@@ -740,7 +743,6 @@ def list_models(
                 tenant_id=principal.tenant.id,
                 model_source=resolved.model_source,
                 max_output_tokens=0,
-                require_active_subscription=settings.billing_subscription_enforcement_enabled,
             )
         except HTTPException:
             continue
@@ -767,6 +769,7 @@ def create_audio_transcription(
     model: Annotated[str | None, Form(max_length=120)] = None,
     idempotency_key_header: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
+    require_current_subscription(db, principal.tenant.id)
     channel = principal.channel
     if channel is not None:
         enforce_direct_account(channel)
@@ -856,6 +859,7 @@ def _transcribe_audio(
             status_code=existing.replay_status or 200,
         )
 
+    check_trial_rounds(db, principal.tenant.id)
     upstream_api_key = resolve_platform_api_key(credential_ref)
     _validate_provider_target(base_url)
     endpoint = _audio_transcriptions_url(base_url)
@@ -889,7 +893,7 @@ def _transcribe_audio(
         output_token_reservation=0,
         price_version_id=None,
         reserve_platform_tokens=False,
-        require_active_subscription=settings.billing_subscription_enforcement_enabled,
+        chat_request=False,
     )
     if reservation.replay_response is not None:
         return JSONResponse(
@@ -1021,6 +1025,7 @@ def create_chat_completion(
     db: DatabaseSession,
     idempotency_key_header: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
+    require_current_subscription(db, principal.tenant.id)
     request_id = _request_id(request)
     channel = principal.channel
     raw_key = _validated_event_key(idempotency_key_header, request_id if channel is None else None)
@@ -1153,6 +1158,7 @@ def run_channel_chat(
     channel: ChannelAccount,
 ):
     """Chat for a verified official account. The outbox owns delivery and counters."""
+    require_current_subscription(db, principal.tenant.id)
     if channel.platform != "wecom_kf" or channel.mode != "official":
         raise channel_error("channel_wrong_route", "此账号未选择微信客服官方接入")
     if not channel.enabled or not channel.private_enabled:
@@ -1177,7 +1183,6 @@ def _gateway_chat(
     request_id: str,
     idempotency_key: str,
 ):
-    settings = get_settings()
     resolved = _resolve_persona(db, principal, payload.model)
     persona = resolved.persona
     base_payload = _upstream_payload(payload, resolved)
@@ -1217,6 +1222,7 @@ def _gateway_chat(
             status_code=existing.replay_status or 200,
         )
 
+    check_trial_rounds(db, principal.tenant.id)
     rag_context = ""
     citations: list[dict] = []
     latest_user_message = next(
@@ -1292,7 +1298,6 @@ def _gateway_chat(
         ),
         output_token_reservation=upstream_payload["max_tokens"],
         price_version_id=resolved.price_version_id,
-        require_active_subscription=settings.billing_subscription_enforcement_enabled,
     )
     if reservation.replay_response is not None:
         return JSONResponse(

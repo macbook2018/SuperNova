@@ -135,6 +135,11 @@ def grant_membership(
     if policy and policy.currency != plan.currency:
         raise HTTPException(409, detail="套餐币种与工作空间结算币种不一致")
     last = latest_subscription_term(db, tenant.id, now)
+    if plan.admin_only and (last or expires):
+        raise HTTPException(409, detail="试用有效期为 24 小时，仅限未开通套餐的工作空间")
+    if last and db.get(BillingPlan, last.plan_id).admin_only:
+        last.status = "expired"
+        last = None
     start = _utc(last.current_period_end) if last else now
     end = expires or subscription_period_end(start, plan.billing_interval)
     if end <= start:
@@ -144,7 +149,7 @@ def grant_membership(
         id=grant_id,
         tenant_id=tenant.id,
         plan_id=plan.id,
-        status="granted",
+        status="trialing" if plan.admin_only else "granted",
         current_period_start=start,
         current_period_end=end,
     )
@@ -152,7 +157,7 @@ def grant_membership(
     if policy is None:
         db.add(
             TenantBillingPolicy(
-                tenant_id=tenant.id, currency=plan.currency, legacy_byok_compatible=True
+                tenant_id=tenant.id, currency=plan.currency, legacy_byok_compatible=False
             )
         )
     record_platform_audit(

@@ -409,6 +409,7 @@ async function loadBilling(showError = false) {
 const pointQuota = computed(() =>
   billingEntitlements.value?.resources.find(item => item.resource_code === 'ai_points'),
 )
+const roundQuota = computed(() => billingEntitlements.value?.resources.find(item => item.resource_code === 'chat_rounds'))
 const apiRequestQuota = computed(() =>
   billingEntitlements.value?.resources.find(item => item.resource_code === 'api_requests') ?? null,
 )
@@ -559,6 +560,11 @@ function newPersonaSlug(): string {
   return `persona-${crypto.randomUUID().slice(0, 8)}`
 }
 function editPersona(persona?: PersonaView) {
+  if (!persona && billingEntitlements.value && (!billingEntitlements.value.subscription ||
+      Date.parse(billingEntitlements.value.subscription.current_period_end) <= Date.now())) {
+    notify('请先开通有效套餐，再创建助手。')
+    return
+  }
   editingId.value = persona?.id ?? null
   personaForm.value = persona
     ? {
@@ -1102,7 +1108,7 @@ async function revokeKey(key: ApiKey) {
     <section class="stats">
      <article><div><span class="ico blue"><Bot :size="18"/></span>我的助手<button @click="go('personas')"><MoreHorizontal :size="17"/></button></div><strong>{{personas.length}}<small>个</small></strong><footer><b>{{personas.filter(p=>p.enabled).length}} 个已启用</b><span>共创建</span></footer></article>
      <article><div><span class="ico purple"><Zap :size="18"/></span>本月 Token 消耗<button @click="go('usage')"><MoreHorizontal :size="17"/></button></div><strong>—</strong><footer><span>Phase 4 接入真实计量</span></footer></article>
-     <article><div><span class="ico green"><Wallet :size="18"/></span>{{pointQuota?'本月剩余 AI 点数':'剩余请求额度'}}<button @click="go('billing')"><MoreHorizontal :size="17"/></button></div><strong>{{billingEntitlements?.legacy_unmetered?'不限':(pointQuota ?? apiRequestQuota)?.remaining_units.toLocaleString() ?? '—'}}</strong><footer><span>{{billingEntitlements?.subscription?.plan_name ?? (billingEntitlements?.legacy_unmetered?'自定义模型兼容模式':'未开通订阅')}}</span><a @click="go('billing')">查看套餐 →</a></footer></article>
+     <article><div><span class="ico green"><Wallet :size="18"/></span>{{roundQuota?'剩余试用对话轮数':pointQuota?'本月剩余 AI 点数':'剩余请求额度'}}<button @click="go('billing')"><MoreHorizontal :size="17"/></button></div><strong>{{(roundQuota ?? pointQuota ?? apiRequestQuota)?.remaining_units.toLocaleString() ?? '—'}}</strong><footer><span>{{billingEntitlements?.subscription?.plan_name ?? '未开通订阅'}}</span><a @click="go('billing')">查看套餐 →</a></footer></article>
      <article><div><span class="ico amber"><Database :size="18"/></span>知识库文档<button @click="go('knowledge')"><MoreHorizontal :size="17"/></button></div><strong>{{totalDocs}}<small>份</small></strong><footer><span>{{kbs.length}} 个知识库</span><a @click="go('knowledge')">管理知识库 →</a></footer></article>
     </section>
     <section class="dashboard"><article class="panel chart-panel"><div class="panel-title"><div><b>本月 Token 用量</b><small>根据模型供应商返回的实际 usage 字段统计。</small></div><label class="running">真实计量</label></div><div class="usage-mini-grid"><div><small>输入 Token</small><b>{{usageSummary?.current_month.prompt_tokens.toLocaleString() ?? '—'}}</b></div><div><small>输出 Token</small><b>{{usageSummary?.current_month.completion_tokens.toLocaleString() ?? '—'}}</b></div><div><small>总 Token</small><b>{{usageSummary?.current_month.total_tokens.toLocaleString() ?? '—'}}</b></div></div><small class="usage-footnote">{{usageSummary?.current_month.unmetered_requests ?? 0}} 次请求暂未获得供应商 usage 统计，不计入 Token 总量。</small></article>
@@ -1257,9 +1263,9 @@ async function revokeKey(key: ApiKey) {
     <BillingOrders v-else-if="billingView==='orders' && currentTenant" :key="currentTenant.id" :tenant="currentTenant" :initial-plan="checkoutPlan" @selected="checkoutPlan = null" :plans="billingPlans" :entitlements="billingEntitlements" @changed="loadBilling(true)" />
     <template v-else>
     <section class="metric-strip">
-     <div><small>当前套餐</small><b class="small-metric">{{billingEntitlements?.subscription?.plan_name ?? (billingEntitlements?.legacy_unmetered?'自定义模型兼容模式':'未开通')}}</b></div>
-     <div><small>订阅状态</small><b class="small-metric">{{billingEntitlements?.subscription?.status==='sandbox'?'测试订阅':['active','wechat_paid','alipay_paid','granted'].includes(billingEntitlements?.subscription?.status ?? '')?'有效':billingEntitlements?.subscription?.status==='trialing'?'试用':billingEntitlements?.legacy_unmetered?'兼容模式':'未订阅'}}</b></div>
-     <div><small>{{pointQuota?'本月剩余 AI 点数':'API 请求剩余'}}</small><b>{{billingEntitlements?.legacy_unmetered?'不限':(pointQuota ?? apiRequestQuota)?.remaining_units.toLocaleString() ?? '—'}}</b></div>
+     <div><small>当前套餐</small><b class="small-metric">{{billingEntitlements?.subscription?.plan_name ?? '未开通'}}</b></div>
+     <div><small>订阅状态</small><b class="small-metric">{{billingEntitlements?.subscription?.status==='sandbox'?'测试订阅':['active','wechat_paid','alipay_paid','granted'].includes(billingEntitlements?.subscription?.status ?? '')?'有效':billingEntitlements?.subscription?.status==='trialing'?'试用':'未订阅'}}</b></div>
+     <div><small>{{roundQuota?'剩余试用对话轮数':pointQuota?'本月剩余 AI 点数':'API 请求剩余'}}</small><b>{{(roundQuota ?? pointQuota ?? apiRequestQuota)?.remaining_units.toLocaleString() ?? '—'}}</b></div>
      <div><small>可用平台模型</small><b>{{platformModels.length}}</b></div>
     </section>
     <section class="panel">
@@ -1267,9 +1273,8 @@ async function revokeKey(key: ApiKey) {
      <div v-if="billingEntitlements?.subscription" class="usage-mini-grid">
       <div><small>套餐名称</small><b>{{billingEntitlements.subscription.plan_name}}</b></div>
       <div><small>订阅开始</small><b>{{new Date(billingEntitlements.subscription.current_period_start).toLocaleDateString()}}</b></div>
-      <div><small>订阅结束</small><b>{{new Date(billingEntitlements.subscription.current_period_end).toLocaleDateString()}}</b></div>
+      <div><small>订阅结束</small><b>{{new Date(billingEntitlements.subscription.current_period_end).toLocaleString()}}</b></div>
      </div>
-     <div v-else-if="billingEntitlements?.legacy_unmetered" class="info"><ShieldCheck :size="17"/><div><b>自定义模型兼容模式</b><small>此工作空间可继续使用自己的模型服务。使用平台模型需要有效订阅。</small></div></div>
      <div v-else class="empty"><Wallet :size="28"/><b>当前工作空间尚未开通订阅</b><small>可在「交易与账单」中创建套餐订单。</small></div>
     </section>
     <section class="panel">

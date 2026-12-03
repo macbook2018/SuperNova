@@ -27,7 +27,6 @@ from app.models.billing import (
     BillingLedgerPosting,
     BillingLedgerTransaction,
     BillingPlan,
-    BillingPlanEntitlement,
     BillingRatedItem,
     BillingReconciliationRun,
     BillingReservation,
@@ -213,7 +212,7 @@ def reserve_gateway_request(
     output_token_reservation: int,
     price_version_id: UUID | None,
     reserve_platform_tokens: bool = True,
-    require_active_subscription: bool = True,
+    chat_request: bool = True,
 ) -> ReservationDecision:
     """Atomically reserve request/token quotas and claim an idempotency key.
 
@@ -226,8 +225,6 @@ def reserve_gateway_request(
     )
     if tenant is None:
         raise HTTPException(status_code=404, detail="工作空间不存在")
-    now = datetime.now(UTC)
-
     existing = db.scalar(
         select(BillingReservation)
         .where(
@@ -245,9 +242,9 @@ def reserve_gateway_request(
         .with_for_update()
         .execution_options(populate_existing=True)
     )
+    now = datetime.now(UTC)
     current = _current_subscription_for_update(db, tenant_id, now)
-    legacy_byok = (policy is None or policy.legacy_byok_compatible) and model_source == "byok"
-    if current is None and require_active_subscription and not legacy_byok:
+    if current is None:
         raise HTTPException(
             status_code=403,
             detail={
@@ -256,20 +253,16 @@ def reserve_gateway_request(
             },
         )
 
-    subscription = None
-    plan = None
-    entitlements: dict[str, BillingPlanEntitlement] = {}
-    if current is not None:
-        subscription, plan = current
-        if plan.status != "active":
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "code": "subscription_plan_unavailable",
-                    "message": "当前订阅套餐不可用，请联系平台管理员",
-                },
-            )
-        entitlements = _entitlement_map(db, plan.id)
+    subscription, plan = current
+    if plan.status != "active":
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "subscription_plan_unavailable",
+                "message": "当前订阅套餐不可用，请联系平台管理员",
+            },
+        )
+    entitlements = _entitlement_map(db, plan.id)
 
     requested: dict[str, int] = {"api_requests": 1}
     if model_source == "platform":
@@ -288,48 +281,56 @@ def reserve_gateway_request(
         if model_source == "platform" and reserve_platform_tokens:
             requested["ai_points"] = ai_points(input_token_reservation, output_token_reservation)
 
+    if "chat_rounds" in entitlements:
+        requested = {"chat_rounds": 1} if chat_request else {}
+
     _, price = _currency_and_price(
         db,
         policy=policy,
         price_version_id=price_version_id,
     )
     overage_resources = {}
-    if subscription is not None and plan is not None:
-        start, end = allowance_window(subscription, monthly_points, now)
-        for resource_code, units in requested.items():
-            entitlement = entitlements.get(resource_code)
-            if entitlement is None:
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "code": "entitlement_not_configured",
-                        "message": f"当前套餐未配置所需资源权益：{resource_code}",
-                    },
-                )
-            used = _period_usage(
-                db,
-                tenant_id,
-                start,
-                end,
-                resource_code,
-                sandbox_term=(
-                    subscription.id if monthly_points or subscription.status == "sandbox" else None
-                ),
+    start, end = allowance_window(subscription, monthly_points, now)
+    for resource_code, units in requested.items():
+        entitlement = entitlements.get(resource_code)
+        if entitlement is None:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "entitlement_not_configured",
+                    "message": f"当前套餐未配置所需资源权益：{resource_code}",
+                },
             )
-            held = _held_units(
-                db,
-                tenant_id=tenant_id,
-                subscription_id=subscription.id,
-                period_start=start,
-                period_end=end,
-                resource_code=resource_code,
+        used = _period_usage(
+            db,
+            tenant_id,
+            start,
+            end,
+            resource_code,
+            sandbox_term=(
+                subscription.id if monthly_points or resource_code == "chat_rounds"
+                or subscription.status == "sandbox" else None
+            ),
+        )
+        held = _held_units(
+            db,
+            tenant_id=tenant_id,
+            subscription_id=subscription.id,
+            period_start=start,
+            period_end=end,
+            resource_code=resource_code,
+        )
+        limit = _effective_limit(entitlement)
+        if used + held + units > limit:
+            if resource_code == "chat_rounds":
+                raise HTTPException(429, {
+                    "code": "quota_exceeded",
+                    "message": "30 轮试用额度已用完或正在使用，请开通付费套餐。",
+                })
+            overage_resources[resource_code] = reserve_resource(
+                policy=policy, subscription=subscription, entitlement=entitlement,
+                price=price, used=used, held=held, units=units,
             )
-            limit = _effective_limit(entitlement)
-            if used + held + units > limit:
-                overage_resources[resource_code] = reserve_resource(
-                    policy=policy, subscription=subscription, entitlement=entitlement,
-                    price=price, used=used, held=held, units=units,
-                )
 
     reservation = BillingReservation(
         id=uuid4(),
@@ -337,11 +338,11 @@ def reserve_gateway_request(
         event_key=idempotency_key,
         request_hash=request_hash,
         model_source=model_source,
-        subscription_id=subscription.id if subscription else None,
-        plan_id=plan.id if plan else None,
+        subscription_id=subscription.id,
+        plan_id=plan.id,
         price_version_id=price.id if price else None,
-        period_start=start if subscription else None,
-        period_end=end if subscription else None,
+        period_start=start,
+        period_end=end,
         max_amount_minor=_estimate_max_amount_minor(
             price,
             input_token_reservation,
@@ -364,7 +365,6 @@ def reserve_gateway_request(
                 state="held",
             )
             for resource_code, units in requested.items()
-            if subscription is not None
         ]
     )
     try:
@@ -674,7 +674,7 @@ def finalize_gateway_request(
             ]:
                 reserved_item = item_by_code.get(resource_code)
                 reserved_units = reserved_item.reserved_units if reserved_item else 0
-                if "ai_points" in item_by_code:
+                if "ai_points" in item_by_code or "chat_rounds" in item_by_code:
                     reserved_units = quantity  # Raw tokens are observed separately from points.
                 included = min(quantity, reserved_units)
                 overage = max(0, quantity - included)
@@ -739,6 +739,11 @@ def finalize_gateway_request(
 
     unknown_items = []
     for resource_code, item in item_by_code.items():
+        if resource_code == "chat_rounds":
+            item.consumed_units = int(usage_record.status in {"succeeded", "cancelled"}
+                                      and not was_released)
+            item.state = "settled" if item.consumed_units else "released"
+            continue
         if resource_code == "api_requests":
             item.consumed_units = min(1, item.reserved_units)
             item.state = "settled"

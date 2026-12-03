@@ -135,6 +135,21 @@ def run_smoke(client, parser_version):
         },
     )
     client.headers["Authorization"] = f"Bearer {tokens['access_token']}"
+    # The disposable Compose database contains the published paid plans after migrations.
+    from datetime import UTC, datetime, timedelta
+    from uuid import UUID
+
+    from app.db.session import SessionLocal
+    from app.models.billing import BillingPlan, TenantSubscription
+    from sqlalchemy import select
+
+    with SessionLocal() as db:
+        plan = db.scalars(select(BillingPlan).where(BillingPlan.code == "ai-standard-month")).one()
+        now = datetime.now(UTC)
+        db.add(TenantSubscription(tenant_id=UUID(tokens["tenant"]["id"]), plan_id=plan.id,
+                                  status="granted", current_period_start=now,
+                                  current_period_end=now + timedelta(days=1)))
+        db.commit()
     provider = request(
         client,
         "POST",

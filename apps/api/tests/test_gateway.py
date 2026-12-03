@@ -761,16 +761,6 @@ def test_platform_model_routes_without_tenant_provider_and_records_source(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     owner = register(client)
-    monkeypatch.setattr(
-        gateway,
-        "get_settings",
-        lambda: Settings(billing_subscription_enforcement_enabled=False),
-    )
-    with app.state.test_session_factory() as seed_db:
-        seed_db.query(TenantSubscription).filter(
-            TenantSubscription.tenant_id == UUID(owner["tenant"]["id"])
-        ).delete()
-        seed_db.commit()
     monkeypatch.setattr(gateway, "resolve_platform_api_key", lambda _ref: "sk-platform-secret-123")
     model_id = uuid4()
     now = datetime.now(UTC)
@@ -1024,7 +1014,7 @@ def test_new_tenant_requires_subscription_for_byok_calls(
     assert FakeClient.calls == []
 
 
-def test_pre_subscription_mode_allows_byok_calls_without_subscription(
+def test_old_rollout_setting_cannot_bypass_subscription(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1069,22 +1059,12 @@ def test_pre_subscription_mode_allows_byok_calls_without_subscription(
         },
     )
 
-    assert response.status_code == 200, response.text
-    assert response.json()["choices"][0]["message"]["content"] == "BYOK pre-subscription ok"
-    assert len(FakeClient.calls) == 1
-
-    with app.state.test_session_factory() as seed_db:
-        reservation = seed_db.scalar(
-            select(BillingReservation).where(
-                BillingReservation.tenant_id == UUID(owner["tenant"]["id"])
-            )
-        )
-        assert reservation is not None
-        assert reservation.subscription_id is None
-        assert reservation.plan_id is None
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "subscription_required"
+    assert not FakeClient.calls
 
 
-def test_v1_models_lists_personas_before_subscription_rollout(
+def test_v1_models_hides_personas_without_subscription(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1110,9 +1090,9 @@ def test_v1_models_lists_personas_before_subscription_rollout(
     )
 
     assert response.status_code == 200, response.text
-    assert persona["slug"] in [item["id"] for item in response.json()["data"]]
+    assert persona["slug"] not in [item["id"] for item in response.json()["data"]]
 
-def test_historical_tenant_without_billing_policy_keeps_byok_compatibility(
+def test_historical_tenant_without_policy_requires_membership(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1156,8 +1136,9 @@ def test_historical_tenant_without_billing_policy_keeps_byok_compatibility(
             "messages": [{"role": "user", "content": "hello"}],
         },
     )
-    assert response.status_code == 200, response.text
-    assert response.json()["choices"][0]["message"]["content"] == "legacy ok"
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "subscription_required"
+    assert not FakeClient.calls
 
 
 def test_idempotency_key_replays_success_without_second_provider_call(
@@ -2317,3 +2298,49 @@ def test_runtime_gateway_meters_two_bots_and_replays_after_rotation(
         historical = client.get("/usage/records", headers=jwt_headers(owner)).json()
         assert historical[0]["bot_instance_id"] == str(bot_id)
     assert len(retrievals) == len(FakeClient.calls) == 2
+
+
+def test_trial_round_limit_replay_and_expired_key(client, monkeypatch):
+    owner = register(client)
+    provider = create_provider(client, owner)
+    key = create_api_key(client, owner)
+    tenant = UUID(owner["tenant"]["id"])
+    with app.state.test_session_factory() as db:
+        term = db.scalar(select(TenantSubscription).where(TenantSubscription.tenant_id == tenant))
+        tier = db.get(BillingPlan, term.plan_id)
+        tier.admin_only, tier.billing_interval, term.status = True, "day", "trialing"
+        for code, cap in [("persona_slots", 1), ("chat_rounds", 30)]:
+            db.add(BillingPlanEntitlement(plan_id=tier.id, resource_code=code, unit="个",
+                                          included_units=cap, hard_limit_units=cap,
+                                          overage_rate_minor_per_unit=0))
+        db.commit()
+        term_id = term.id
+    persona = create_persona(client, owner, provider["id"])
+    other = {"slug": "two", "name": "助手二", "provider_id": provider["id"],
+             "system_prompt": "reply", "model_name": "test"}
+    assert client.post("/personas", headers=jwt_headers(owner), json=other).status_code == 409
+    FakeClient.calls = []
+    FakeClient.response = FakeResponse({"choices": [{"message": {"content": "ok"}}],
+                                        "usage": {"prompt_tokens": 2, "completion_tokens": 1}})
+    monkeypatch.setattr(gateway.httpx, "Client", FakeClient)
+    payload = {"model": persona["slug"], "messages": [{"role": "user", "content": "hello"}]}
+    def chat(event):
+        return client.post("/v1/chat/completions", json=payload,
+                           headers={"Authorization": f"Bearer {key}", "Idempotency-Key": event})
+    for turn in range(30):
+        result = chat(f"turn-{turn}")
+        assert result.status_code == 200, result.text
+    assert chat("turn-29").status_code == 200
+    assert chat("turn-30").status_code == 429
+    assert len(FakeClient.calls) == 30
+    resources = client.get("/billing/entitlements", headers=jwt_headers(owner)).json()["resources"]
+    assert next(r for r in resources if r["resource_code"] == "chat_rounds")["used_units"] == 30
+    with app.state.test_session_factory() as db:
+        term = db.get(TenantSubscription, term_id)
+        term.current_period_start = datetime.now(UTC) - timedelta(days=2)
+        term.current_period_end = datetime.now(UTC) - timedelta(days=1)
+        db.commit()
+    assert chat("turn-29").status_code == 403
+    assert chat("fresh").status_code == 403
+    assert client.post("/personas", headers=jwt_headers(owner), json=other).status_code == 403
+    assert len(FakeClient.calls) == 30

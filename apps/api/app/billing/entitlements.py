@@ -82,7 +82,7 @@ def _period_usage(
 ) -> int:
     if resource_code == "persona_slots":
         return db.scalar(select(func.count(Persona.id)).where(Persona.tenant_id == tenant_id))
-    if resource_code == "ai_points":
+    if resource_code in {"ai_points", "chat_rounds"}:
         return int(db.scalar(
             select(func.coalesce(func.sum(BillingReservationItem.consumed_units), 0))
             .join(
@@ -182,33 +182,50 @@ def _entitlement_map(db: Session, plan_id: UUID) -> dict[str, BillingPlanEntitle
     return {item.resource_code: item for item in rows}
 
 
+def require_current_subscription(db: Session, tenant_id: UUID):
+    current = get_current_subscription(db, tenant_id)
+    if current is None or current[1].status != "active":
+        raise HTTPException(403, {
+            "code": "subscription_required",
+            "message": "当前工作空间没有有效套餐，请开通套餐或联系管理员。",
+        })
+    return current
+
+
+def check_trial_rounds(db: Session, tenant_id: UUID) -> None:
+    term, plan = require_current_subscription(db, tenant_id)
+    if not plan.admin_only:
+        return
+    item = _entitlement_map(db, plan.id)["chat_rounds"]
+    start, end = term.current_period_start, term.current_period_end
+    used = _period_usage(db, tenant_id, start, end, "chat_rounds", sandbox_term=term.id)
+    held = _reserved_usage(db, tenant_id=tenant_id, subscription_id=term.id,
+                           period_start=start, period_end=end, resource_code="chat_rounds")
+    if used + held >= _effective_limit(item):
+        raise HTTPException(429, {"code": "quota_exceeded",
+                                  "message": "30 轮试用额度已用完或正在使用，请开通付费套餐。"})
+
+
 def check_persona_capacity(db: Session, tenant_id: UUID) -> None:
     _lock_tenant(db, tenant_id)
-    current = get_current_subscription(db, tenant_id)
-    if current:
-        slot = _entitlement_map(db, current[1].id).get("persona_slots")
-        if slot is not None:
-            used = db.scalar(select(func.count(Persona.id)).where(Persona.tenant_id == tenant_id))
-            if used >= slot.included_units:
-                raise HTTPException(409, {
-                    "code": "persona_limit_reached",
-                    "message": f"当前套餐最多可创建 {slot.included_units} 个助手",
-                })
+    _, plan = require_current_subscription(db, tenant_id)
+    slot = _entitlement_map(db, plan.id).get("persona_slots")
+    if slot is not None:
+        used = db.scalar(select(func.count(Persona.id)).where(Persona.tenant_id == tenant_id))
+        if used >= slot.included_units:
+            raise HTTPException(409, {
+                "code": "persona_limit_reached",
+                "message": f"当前套餐最多可创建 {slot.included_units} 个助手",
+            })
 
 
 def build_entitlement_snapshot(db: Session, tenant_id: UUID) -> BillingEntitlementsRead:
     policy = db.get(TenantBillingPolicy, tenant_id)
-    if policy is None:
-        return BillingEntitlementsRead(
-            legacy_unmetered=True,
-            subscription=None,
-            resources=[],
-        )
     now = datetime.now(UTC)
     current = get_current_subscription(db, tenant_id, now)
     if current is None:
         return BillingEntitlementsRead(
-            legacy_unmetered=policy.legacy_byok_compatible,
+            legacy_unmetered=False,
             subscription=None,
             resources=[],
         )
@@ -224,7 +241,9 @@ def build_entitlement_snapshot(db: Session, tenant_id: UUID) -> BillingEntitleme
             end,
             code,
             sandbox_term=(
-                subscription.id if subscription.status == "sandbox" or code == "ai_points" else None
+                subscription.id
+                if subscription.status == "sandbox" or code in {"ai_points", "chat_rounds"}
+                else None
             ),
         )
         reserved = _reserved_usage(
@@ -263,40 +282,10 @@ def check_gateway_entitlements(
     tenant_id: UUID,
     model_source: str,
     max_output_tokens: int,
-    require_active_subscription: bool = True,
 ) -> None:
     policy = db.get(TenantBillingPolicy, tenant_id)
-    if policy is None and model_source == "byok":
-        # Preserve the pre-Phase-5B BYOK compatibility path.
-        return
-
     now = datetime.now(UTC)
-    current = get_current_subscription(db, tenant_id, now)
-    if current is None and model_source == "byok" and policy and policy.legacy_byok_compatible:
-        return
-    if current is None and not require_active_subscription:
-        # Before Phase 5D, API access remains available without a commercial
-        # subscription. Once enabled, active subscriptions and plan entitlements
-        # are enforced for both platform and BYOK model sources.
-        return
-    if current is None:
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "code": "subscription_required",
-                "message": "当前工作空间没有有效订阅，请先开通或联系平台管理员分配套餐",
-            },
-        )
-    subscription, plan = current
-    if plan.status != "active":
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "code": "subscription_plan_unavailable",
-                "message": "当前订阅套餐不可用，请联系平台管理员",
-            },
-        )
-
+    subscription, plan = require_current_subscription(db, tenant_id)
     entitlements = _entitlement_map(db, plan.id)
     start, end = allowance_window(subscription, "ai_points" in entitlements, now)
     required = ["api_requests"]
@@ -306,6 +295,8 @@ def check_gateway_entitlements(
         )
     if "ai_points" in entitlements:
         required = ["ai_points"] if model_source == "platform" else []
+    if "chat_rounds" in entitlements:
+        required = ["chat_rounds"]
     for code in required:
         item = entitlements.get(code)
         if item is None:
@@ -323,7 +314,9 @@ def check_gateway_entitlements(
             end,
             code,
             sandbox_term=(
-                subscription.id if subscription.status == "sandbox" or code == "ai_points" else None
+                subscription.id
+                if subscription.status == "sandbox" or code in {"ai_points", "chat_rounds"}
+                else None
             ),
         )
         limit = _effective_limit(item)

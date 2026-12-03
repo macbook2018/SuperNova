@@ -76,7 +76,7 @@ const confirmCancel = ref(false)
 const current = computed(() => props.entitlements?.subscription)
 const last = computed(() => policy.value?.last_subscription_term)
 const choices = computed<OrderKind[]>(() => {
-  if (!last.value) return ['topup', 'purchase']
+  if (!last.value || (last.value.status === 'trialing' && current.value?.plan_code === 'admin-trial-day')) return ['topup', 'purchase']
   return ['wechat_paid', 'alipay_paid', 'sandbox', 'granted'].includes(last.value.status) ? ['topup', 'renew', 'upgrade', 'downgrade'] : ['topup']
 })
 const eligiblePlans = computed(() => {

@@ -136,6 +136,7 @@ test('user management grants a plan to the selected workspace and displays its e
       items: [{...user, membership: {state: granted ? 'active' : 'none', expires_at: granted?.expires_at}}], total: 1,
     }}))
   }
+  await admin.route('**/test-api/admin/billing/plans', route => route.fulfill({json: plans}))
   await admin.route('**/test-api/admin/billing/users/member/membership', route => {
     const req = route.request()
     if (req.method() === 'GET') return route.fulfill({json: [

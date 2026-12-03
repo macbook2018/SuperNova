@@ -281,7 +281,7 @@ export interface BillingPlan {
   code: string
   revision: number
   name: string
-  billing_interval: 'month' | 'year'
+  billing_interval: 'month' | 'year' | 'day'
   effective_from: string
   effective_until: string | null
   currency_exponent: number

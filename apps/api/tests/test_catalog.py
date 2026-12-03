@@ -47,6 +47,13 @@ def register(client: TestClient, email: str = "owner@example.com") -> dict:
         },
     )
     assert response.status_code == 201
+    from membership_fixture import grant_test_membership
+
+    db_source = app.dependency_overrides[get_db]()
+    try:
+        grant_test_membership(next(db_source), response.json()["tenant"]["id"])
+    finally:
+        db_source.close()
     return response.json()
 
 
