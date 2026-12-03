@@ -15,6 +15,7 @@ test('billing managers publish plans and tenants see the effective catalog', asy
 
   const plans = []
   const errors = []
+  const topups = []
   const button = (page, name) => page.getByRole('button', { name, exact: true })
 
   async function enterWorkspace(account, permissions) {
@@ -46,7 +47,23 @@ test('billing managers publish plans and tenants see the effective catalog', asy
         overage_resource_codes: [], wechat_native_enabled: true, alipay_page_enabled: true,
       } })
       if (path === '/billing/statement') return route.fulfill({ json: { orders: [], ledger: [] } })
-      if (['/usage/summary', '/billing/entitlements'].includes(path)) {
+      if (path === '/billing/entitlements') return route.fulfill({ json: {
+        legacy_unmetered: false, subscription: null, resources: [],
+      } })
+      if (path === '/billing/orders' && req.method() === 'POST') {
+        const payload = req.postDataJSON()
+        topups.push(payload)
+        return route.fulfill({ status: 201, json: {
+          id: 'recharge-' + topups.length, provider: payload.channel, state: 'pending',
+        } })
+      }
+      if (path.endsWith('/alipay-page')) return route.fulfill({ json: {
+        checkout_url: 'https://openapi.alipay.com/gateway.do?test=topup',
+      } })
+      if (path.endsWith('/wechat-native')) return route.fulfill({ json: {
+        order_id: 'recharge-2', amount_minor: 1001, qr_image: 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"/>',
+      } })
+      if (path === '/usage/summary') {
         return route.fulfill({ contentType: 'application/json', body: 'null' })
       }
       return route.fulfill({ json: [] })
@@ -117,5 +134,23 @@ test('billing managers publish plans and tenants see the effective catalog', asy
   await button(shopper, '微信扫码支付').waitFor()
   await shopper.getByLabel('支付方式').selectOption('alipay_page')
   await button(shopper, '支付宝支付').waitFor()
+  await shopper.getByLabel('交易类型').selectOption('topup')
+  const amount = shopper.getByLabel('充值金额（CNY）')
+  await amount.fill('9.99')
+  await button(shopper, '支付宝支付').click()
+  assert.equal(await amount.evaluate(input => input.validity.rangeUnderflow), true)
+  assert.equal(topups.length, 0)
+  await amount.fill('10')
+  await button(shopper, '支付宝支付').click()
+  await shopper.getByRole('link', { name: '打开支付宝收银台' }).waitFor()
+  await button(shopper, '关闭').click()
+  await shopper.getByLabel('支付方式').selectOption('wechat_native')
+  await amount.fill('10.01')
+  await button(shopper, '微信扫码支付').click()
+  await shopper.getByRole('img', { name: '微信支付订单二维码' }).waitFor()
+  assert.deepEqual(topups, [
+    { kind: 'topup', amount_minor: 1000, channel: 'alipay_page' },
+    { kind: 'topup', amount_minor: 1001, channel: 'wechat_native' },
+  ])
   assert.deepEqual(errors, [])
 })
