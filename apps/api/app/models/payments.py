@@ -74,7 +74,9 @@ class PaymentRefund(Base):
         UniqueConstraint("order_id", "idempotency_key", name="uq_payment_refund_key"),
         Index("ix_payment_refunds_day", "refunded_at"),
         CheckConstraint("amount_minor > 0", name="ck_payment_refund_amount"),
-        CheckConstraint("state IN ('pending','failed','refunded')", name="ck_payment_refund_state"),
+        CheckConstraint("state IN ('requested','rejected','pending','failed','refunded')",
+                        name="ck_payment_refund_state"),
+        Index("ix_payment_refunds_next_check", "state", "next_check_at"),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
@@ -82,6 +84,14 @@ class PaymentRefund(Base):
     idempotency_key: Mapped[str] = mapped_column(String(128))
     amount_minor: Mapped[int] = mapped_column(BigInteger)
     state: Mapped[str] = mapped_column(String(16), default="pending")
+    origin: Mapped[str] = mapped_column(String(12), default="customer", server_default="customer")
+    reason: Mapped[str | None] = mapped_column(String(300))
+    review_note: Mapped[str | None] = mapped_column(String(300))
+    reviewed_by_user_id: Mapped[UUID | None] = mapped_column(ForeignKey("users.id"))
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    channel_message: Mapped[str | None] = mapped_column(String(300))
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    next_check_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     provider_reference: Mapped[str | None] = mapped_column(String(128), unique=True)
     refund_tx_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("billing_ledger_transactions.id"), unique=True

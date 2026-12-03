@@ -71,10 +71,26 @@ export interface PaymentOrder {
 }
 export interface Refund {
   id: string
+  origin: 'customer' | 'platform'
   state: string
   amount_minor: number
   provider_reference: string | null
   refund_tx_id: string | null
+  reason: string | null
+  review_note: string | null
+  channel_message: string | null
+  created_at: string
+  reviewed_at: string | null
+}
+
+export const refundLabels: Record<string, string> = {
+  requested: '待审核', rejected: '已拒绝', pending: '退款处理中', failed: '退款失败', refunded: '已退款',
+}
+
+export function refundableMinor(order: {amount_minor: number; refunded_minor: number; refunds: Refund[]}) {
+  const reserved = order.refunds.reduce((sum, refund) =>
+    sum + (['requested', 'pending'].includes(refund.state) ? refund.amount_minor : 0), 0)
+  return Math.max(0, order.amount_minor - order.refunded_minor - reserved)
 }
 export interface Invoice {
   id: string

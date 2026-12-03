@@ -12,6 +12,7 @@ from app.billing.finance import (
 )
 from app.billing.payment_provider import simulate_event
 from app.billing.payments import accept_callback, create_order, request_refund
+from app.billing.refund_workflow import review
 from app.core.config import get_settings
 from app.db.base import Base
 from app.models.billing import BillingLedgerPosting, BillingLedgerTransaction, TenantBillingPolicy
@@ -101,6 +102,8 @@ def test_refund_on_next_utc_day_keeps_original_receipt_and_invoice_snapshot(work
     assert denied.value.status_code == 404
 
     refund = request_refund(db, tenant_id, order.id, amount_minor=125, idempotency_key="partial")
+    review(db, order, refund, "approve", actor)
+    db.flush()
     refunded = paid + timedelta(minutes=1)
     accept_callback(
         db, *simulate_event(db, order, kind="refund.succeeded", refund=refund, occurred_at=refunded)

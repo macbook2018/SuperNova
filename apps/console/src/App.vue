@@ -80,12 +80,12 @@ const titles: Record<Page, string> = {
   api: 'API 接口',
   billing: '套餐与账单',
   planAdmin: '套餐管理',
-  platformUsers: '用户记录',
-  platformOrders: '订单记录',
+  platformUsers: '用户管理',
+  platformOrders: '订单管理',
   usage: '用量与账单',
   settings: '账户设置',
-  platformAdmin: '平台模型管理',
-  platformAccess: '平台权限管理',
+  platformAdmin: '模型管理',
+  platformAccess: '权限管理',
 }
 const descriptions: Record<Page, string> = {
   overview: '查看工作空间中的人格、模型供应商和资源状态。',
@@ -99,8 +99,8 @@ const descriptions: Record<Page, string> = {
   api: '使用一个用户级 API Key，通过 OpenAI 兼容接口调用多个独立人格。',
   billing: '管理订阅、余额和发票，核对订单与用量。',
   planAdmin: '发布套餐价格和每个订阅周期的资源额度。',
-  platformUsers: '查看注册账户、注册时间和账户状态。',
-  platformOrders: '查看各工作空间的套餐和充值订单。',
+  platformUsers: '查看注册账户、会员状态和到期时间。',
+  platformOrders: '查看套餐和充值订单，处理退款申请。',
   usage: '查看真实模型调用次数、输入输出 Token、响应时间和未计量请求。',
   settings: '查看账户资料与安全设置。',
   platformAdmin: '管理平台统一对话模型、Embedding 模型、供应商凭据引用和模型价格。',
@@ -133,11 +133,11 @@ const nav = [
   {
     label: '平台管理',
     items: [
-      { key: 'platformAdmin' as Page, label: '平台模型管理', icon: Settings2 },
+      { key: 'platformAdmin' as Page, label: '模型管理', icon: Settings2 },
       { key: 'planAdmin' as Page, label: '套餐管理', icon: Wallet },
-      { key: 'platformUsers' as Page, label: '用户记录', icon: Users },
-      { key: 'platformOrders' as Page, label: '订单记录', icon: FileText },
-      { key: 'platformAccess' as Page, label: '平台权限管理', icon: ShieldCheck },
+      { key: 'platformUsers' as Page, label: '用户管理', icon: Users },
+      { key: 'platformOrders' as Page, label: '订单管理', icon: FileText },
+      { key: 'platformAccess' as Page, label: '权限管理', icon: ShieldCheck },
     ],
   },
 ]
@@ -1123,7 +1123,7 @@ async function revokeKey(key: ApiKey) {
      </article>
     </section>
     <section v-else class="panel empty"><Server :size="30"/><b>还没有配置自己的模型供应商</b><small>添加 DeepSeek、OpenAI、通义千问或任意 OpenAI 兼容服务。此处配置仅供 BYOK 使用，不会加入平台模型池。</small><button class="btn primary" @click="editProvider()"><Plus :size="15"/>添加第一个供应商</button></section>
-    <div class="info"><ShieldCheck :size="17"/><div><b>BYOK 凭据安全</b><small>此处 API Key 使用 Fernet 加密后存入当前工作空间。平台统一模型由平台管理员在「平台模型管理」中单独配置，两类密钥互不共享。</small></div></div>
+    <div class="info"><ShieldCheck :size="17"/><div><b>BYOK 凭据安全</b><small>此处 API Key 使用 Fernet 加密后存入当前工作空间。平台统一模型由平台管理员在「模型管理」中单独配置，两类密钥互不共享。</small></div></div>
    </template>
 
    <template v-else-if="page==='planAdmin' && platformBillingManage">

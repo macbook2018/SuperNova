@@ -155,23 +155,30 @@ def create_order(
 
 def _require_refundable_funds(db: Session, order: PaymentOrder, amount_minor: int) -> None:
     if order.state not in {"paid", "partially_refunded"}:
-        raise HTTPException(status_code=409, detail="order_not_refundable")
+        raise HTTPException(409, detail={
+            "code": "order_not_refundable", "message": "此订单当前不可退款",
+        })
     pending = db.scalar(
         select(func.coalesce(func.sum(PaymentRefund.amount_minor), 0)).where(
             PaymentRefund.order_id == order.id,
-            PaymentRefund.state == "pending",
+            PaymentRefund.state.in_(("requested", "pending")),
         )
     )
     if amount_minor > order.amount_minor - order.refunded_minor - int(pending or 0):
-        raise HTTPException(status_code=409, detail="refund_exceeds_payment")
+        raise HTTPException(409, detail={
+            "code": "refund_exceeds_payment", "message": "申请超过订单剩余可退金额",
+        })
     if order.kind == "topup":
+        mode = "sandbox" if order.provider == "simulator" else "live"
         available = (
-            wallet_balance_minor(db, order.tenant_id, order.currency)
-            - pending_topup_refunds_minor(db, order.tenant_id, order.currency)
-            - commercial.held_wallet_minor(db, order.tenant_id, order.currency)
+            wallet_balance_minor(db, order.tenant_id, order.currency, mode)
+            - pending_topup_refunds_minor(db, order.tenant_id, order.currency, mode)
+            - commercial.held_wallet_minor(db, order.tenant_id, order.currency, mode)
         )
         if amount_minor > available:
-            raise HTTPException(status_code=409, detail="insufficient_wallet_balance")
+            raise HTTPException(409, detail={
+                "code": "insufficient_wallet_balance", "message": "剩余可用余额不足以退还该金额",
+            })
 
 
 def request_refund(
@@ -182,13 +189,12 @@ def request_refund(
     amount_minor: int,
     idempotency_key: str,
     actor_user_id: UUID | None = None,
+    reason: str = "",
+    origin: str = "customer",
 ) -> PaymentRefund:
     _validate_key(idempotency_key)
     _validate_amount(amount_minor)
     order = _locked_order(db, tenant_id, order_id)
-    provider = get_payment_provider(order.provider)
-    if order.merchant_id != provider.merchant_id or order.provider != provider.name:
-        raise HTTPException(status_code=409, detail="payment_merchant_mismatch")
     existing = db.scalar(
         select(PaymentRefund).where(
             PaymentRefund.order_id == order.id,
@@ -196,16 +202,18 @@ def request_refund(
         )
     )
     if existing:
-        if existing.amount_minor != amount_minor:
+        if (existing.amount_minor, existing.reason or "", existing.origin) != (
+            amount_minor, reason, origin
+        ):
             raise HTTPException(status_code=409, detail="idempotency_key_conflict")
         return existing
     _require_refundable_funds(db, order, amount_minor)
     refund = PaymentRefund(
-        order_id=order.id, amount_minor=amount_minor, idempotency_key=idempotency_key
+        order_id=order.id, amount_minor=amount_minor, idempotency_key=idempotency_key,
+        state="requested", origin=origin, reason=reason or None,
     )
     db.add(refund)
     db.flush()
-    provider.stage_instruction(db, order, refund)
     db.add(
         BillingAuditEvent(
             tenant_id=tenant_id,
@@ -259,6 +267,8 @@ def _apply_refund(
     refund: PaymentRefund,
     event: ProviderEvent,
 ) -> None:
+    if refund.state in {"requested", "rejected"}:
+        raise HTTPException(409, detail="退款申请尚未获得批准")
     if refund.provider_reference not in (None, event.provider_reference):
         raise HTTPException(status_code=409, detail="refund_reference_mismatch")
     refund.provider_reference = event.provider_reference
@@ -266,6 +276,8 @@ def _apply_refund(
         return
     if event.kind == "refund.failed":
         refund.state = "failed"
+        refund.next_check_at = None
+        refund.channel_message = "支付渠道已确认退款关闭"
         return
     if refund.state == "failed":
         # An earlier failure released this hold. Late success can settle only if
@@ -273,13 +285,15 @@ def _apply_refund(
         _require_refundable_funds(db, order, refund.amount_minor)
     if not order.payment_tx_id or order.refunded_minor + refund.amount_minor > order.amount_minor:
         raise HTTPException(status_code=409, detail="refund_exceeds_payment")
+    mode = "sandbox" if order.provider == "simulator" else "live"
     journal = post_transaction(
         db,
         tenant_id=order.tenant_id,
         currency=order.currency,
         kind="refund",
         reference_id=str(refund.id),
-        idempotency_key=f"sandbox:refund:{refund.id}",
+        idempotency_key=f"{mode}:refund:{refund.id}",
+        mode=mode,
         positive_account="clearing",
         negative_account="wallet" if order.kind == "topup" else "subscription",
         amount_minor=refund.amount_minor,
@@ -295,6 +309,8 @@ def _apply_refund(
     refund.refund_tx_id = journal.id
     refund.refunded_at = event.occurred_at
     refund.state = "refunded"
+    refund.channel_message = None
+    refund.next_check_at = None
     if order.kind != "topup":
         commercial.apply_subscription_refund(db, order, refund)
 

@@ -71,6 +71,13 @@ def _parse_time(value: str) -> datetime:
     return datetime.strptime(value, _TIME_FORMAT).replace(tzinfo=_BEIJING).astimezone(UTC)
 
 
+def _unique_object(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate Alipay response field")
+    return fields
+
+
 class AlipayPagePay:
     def __init__(
         self,
@@ -181,6 +188,31 @@ class AlipayPagePay:
                 "out_request_no": _wire_id(refund_id),
             },
         )
+
+    def verified_response(self, raw: bytes, method: str) -> dict:
+        if not 0 < len(raw) <= 131072:
+            raise ValueError("invalid Alipay response size")
+        message = raw.decode("utf-8").strip()
+        decoder = json.JSONDecoder(object_pairs_hook=_unique_object)
+        fields = decoder.decode(message)
+        node = method.replace(".", "_") + "_response"
+        if not isinstance(fields, dict) or not isinstance(fields.get(node), dict):
+            raise ValueError("missing Alipay response")
+        signature = base64.b64decode(fields["sign"], validate=True)
+        # Alipay signs the exact JSON value, including whitespace and escape sequences.
+        key_start = re.compile(r"\{\s*").match(message).end()
+        value_separator = re.compile(r"\s*:\s*")
+        next_member = re.compile(r"\s*,\s*")
+        for name in fields:
+            _, key_end = decoder.raw_decode(message, key_start)
+            start = value_separator.match(message, key_end).end()
+            _, end = decoder.raw_decode(message, start)
+            if name == node:
+                self._public.verify(signature, message[start:end].encode(), padding.PKCS1v15(),
+                                    hashes.SHA256())
+                return fields[node]
+            key_start = next_member.match(message, end).end()
+        raise ValueError("missing signed Alipay response")
 
     def verify_payment(
         self,

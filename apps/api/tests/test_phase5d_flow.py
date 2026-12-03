@@ -205,6 +205,10 @@ def test_simulator_receipt_chain(database, request, monkeypatch):
         key = f"refund-{amount}"
         refund = ok(refund_request(client, customer, order_id, key, amount))
         assert ok(refund_request(client, customer, order_id, key, amount))["id"] == refund["id"]
+        ok(client.post(
+            f"/admin/billing/orders/{order_id}/refunds/{refund['id']}",
+            headers=_headers(finance), json={"action": "approve"},
+        ))
         message = provider_event(
             sessions, order_id, "refund.succeeded", refund["id"],
             occurred_at=datetime.fromisoformat(payment["occurred_at"]),

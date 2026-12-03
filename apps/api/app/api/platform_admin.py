@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from itertools import groupby
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -7,6 +8,8 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 
 from app.api.deps import CurrentPrincipal, DatabaseSession, Principal
+from app.billing.commercial import current_subscription_statuses
+from app.models.billing import TenantSubscription
 from app.models.identity import Tenant, TenantMembership, User
 from app.models.platform_rbac import (
     PlatformAdminAuditLog,
@@ -308,6 +311,44 @@ def update_platform_tenant_status(
     }
 
 
+def _user_memberships(db, user_ids, now):
+    """Summarize access from active workspaces, including contiguous prepaid renewals."""
+    summaries = {}
+    ranks = {"expired": 0, "scheduled": 1, "trialing": 2, "active": 3}
+    terms = db.execute(
+        select(TenantMembership.user_id, TenantSubscription.tenant_id, TenantSubscription.status,
+               TenantSubscription.current_period_start, TenantSubscription.current_period_end)
+        .join(Tenant, Tenant.id == TenantMembership.tenant_id)
+        .join(TenantSubscription, TenantSubscription.tenant_id == Tenant.id)
+        .where(TenantMembership.user_id.in_(user_ids), TenantMembership.status == "active",
+               Tenant.status == "active",
+               TenantSubscription.status.in_((*current_subscription_statuses(), "expired")))
+        .order_by(TenantMembership.user_id, TenantSubscription.tenant_id,
+                  TenantSubscription.current_period_start)
+    )
+    for (user_id, _), workspace_terms in groupby(terms, lambda row: (row.user_id, row.tenant_id)):
+        state, end = "expired", None
+        for _, _, term_status, start, until in workspace_terms:
+            start = start if start.tzinfo else start.replace(tzinfo=UTC)
+            until = until if until.tzinfo else until.replace(tzinfo=UTC)
+            if term_status == "expired" or until <= now:
+                if state == "expired":
+                    end = max(end or until, until)
+            elif start <= now:
+                state = "trialing" if term_status == "trialing" and state != "active" else "active"
+                end = max(until, end) if end and end > now else until
+            elif state in ("active", "trialing", "scheduled") and start <= end:
+                end = max(end, until)
+            elif state == "expired":
+                state, end = "scheduled", until
+        previous = summaries.get(user_id)
+        if previous is None or (ranks[state], end) > (
+            ranks[previous["state"]], previous["expires_at"]
+        ):
+            summaries[user_id] = {"state": state, "expires_at": end}
+    return summaries
+
+
 @router.get("/admin/platform/users")
 def list_platform_users(
     principal: CurrentPrincipal,
@@ -346,6 +387,10 @@ def list_platform_users(
         if rows
         else {}
     )
+    show_membership = "platform.billing.read" in principal.platform_permissions
+    subscriptions = _user_memberships(db, [row.id for row in rows], datetime.now(UTC)) if (
+        rows and show_membership
+    ) else {}
     return {
         "items": [
             {
@@ -353,6 +398,8 @@ def list_platform_users(
                 "email": item.email,
                 "display_name": item.display_name,
                 "status": item.status,
+                "membership": subscriptions.get(item.id, {"state": "none", "expires_at": None})
+                if show_membership else None,
                 "created_at": item.created_at.isoformat(),
                 "tenant_count": (
                     membership_counts.get(item.id, 0)

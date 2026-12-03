@@ -135,9 +135,9 @@ test('billing managers publish plans and tenants see the effective catalog', asy
     }
   }
   const records = await enterWorkspace('records', ['platform.users.read', 'platform.billing.read', 'platform.billing.manage'])
-  await button(records, '用户记录').click()
+  await button(records, '用户管理').click()
   await records.getByRole('table').getByText('records@example.invalid', { exact: true }).waitFor()
-  await button(records, '订单记录').click()
+  await button(records, '订单管理').click()
   await records.getByText('暂无订单。', { exact: true }).waitFor()
   assert.equal(await button(records, '执行对账').count(), 0)
   await button(records, '日终对账').click()
@@ -145,8 +145,8 @@ test('billing managers publish plans and tenants see the effective catalog', asy
   await utcInput.fill('2099-12-31')
   assert.equal(await utcInput.evaluate(input => input.validity.rangeOverflow), true)
   const shopper = await enterWorkspace('checkout-owner', [])
-  assert.equal(await button(shopper, '订单记录').count(), 0)
-  assert.equal(await button(shopper, '用户记录').count(), 0)
+  assert.equal(await button(shopper, '订单管理').count(), 0)
+  assert.equal(await button(shopper, '用户管理').count(), 0)
   await button(shopper, '套餐与账单').click()
   await button(shopper, '选择套餐并支付').click()
   assert.equal(await shopper.getByLabel('套餐版本').inputValue(), plan.id)
@@ -216,5 +216,96 @@ test('an unpaid Alipay plan order can coexist with a new WeChat checkout', async
     { kind: 'purchase', plan_id: plan.id, channel: 'alipay_page' },
     { kind: 'purchase', plan_id: plan.id, channel: 'wechat_native' },
   ])
+  assert.deepEqual(errors, [])
+})
+
+test('customers see refund decisions and finance managers issue original-channel refunds', async t => {
+  const { enterWorkspace, errors } = await setupBilling(t)
+  const buyer = await enterWorkspace('refund-buyer', [])
+  const staff = await enterWorkspace('refund-staff', [
+    'platform.billing.read', 'platform.billing.manage', 'platform.users.read', 'platform.models.read',
+  ])
+  const reader = await enterWorkspace('refund-reader', ['platform.billing.read'])
+  const order = {
+    id: 'paid-order', kind: 'purchase', provider: 'alipay_page', state: 'paid', amount_minor: 8900,
+    refunded_minor: 0, refunds: [], currency: 'CNY', currency_exponent: 2, tenant_id: 'buyer-tenant',
+    created_at: '2026-12-03T09:00:00Z', plan_name: '标准版', billing_interval: 'month',
+  }
+  const events = []
+  await buyer.route('**/test-api/billing/statement*', route => route.fulfill({json: {orders: [order], ledger: []}}))
+  await buyer.route('**/test-api/billing/orders/paid-order/refunds', route => {
+    const body = route.request().postDataJSON()
+    events.push(['request', body.amount_minor, body.reason])
+    const item = {...body, id: 'request-' + events.length, state: 'requested', origin: 'customer'}
+    order.refunds.unshift(item)
+    return route.fulfill({status: 201, json: item})
+  })
+  for (const p of [staff, reader]) {
+    await p.route(/\/test-api\/admin\/billing\/orders(?:\?|$)/, route => {
+      const filter = new URL(route.request().url()).searchParams.get('refund_state')
+      const items = !filter || order.refunds.some(r => r.state === filter) ? [order] : []
+      return route.fulfill({json: {items, total: items.length}})
+    })
+  }
+  await staff.route(/\/test-api\/admin\/billing\/orders\/paid-order\/refunds/, route => {
+    const body = route.request().postDataJSON()
+    const id = route.request().url().split('/').pop()
+    const item = order.refunds.find(r => r.id === id)
+    if (item) {
+      events.push([body.action, body.note])
+      item.state = body.action === 'reject' ? 'rejected' : 'pending'
+      item.review_note = body.note
+      return route.fulfill({json: item})
+    }
+    events.push(['direct', body.amount_minor])
+    const direct = {id: 'direct', amount_minor: body.amount_minor, state: 'pending', origin: 'platform'}
+    order.refunds.unshift(direct)
+    return route.fulfill({status: 201, json: direct})
+  })
+  for (const name of ['模型管理', '用户管理', '订单管理', '权限管理']) await button(staff, name).waitFor()
+  await staff.route('**/test-api/admin/platform/users?*', route => route.fulfill({json: {
+    items: [{id: 'u', email: 'member@example.com', display_name: '会员', status: 'active',
+      created_at: order.created_at, tenant_count: 1, membership: {state: 'active', expires_at: '2027-02-03T03:45:00Z'}}],
+    total: 1,
+  }}))
+  await button(staff, '用户管理').click()
+  const user = staff.getByRole('row').filter({hasText:'member@example.com'})
+  await user.getByText('会员有效', {exact:true}).waitFor()
+  assert.match(await user.innerText(), /2027.*2.*3.*11:45/)
+  await button(buyer, '套餐与账单').click()
+  await button(buyer, '交易与账单').click()
+  const apply = async (amount, reason) => {
+    await button(buyer, '申请退款').click()
+    await buyer.getByLabel('退款金额 · CNY').fill(amount)
+    await buyer.getByLabel('退款原因（选填）').fill(reason)
+    await buyer.getByRole('button', {name: /提交退款/}).click()
+    await buyer.getByRole('status').filter({hasText:/等待管理员审核/}).waitFor()
+  }
+  await apply('20', '金额有误')
+  await button(staff, '订单管理').click()
+  await staff.getByLabel('退款状态').selectOption('requested')
+  await button(staff, '查询').click()
+  await button(staff, '拒绝申请').click()
+  await staff.getByLabel('拒绝原因').fill('已与客户核对')
+  await button(staff, '确认拒绝').click()
+  await staff.getByRole('status').filter({hasText:'已拒绝'}).waitFor()
+  await button(buyer, '刷新状态').click()
+  await buyer.getByText(/^退款 · 已拒绝.*已与客户核对/).waitFor()
+  await apply('10', '重复购买')
+  await button(staff, '刷新').click()
+  await button(staff, '同意退款').click()
+  await button(staff, '确认原路退款').click()
+  await staff.getByRole('status').filter({hasText:'退款处理中'}).waitFor()
+  await staff.getByLabel('退款状态').selectOption('')
+  await button(staff, '查询').click()
+  await button(staff, '发起退款').click()
+  await staff.getByLabel('退款金额', {exact:true}).fill('5')
+  await button(staff, '确认原路退款').click()
+  await staff.getByRole('status').filter({hasText:'5.00'}).waitFor()
+  await button(reader, '订单管理').click()
+  await reader.getByText('paid-order', {exact:true}).waitFor()
+  assert.equal(await button(reader, '发起退款').count(), 0)
+  assert.deepEqual(events, [['request', 2000, '金额有误'], ['reject', '已与客户核对'],
+    ['request', 1000, '重复购买'], ['approve', ''], ['direct', 500]])
   assert.deepEqual(errors, [])
 })

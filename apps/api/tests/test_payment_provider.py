@@ -5,6 +5,7 @@ import pytest
 from app.billing.payment_journal import wallet_balance_minor
 from app.billing.payment_provider import simulate_event
 from app.billing.payments import accept_callback, create_order, query_order, request_refund
+from app.billing.refund_workflow import review
 from app.core.config import get_settings
 from app.models.billing import BillingLedgerTransaction
 from app.models.identity import Tenant
@@ -56,12 +57,16 @@ def test_provider_transfer_reference_cannot_credit_two_tenants(merchant):
 
 
 def test_late_refund_confirmation_respects_funds_reserved_by_new_request(merchant):
-    db, tenant, _ = merchant
+    db, tenant, actor = merchant
     order = create_order(db, tenant, kind="topup", idempotency_key="buy", amount_minor=10000)
     accept_callback(db, *simulate_event(db, order, kind="payment.succeeded"))
     first = request_refund(db, tenant, order.id, amount_minor=7000, idempotency_key="first")
+    review(db, order, first, "approve", actor)
+    db.flush()
     accept_callback(db, *simulate_event(db, order, kind="refund.failed", refund=first))
     second = request_refund(db, tenant, order.id, amount_minor=5000, idempotency_key="second")
+    review(db, order, second, "approve", actor)
+    db.flush()
     delayed = simulate_event(db, order, kind="refund.succeeded", refund=first)
     db.commit()
     with pytest.raises(HTTPException) as conflict:
