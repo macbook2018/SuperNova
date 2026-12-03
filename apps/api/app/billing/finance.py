@@ -84,6 +84,32 @@ def request_invoice(
     return _invoice_view(invoice, order)
 
 
+def refunds_for_orders(db: Session, order_ids):
+    refunds = defaultdict(list)
+    for refund in db.scalars(
+        select(PaymentRefund)
+        .where(PaymentRefund.order_id.in_(order_ids))
+        .order_by(PaymentRefund.created_at.desc(), PaymentRefund.id.desc())
+    ):
+        refunds[refund.order_id].append(
+            {
+                "id": refund.id,
+                "origin": refund.origin,
+                "reason": refund.reason,
+                "review_note": refund.review_note,
+                "reviewed_at": refund.reviewed_at,
+                "created_at": refund.created_at,
+                "channel_message": refund.channel_message,
+                "refund_tx_id": refund.refund_tx_id,
+                "provider_reference": refund.provider_reference,
+                "amount_minor": refund.amount_minor,
+                "state": refund.state,
+                "refunded_at": refund.refunded_at,
+            }
+        )
+    return refunds
+
+
 def tenant_statement(db: Session, tenant_id: UUID, *, limit: int = 50, offset: int = 0) -> dict:
     orders = db.scalars(
         select(PaymentOrder)
@@ -97,22 +123,7 @@ def tenant_statement(db: Session, tenant_id: UUID, *, limit: int = 50, offset: i
         row.order_id: row
         for row in db.scalars(select(InvoiceRequest).where(InvoiceRequest.order_id.in_(order_ids)))
     }
-    refunds = defaultdict(list)
-    for refund in db.scalars(
-        select(PaymentRefund)
-        .where(PaymentRefund.order_id.in_(order_ids))
-        .order_by(PaymentRefund.created_at, PaymentRefund.id)
-    ):
-        refunds[refund.order_id].append(
-            {
-                "id": refund.id,
-                "refund_tx_id": refund.refund_tx_id,
-                "provider_reference": refund.provider_reference,
-                "amount_minor": refund.amount_minor,
-                "state": refund.state,
-                "refunded_at": refund.refunded_at,
-            }
-        )
+    refunds = refunds_for_orders(db, order_ids)
     terms = {
         term.id: term
         for term in db.scalars(

@@ -260,6 +260,10 @@ class WeChatNative:
         _, txn = self._notification(raw_body, headers, "transaction")
         return UUID(_id(txn, "out_trade_no", 32))
 
+    def notification_refund_ids(self, raw_body, headers):
+        _, data = self._notification(raw_body, headers, "refund")
+        return UUID(_id(data, "out_trade_no", 32)), UUID(_id(data, "out_refund_no", 64))
+
     def _notification(
         self,
         raw_body: bytes,
@@ -334,11 +338,11 @@ class WeChatNative:
         transaction_id: str,
         currency: str = "CNY",
         provider_refund_id: str | None = None,
-    ) -> ProviderEvent:
+        allow_abnormal: bool = False,
+    ) -> ProviderEvent | None:
         envelope, refund = self._notification(raw_body, headers, "refund")
         state = refund.get("refund_status")
-        if state not in ("SUCCESS", "CLOSED"):
-            # An abnormal refund can still be completed manually. Keep its hold.
+        if state not in ("SUCCESS", "CLOSED") and not (allow_abnormal and state == "ABNORMAL"):
             raise ValueError("WeChat refund requires further reconciliation")
         _match(envelope, event_type=f"REFUND.{state}")
         _match(refund, mchid=self.mch_id, out_trade_no=order_id.hex, out_refund_no=refund_id.hex)
@@ -355,6 +359,8 @@ class WeChatNative:
         _match(reported, **amounts)
         if "appid" in refund:
             _match(refund, appid=self.app_id)
+        if state == "ABNORMAL":
+            return None
         succeeded = state == "SUCCESS"
         return ProviderEvent(
             event_id=_id(envelope, "id", 36),

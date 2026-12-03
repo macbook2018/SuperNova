@@ -46,6 +46,7 @@ interface PlatformUser {
   status: string
   created_at: string
   tenant_count: number | null
+  membership?: {state: string; expires_at: string | null} | null
 }
 interface PlatformUserDetail extends PlatformUser {
   tenants: Array<{
@@ -57,6 +58,10 @@ interface PlatformUserDetail extends PlatformUser {
     joined_at: string
   }>
 }
+const membershipLabels: Record<string, string> = {
+  active: '会员有效', trialing: '试用中', expired: '已到期', scheduled: '待生效', none: '未开通',
+}
+const beijingExpiry = (value: string) => new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })
 interface PlatformTenant {
   id: string
   name: string
@@ -383,7 +388,7 @@ onMounted(() => { void refresh() })
 <template>
   <div class="rbac-view">
     <section v-if="!directoryOnly" class="rbac-intro">
-      <div><span class="eyebrow">PLATFORM SECURITY</span><h2>平台权限管理</h2><p>平台角色独立于工作空间 owner / member。授权与撤销均由后端校验并记录审计日志。</p></div>
+      <div><span class="eyebrow">PLATFORM SECURITY</span><h2>权限管理</h2><p>平台角色独立于工作空间 owner / member。授权与撤销均由后端校验并记录审计日志。</p></div>
       <button class="rbac-button secondary" :disabled="loading" @click="refresh">刷新</button>
     </section>
     <div v-if="error" class="rbac-alert error">{{ error }}</div>
@@ -398,13 +403,18 @@ onMounted(() => { void refresh() })
     </div>
 
     <section v-if="canReadUsers && activeTab==='users'" class="rbac-panel">
-      <header><div><b>平台用户目录</b><small>按邮箱或账户名称搜索用户；仅展示账户基础信息和所属工作空间数量。</small></div><button class="rbac-button secondary" :disabled="usersLoading" @click="searchUsers">刷新</button></header>
+      <header><div><b>用户管理</b><small>按邮箱或账户名称搜索。会员到期时间包含已续费的连续周期。</small></div><button class="rbac-button secondary" :disabled="usersLoading" @click="searchUsers">刷新</button></header>
       <div class="rbac-search"><label>搜索用户<input v-model="userSearch" placeholder="输入邮箱或账户名称" @keydown.enter="startUserSearch"></label><button class="rbac-button primary" :disabled="usersLoading" @click="startUserSearch">搜索</button></div>
       <div class="rbac-directory-meta">共 {{ userTotal }} 个用户，当前显示 {{ users.length }} 个</div>
       <div v-if="usersLoading" class="rbac-empty">正在读取用户…</div>
       <div v-else-if="!users.length" class="rbac-empty">没有找到匹配的用户</div>
-      <div v-else class="rbac-table-wrap"><table class="rbac-table"><thead><tr><th>账户</th><th>状态</th><th>工作空间</th><th>注册时间</th><th>操作</th></tr></thead>
-        <tbody><tr v-for="user in users" :key="user.id"><td><b>{{ user.display_name }}</b><small>{{ user.email }}</small></td><td><span :class="user.status==='active'?'rbac-on':'rbac-off'">{{ user.status==='active'?'正常':'已禁用' }}</span></td><td>{{ user.tenant_count === null ? '无权限' : user.tenant_count }}</td><td>{{ new Date(user.created_at).toLocaleString() }}</td><td><button class="rbac-link" @click="selectUser(user)">{{ canManage ? '查看详情 / 授权' : '查看详情' }}</button></td></tr></tbody>
+      <div v-else class="rbac-table-wrap"><table class="rbac-table"><thead><tr><th>账户</th><th>账户状态</th><th>会员状态</th><th>会员到期时间（北京）</th><th>工作空间</th><th>注册时间</th><th>操作</th></tr></thead>
+        <tbody><tr v-for="user in users" :key="user.id">
+          <td><b>{{ user.display_name }}</b><small>{{ user.email }}</small></td>
+          <td><span :class="user.status==='active'?'rbac-on':'rbac-off'">{{ user.status==='active'?'正常':'已禁用' }}</span></td>
+          <td>{{ user.membership ? membershipLabels[user.membership.state] : '无权限' }}</td>
+          <td>{{ user.membership?.expires_at ? beijingExpiry(user.membership.expires_at) : '—' }}</td>
+          <td>{{ user.tenant_count === null ? '无权限' : user.tenant_count }}</td><td>{{ new Date(user.created_at).toLocaleString() }}</td><td><button class="rbac-link" @click="selectUser(user)">{{ canManage ? '查看详情 / 授权' : '查看详情' }}</button></td></tr></tbody>
       </table></div>
       <div class="rbac-pagination"><button class="rbac-button secondary" :disabled="usersLoading || userOffset===0" @click="userOffset=Math.max(0,userOffset-userPageSize);searchUsers()">上一页</button><span>{{ userTotal ? Math.floor(userOffset/userPageSize)+1 : 0 }} / {{ Math.max(1,Math.ceil(userTotal/userPageSize)) }} 页</span><button class="rbac-button secondary" :disabled="usersLoading || userOffset+userPageSize>=userTotal" @click="userOffset+=userPageSize;searchUsers()">下一页</button></div>
       <div v-if="userDetail" class="rbac-selected-user"><b>{{ userDetail.display_name }}</b><span>{{ userDetail.email }}</span><small>{{ userDetail.id }}</small><div v-if="userDetail.tenants.length"><b>所属工作空间</b><span v-for="tenant in userDetail.tenants" :key="tenant.tenant_id">{{ tenant.tenant_name }} · {{ tenant.membership_role }} · {{ tenant.membership_status }}</span></div><div v-else-if="canReadTenants">该用户尚未加入工作空间</div></div>

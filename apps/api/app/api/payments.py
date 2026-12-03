@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 from uuid import UUID
@@ -9,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import CurrentPrincipal, DatabaseSession, Principal
 from app.api.platform_admin import record_platform_audit, require_platform_permission
-from app.billing import commercial, finance, payments
+from app.billing import commercial, finance, payments, refund_workflow
 from app.billing.alipay_checkout import get_alipay_provider
 from app.billing.alipay_wire import _form
 from app.billing.money import currency_minor_unit_exponent
@@ -19,7 +20,7 @@ from app.billing.wechat_native import get_native_provider
 from app.core.config import get_settings
 from app.models.billing import BillingAuditEvent, BillingPlan, TenantBillingPolicy
 from app.models.identity import Tenant, User
-from app.models.payments import PaymentOrder
+from app.models.payments import PaymentOrder, PaymentRefund
 from app.schemas.payments import (
     CancellationRead,
     DifferenceReview,
@@ -30,6 +31,7 @@ from app.schemas.payments import (
     PolicyRead,
     PolicyUpdate,
     RefundCreate,
+    RefundDecision,
     RefundRead,
 )
 
@@ -116,6 +118,7 @@ def request_refund(
         principal.tenant.id,
         order_id,
         amount_minor=payload.amount_minor,
+        reason=payload.reason,
         actor_user_id=principal.user.id,
         idempotency_key=idempotency_key,
     )
@@ -155,7 +158,7 @@ def payment_webhook(
 @router.post("/billing/orders/{order_id}/wechat-native")
 def wechat_checkout(order_id: UUID, principal: BillingManager, db: DatabaseSession):
     provider = get_native_provider()
-    order = payments._locked_order(db, principal.tenant.id, order_id)
+    order = payments.order_for_checkout(db, principal.tenant.id, order_id)
     checkout = provider.checkout(order)
     db.commit()
     return checkout
@@ -166,6 +169,26 @@ def wechat_notify(request: Request, db: DatabaseSession,
                   raw: Annotated[bytes, Depends(callback_body)]):
     provider = get_native_provider()
     try:
+        if str(json.loads(raw).get("event_type", "")).startswith("REFUND."):
+            order_id, refund_id = provider.wire.notification_refund_ids(raw, request.headers)
+            order = refund_workflow.platform_order(db, order_id)
+            refund = refund_workflow.order_refund(db, order, refund_id)
+            if order.provider != provider.name or order.merchant_id != provider.merchant_id:
+                raise ValueError("refund merchant mismatch")
+            event = provider.wire.verify_refund(
+                raw, request.headers, order_id=order_id, refund_id=refund_id,
+                total_minor=order.amount_minor, amount_minor=refund.amount_minor,
+                transaction_id=order.provider_reference, currency=order.currency,
+                provider_refund_id=refund.provider_reference, allow_abnormal=True,
+            )
+            if event:
+                payments._apply_event(db, order, event, provider)
+            elif refund.state == "pending":
+                refund.accepted_at = refund.accepted_at or datetime.now(UTC)
+                refund.next_check_at = datetime.now(UTC)
+                refund.channel_message = "微信退款异常，请在商户平台核对"
+            db.commit()
+            return
         order_id = provider.wire.notification_order(raw, request.headers)
         tenant_id = db.scalar(select(PaymentOrder.tenant_id).where(PaymentOrder.id == order_id))
         if tenant_id is None:
@@ -175,7 +198,7 @@ def wechat_notify(request: Request, db: DatabaseSession,
             raw, request.headers, order_id=order.id, amount_minor=order.amount_minor,
             currency=order.currency, transaction_id=order.provider_reference,
         )
-    except (TypeError, ValueError, KeyError):
+    except (TypeError, ValueError, KeyError, AttributeError):
         raise HTTPException(400, detail="微信支付通知核验失败") from None
     payments._apply_event(db, order, event, provider)
     db.commit()
@@ -184,7 +207,7 @@ def wechat_notify(request: Request, db: DatabaseSession,
 @router.post("/billing/orders/{order_id}/alipay-page")
 def alipay_checkout(order_id: UUID, principal: BillingManager, db: DatabaseSession):
     provider = get_alipay_provider()
-    order = payments._locked_order(db, principal.tenant.id, order_id)
+    order = payments.order_for_checkout(db, principal.tenant.id, order_id)
     return provider.checkout(order)
 
 
@@ -287,6 +310,7 @@ def platform_order_records(
     q: Annotated[str, Query(max_length=160)] = "",
     provider: Literal["wechat_native", "alipay_page", "simulator"] | None = None,
     state: Literal["pending", "paid", "failed", "partially_refunded", "refunded"] | None = None,
+    refund_state: Literal["requested", "rejected", "pending", "failed", "refunded"] | None = None,
 ) -> dict:
     require_platform_permission(principal, "platform.billing.read")
     conditions = []
@@ -294,6 +318,10 @@ def platform_order_records(
         conditions.append(PaymentOrder.provider == provider)
     if state:
         conditions.append(PaymentOrder.state == state)
+    if refund_state:
+        conditions.append(select(PaymentRefund.id).where(
+            PaymentRefund.order_id == PaymentOrder.id, PaymentRefund.state == refund_state
+        ).exists())
     if term := q.strip():
         matches = [PaymentOrder.provider_reference == term]
         try:
@@ -314,6 +342,7 @@ def platform_order_records(
         .offset(offset)
         .limit(limit)
     ).all()
+    refunds = finance.refunds_for_orders(db, [order.id for order, _, _ in rows])
     buyers = {}
     if rows and "platform.users.read" in principal.platform_permissions:
         # Use the order creator, including historic orders, even if membership has since changed.
@@ -350,6 +379,7 @@ def platform_order_records(
                 "state": order.state,
                 "amount_minor": order.amount_minor,
                 "refunded_minor": order.refunded_minor,
+                "refunds": refunds[order.id],
                 "currency": order.currency,
                 "currency_exponent": order.currency_exponent,
                 "created_at": order.created_at,
@@ -358,6 +388,44 @@ def platform_order_records(
             for order, plan_name, tenant_name in rows
         ],
     }
+
+
+@router.post("/admin/billing/orders/{order_id}/refunds", response_model=RefundRead, status_code=201)
+def admin_initiate_refund(order_id: UUID, payload: RefundCreate, principal: CurrentPrincipal,
+                          db: DatabaseSession, idempotency_key: IdempotencyKey):
+    require_platform_permission(principal, "platform.billing.manage")
+    order = refund_workflow.platform_order(db, order_id)
+    refund = payments.request_refund(
+        db, order.tenant_id, order.id, amount_minor=payload.amount_minor, reason=payload.reason,
+        origin="platform",
+        idempotency_key=idempotency_key, actor_user_id=principal.user.id,
+    )
+    return _decide_refund(db, order, refund, "approve", principal.user.id, payload.reason)
+
+
+@router.post("/admin/billing/orders/{order_id}/refunds/{refund_id}", response_model=RefundRead)
+def admin_process_refund(order_id: UUID, refund_id: UUID, payload: RefundDecision,
+                         principal: CurrentPrincipal, db: DatabaseSession):
+    require_platform_permission(principal, "platform.billing.manage")
+    order = refund_workflow.platform_order(db, order_id)
+    refund = refund_workflow.order_refund(db, order, refund_id)
+    return _decide_refund(db, order, refund, payload.action, principal.user.id, payload.note)
+
+
+def _decide_refund(db, order, refund, action, actor, note):
+    if action in {"approve", "reject"}:
+        changed = refund_workflow.review(db, order, refund, action, actor, note)
+        # Commit approval and its stable merchant refund number before making any external request.
+        order_id, refund_id = order.id, refund.id
+        db.commit()
+        if not changed or action == "reject" or order.provider == "simulator":
+            return refund
+        action = "due"
+    else:
+        order_id, refund_id = order.id, refund.id
+    refund = refund_workflow.process(db, order_id, refund_id, action=action)
+    db.commit()
+    return refund
 
 
 @router.get("/admin/billing/payment-reconciliations")

@@ -56,6 +56,18 @@ class OrderRead(BaseModel):
 
 class RefundCreate(BillingInput):
     amount_minor: PositiveMinor
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)] = ""
+
+
+class RefundDecision(BillingInput):
+    action: Literal["approve", "reject", "sync", "retry"]
+    note: Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)] = ""
+
+    @model_validator(mode="after")
+    def rejection_reason(self):
+        if self.action == "reject" and not self.note:
+            raise ValueError("请填写拒绝退款的原因")
+        return self
 
 
 class RefundRead(BaseModel):
@@ -65,10 +77,15 @@ class RefundRead(BaseModel):
     order_id: UUID
     amount_minor: int
     state: str
+    origin: str
     refund_tx_id: UUID | None
     provider_reference: str | None
     created_at: datetime
     refunded_at: datetime | None
+    reason: str | None
+    review_note: str | None
+    reviewed_at: datetime | None
+    channel_message: str | None
 
 
 class PolicyUpdate(BillingInput):

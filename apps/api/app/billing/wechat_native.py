@@ -9,7 +9,8 @@ import segno
 from fastapi import HTTPException
 
 from app.billing.merchant_preflight import wechat_check
-from app.billing.wechat_wire import _match, _notify_url
+from app.billing.payment_provider import ProviderEvent
+from app.billing.wechat_wire import _event_time, _id, _match, _notify_url
 from app.core.config import get_settings
 
 
@@ -23,8 +24,47 @@ class NativeProvider:
 
     def stage_instruction(self, db, order, refund=None):
         # Checkout uses the committed local order ID on every attempt.
-        if refund is not None:
-            raise HTTPException(409, detail="微信支付退款请通过商户财务流程处理")
+        pass
+
+    def process_refund(self, order, refund, *, submit):
+        if submit:
+            request = self.wire.prepare_refund(
+                order.id, refund.id, order.amount_minor, refund.amount_minor,
+                self.notify_url, currency=order.currency,
+            )
+        else:
+            request = self.wire.prepare_refund_query(refund.id)
+        result = self._send(request)
+        try:
+            _match(result, out_trade_no=order.id.hex, out_refund_no=refund.id.hex,
+                   transaction_id=order.provider_reference)
+            _match(result["amount"], total=order.amount_minor, refund=refund.amount_minor)
+            if "currency" in result["amount"]:
+                _match(result["amount"], currency=order.currency)
+            reference = _id(result, "refund_id", 32)
+            if refund.provider_reference and refund.provider_reference != reference:
+                raise ValueError("refund reference mismatch")
+            state = result["status"]
+            if state in {"PROCESSING", "ABNORMAL"}:
+                refund.provider_reference = reference
+                message = (
+                    "微信已受理，等待退款结果" if state == "PROCESSING"
+                    else "微信退款异常，请在商户平台核对"
+                )
+                return None, message
+            if state not in {"SUCCESS", "CLOSED"}:
+                raise ValueError("unknown refund status")
+            success = state == "SUCCESS"
+            return ProviderEvent(
+                event_id=f"wx-refund:{refund.id.hex}:{state}",
+                kind="refund.succeeded" if success else "refund.failed",
+                merchant_id=self.merchant_id, order_id=order.id, refund_id=refund.id,
+                amount_minor=refund.amount_minor, currency=order.currency,
+                provider_reference=reference,
+                occurred_at=_event_time(result["success_time" if success else "create_time"]),
+            ), ""
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise HTTPException(502, detail="微信退款结果与原订单不一致，请查询原退款单") from None
 
     def _send(self, signed):
         try:

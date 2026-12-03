@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { apiRequest, type BillingEntitlements, type BillingPlan, type Tenant } from '../lib/api'
-import { amountLabel, currencyDigits, orderNames, positiveMinor, resourceNames, stateLabel, submitPayment,
+import { amountLabel, currencyDigits, orderNames, positiveMinor, refundableMinor, refundLabels, resourceNames, stateLabel, submitPayment,
   type OrderKind, type PaymentOrder, type PaymentPolicy, type Statement } from '../lib/billing'
 
 const props = defineProps<{ tenant: Tenant; initialPlan?: BillingPlan | null; plans: BillingPlan[]; entitlements: BillingEntitlements | null }>()
@@ -68,6 +68,8 @@ onUnmounted(() => { disposed = true; stopCheckout() })
 const selectedOrderId = ref('')
 const action = ref<'refund' | 'invoice' | null>(null)
 const refund = ref('')
+const refundReason = ref('')
+const actionForm = ref<HTMLFormElement | null>(null)
 const invoiceTitle = ref('')
 const taxId = ref('')
 const confirmCancel = ref(false)
@@ -135,6 +137,7 @@ async function showPayment(order: PaymentOrder) {
   if (order.provider === 'alipay_page') {
     stopCheckout()
     const result = await apiRequest<{checkout_url: string}>(`/billing/orders/${order.id}/alipay-page`, { method: 'POST' })
+    if (disposed) return
     const target = new URL(result.checkout_url)
     if (target.origin !== 'https://openapi.alipay.com' || target.pathname !== '/gateway.do') throw new Error('支付宝收银台地址无效')
     alipayLink.value = target.href
@@ -148,18 +151,11 @@ async function createOrder() {
   const payload = kind.value === 'topup'
     ? { kind: kind.value, amount_minor: positiveMinor(topup.value, digits.value) }
     : { kind: kind.value, plan_id: planId.value }
-  const pending = kind.value !== 'topup' && statement.value?.orders.find(row =>
-    row.state === 'pending' && row.kind !== 'topup' && row.plan_id === planId.value)
-  if (pending) {
-    notice.value = '此套餐已有待支付订单，已打开原订单。'
-    await showPayment(pending)
-    return
-  }
   const body = policy.value.simulator_enabled ? payload : { ...payload, channel: channel.value }
+  stopCheckout()
   const order = await submitPayment<PaymentOrder>(props.tenant.id, '/billing/orders', body)
   notice.value = `订单已创建 · ${order.id}`
   topup.value = ''
-  planId.value = ''
   await load(0)
   await showPayment(order)
 }
@@ -169,16 +165,18 @@ async function queryOrder(id: string) {
   await load()
   emit('changed')
 }
-function startAction(id: string, type: 'refund' | 'invoice') {
+async function startAction(id: string, type: 'refund' | 'invoice') {
   selectedOrderId.value = id
   action.value = type
-  refund.value = ''
+  const order = selectedOrder.value
+  refund.value = order ? (refundableMinor(order) / 10 ** order.currency_exponent).toFixed(order.currency_exponent) : ''
+  refundReason.value = ''
+  error.value = ''
+  notice.value = ''
   invoiceTitle.value = ''
   taxId.value = ''
-}
-function refundableMinor(order: Statement['orders'][number]) {
-  const pending = order.refunds.reduce((total, item) => total + (item.state === 'pending' ? item.amount_minor : 0), 0)
-  return Math.max(0, order.amount_minor - order.refunded_minor - pending)
+  await nextTick()
+  actionForm.value?.querySelector('input')?.focus()
 }
 async function submitAction() {
   const order = selectedOrder.value
@@ -186,8 +184,10 @@ async function submitAction() {
   if (action.value === 'refund') {
     const minor = positiveMinor(refund.value, order.currency_exponent)
     if (minor > refundableMinor(order)) throw new Error('金额超过订单可退余额。')
-    await submitPayment(props.tenant.id, `/billing/orders/${order.id}/refunds`, { amount_minor: minor })
-    notice.value = '退款申请已提交。'
+    await submitPayment(props.tenant.id, `/billing/orders/${order.id}/refunds`, {
+      amount_minor: minor, reason: refundReason.value.trim(),
+    })
+    notice.value = '退款申请已提交，等待管理员审核。'
   } else if (action.value === 'invoice') {
     await apiRequest('/billing/invoices', { method: 'POST', body: JSON.stringify({
       order_id: order.id, title: invoiceTitle.value.trim(), tax_id: taxId.value.trim() || null,
@@ -236,7 +236,7 @@ onMounted(() => perform(async () => {
 </script>
 
 <template>
-  <p v-if="error" class="billing-feedback" role="alert">{{ error }}</p>
+  <p v-if="error && !action" class="billing-feedback" role="alert">{{ error }}</p>
   <p v-if="notice" class="billing-feedback" role="status">{{ notice }}</p>
   <section class="panel billing-panel">
     <div class="panel-title"><div><b>账户余额与订阅</b></div><button class="btn secondary small" :disabled="busy" @click="refresh()">刷新</button></div>
@@ -261,7 +261,7 @@ onMounted(() => perform(async () => {
         :value="topup" @input="topup = ($event.target as HTMLInputElement).value"
         required type="number" :min="policy?.currency === 'CNY' ? 10 : undefined" :step="10 ** -digits" :placeholder="policy?.currency === 'CNY' ? '10 元起充' : ''"></label>
       <label v-else>套餐版本<select v-model="planId" required><option value="" disabled>请选择套餐</option><option v-for="plan in eligiblePlans" :key="plan.id" :value="plan.id">{{plan.name}} v{{plan.revision}} · {{amountLabel(plan.subscription_price_minor, plan.currency, plan.currency_exponent)}} / {{plan.billing_interval === 'month' ? '月' : '年'}}</option></select></label>
-      <label v-if="!policy?.simulator_enabled">支付方式<select v-model="channel">
+      <label v-if="!policy?.simulator_enabled">支付方式<select v-model="channel" :disabled="busy" @change="stopCheckout">
         <option v-if="policy?.wechat_native_enabled" value="wechat_native">微信支付</option>
         <option :disabled="!policy?.alipay_page_enabled" value="alipay_page">{{ policy?.alipay_page_enabled ? '支付宝' : '支付宝（暂未开放）' }}</option>
       </select></label>
@@ -290,26 +290,36 @@ onMounted(() => perform(async () => {
             <template v-if="row.period_end"><dt>权益到期时间</dt><dd>{{ new Date(row.period_end).toLocaleString() }}</dd></template>
             <template v-if="row.price_revision"><dt>价格版本</dt><dd>v{{ row.price_revision }}</dd></template>
             <template v-if="row.subscription_id"><dt>订阅</dt><dd>{{ row.subscription_id }}</dd></template>
-            <template v-for="item in row.refunds" :key="item.id"><dt>退款</dt><dd>{{ item.id }} · {{ stateLabel(item.state) }} · {{ amountLabel(item.amount_minor, row.currency, row.currency_exponent) }}<small v-if="item.provider_reference">渠道流水 {{ item.provider_reference }}</small><small v-if="item.refund_tx_id">冲正交易 {{ item.refund_tx_id }}</small></dd></template>
+            <template v-for="item in row.refunds" :key="item.id">
+              <dt>{{ item.origin === 'platform' ? '管理员发起退款' : '退款申请' }}</dt>
+              <dd>{{ item.id }} · {{ refundLabels[item.state] }} · {{ amountLabel(item.amount_minor, row.currency, row.currency_exponent) }}
+                <small v-if="item.reason">退款原因 · {{ item.reason }}</small>
+                <small v-if="item.review_note && item.origin !== 'platform'">处理说明 · {{ item.review_note }}</small>
+                <small v-if="item.provider_reference">渠道流水 {{ item.provider_reference }}</small>
+                <small v-if="item.refund_tx_id">冲正交易 {{ item.refund_tx_id }}</small>
+              </dd>
+            </template>
             <template v-if="row.invoice"><dt>发票</dt><dd>{{ row.invoice.title }} · {{ stateLabel(row.invoice.status) }}<small>{{ row.invoice.id }}</small><small>申请时 {{ amountLabel(row.invoice.amount_minor, row.currency, row.currency_exponent) }} · 当前净额 {{ amountLabel(row.invoice.current_net_minor, row.currency, row.currency_exponent) }}</small></dd></template>
           </dl></details>
         </td>
         <td>{{ amountLabel(row.amount_minor, row.currency, row.currency_exponent) }}<small v-if="row.refunded_minor">已退 {{ amountLabel(row.refunded_minor, row.currency, row.currency_exponent) }}</small></td>
-        <td>{{ stateLabel(row.state) }}<small v-if="row.benefit_status === 'conflict' && row.state !== 'refunded'">已付款，权益周期冲突，可申请退款。</small></td>
+        <td>{{ stateLabel(row.state) }}<small v-for="item in row.refunds" :key="item.id">退款 · {{ refundLabels[item.state] }} · {{ amountLabel(item.amount_minor, row.currency, row.currency_exponent) }}<span v-if="item.state === 'rejected'"> · {{ item.review_note }}</span></small><small v-if="row.benefit_status === 'conflict' && row.state !== 'refunded'">已付款，权益周期冲突，可申请退款。</small></td>
         <td><div v-if="owner" class="billing-actions">
-          <button v-if="row.provider === 'wechat_native' && row.state === 'pending' && policy?.wechat_native_enabled" class="btn secondary small" :disabled="busy" @click="perform(() => openCheckout(row.id))">扫码支付</button>
+          <button v-if="row.provider === 'wechat_native' && row.state === 'pending' && policy?.wechat_native_enabled" class="btn secondary small" :disabled="busy" @click="perform(() => openCheckout(row.id))">继续微信支付</button>
           <button v-if="row.provider === 'alipay_page' && row.state === 'pending' && policy?.alipay_page_enabled" class="btn secondary small" :disabled="busy" @click="perform(() => showPayment(row))">继续支付宝支付</button>
           <button v-if="row.provider === 'alipay_page'" class="btn secondary small" :disabled="busy" @click="refresh()">刷新状态</button>
           <button v-else class="btn secondary small" :disabled="busy || !(policy?.simulator_enabled || policy?.wechat_native_enabled || policy?.alipay_page_enabled)" @click="perform(() => queryOrder(row.id))">查单</button>
           <template v-if="['paid','partially_refunded'].includes(row.state)">
-            <button class="btn secondary small" :disabled="busy || !policy?.simulator_enabled || !refundableMinor(row)" @click="startAction(row.id, 'refund')">申请退款</button>
+            <button v-if="refundableMinor(row) > 0" class="btn secondary small" :disabled="busy" @click="startAction(row.id, 'refund')">申请退款</button>
             <button v-if="!row.invoice" class="btn secondary small" :disabled="busy" @click="startAction(row.id, 'invoice')">申请开票</button>
           </template></div><span v-else>—</span></td>
       </tr></tbody>
     </table></div>
     <p v-else-if="statement">暂无订单。</p>
-    <form v-if="action && selectedOrder" class="billing-form" @submit.prevent="perform(submitAction)">
+    <form v-if="action && selectedOrder" ref="actionForm" class="billing-form" @submit.prevent="perform(submitAction)">
+      <p v-if="error" role="alert">{{ error }}</p>
       <label v-if="action === 'refund'">退款金额 · {{ selectedOrder.currency }}<input v-model="refund" inputmode="decimal" required :placeholder="'最多 ' + amountLabel(refundableMinor(selectedOrder), selectedOrder.currency, selectedOrder.currency_exponent)"></label>
+      <label v-if="action === 'refund'">退款原因（选填）<input v-model="refundReason" maxlength="300"></label>
       <template v-else><label>发票抬头<input v-model="invoiceTitle" maxlength="160" required></label><label>税号（选填）<input v-model="taxId" maxlength="64"></label></template>
       <button class="btn primary" :disabled="busy">{{ action === 'refund' ? '提交退款' : '提交开票' }} · {{ selectedOrder.id.slice(0, 8) }}</button>
       <button type="button" class="btn secondary" @click="action = null">取消</button>

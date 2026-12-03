@@ -30,6 +30,7 @@ from app.api.platform_operations import router as platform_operations_router
 from app.api.runtime_internal import router as runtime_internal_router
 from app.api.usage import router as usage_router
 from app.api.wecom_kf import router as wecom_kf_router
+from app.billing.refund_workflow import refund_lifespan
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 
@@ -38,6 +39,7 @@ configure_logging(settings.log_level)
 logger = structlog.get_logger()
 
 app = FastAPI(
+    lifespan=refund_lifespan,
     title=settings.app_name,
     version="0.4.0",
     description="SuperNova multi-tenant control plane and OpenAI-compatible gateway.",
