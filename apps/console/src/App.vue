@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { resourceNames } from './lib/billing'
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, shallowRef, watch } from 'vue'
 import PersonaRerank from './components/PersonaRerank.vue'
 import PersonaKnowledgeSearch from './components/PersonaKnowledgeSearch.vue'
 import KnowledgeLexicalIndex from './components/KnowledgeLexicalIndex.vue'
@@ -8,6 +8,7 @@ import KnowledgeChunkPreview from './components/KnowledgeChunkPreview.vue'
 import ChannelAccountsView from './components/ChannelAccountsView.vue'
 import ChatImportsView from './components/ChatImportsView.vue'
 import BillingOrders from './components/BillingOrders.vue'
+import RecentUsageRecords from './components/RecentUsageRecords.vue'
 import BillingPlanCatalog from './components/BillingPlanCatalog.vue'
 import BillingPlanPublisher from './components/BillingPlanPublisher.vue'
 import PlatformOrderRecords from './components/PlatformOrderRecords.vue'
@@ -203,9 +204,20 @@ const knowledgeSearchQuery = ref('')
 const knowledgeSearchHits = ref<KnowledgeSearchResponse['hits']>([])
 const knowledgeSearchBusy = ref(false)
 const apiKeys = ref<ApiKey[]>([])
-const usageSummary = ref<UsageSummary | null>(null)
-const usageRecords = ref<UsageRecord[]>([])
-const usageLoading = ref(false)
+const recentUsageLimit = 10
+const { state: summaryState, load: loadUsageSummary, reset: resetUsageSummary } =
+  useUsageRead(() => request<UsageSummary>('/usage/summary'))
+const { state: recordsState, load: loadUsageRecords, reset: resetUsageRecords } =
+  useUsageRead(async () => {
+    const records = await request<UsageRecord[]>(`/usage/records?limit=${recentUsageLimit}`)
+    return records.slice(0, recentUsageLimit)
+  })
+const usageSummary = computed(() => summaryState.value.data)
+const monthlyTokenText = computed(() => {
+  if (usageSummary.value) return usageSummary.value.current_month.total_tokens.toLocaleString()
+  return summaryState.value.status === 'error' ? '读取失败' : '加载中…'
+})
+const usageLoading = computed(() => summaryState.value.status === 'loading' || recordsState.value.status === 'loading')
 const selectedId = ref('')
 let kbView = 0
 let detailRequest = 0
@@ -421,22 +433,47 @@ const platformInputQuota = computed(() =>
 const platformOutputQuota = computed(() =>
   billingEntitlements.value?.resources.find(item => item.resource_code === 'platform_output_tokens') ?? null,
 )
-async function loadUsage(showError = false) {
-  if (!authenticated.value) return
-  usageLoading.value = true
-  try {
-    const [summary, records] = await Promise.all([
-      request<UsageSummary>('/usage/summary'),
-      request<UsageRecord[]>('/usage/records?limit=10'),
-    ])
-    usageSummary.value = summary
-    usageRecords.value = records
-  } catch (error) {
-    if (showError) notify(error instanceof Error ? error.message : '读取 Token 用量失败')
-  } finally {
-    usageLoading.value = false
+type UsageRead<T> = { status: 'loading' | 'error'; data: null } | { status: 'ready'; data: T }
+
+function useUsageRead<T>(read: () => Promise<T>) {
+  const state = shallowRef<UsageRead<T>>({ status: 'loading', data: null })
+  let version = 0
+
+  function reset() {
+    version++
+    state.value = { status: 'loading', data: null }
   }
+
+  async function load() {
+    reset()
+    const requestVersion = version
+    try {
+      const data = await read()
+      if (requestVersion === version) {
+        state.value = data == null ? { status: 'error', data: null } : { status: 'ready', data }
+      }
+    } catch {
+      if (requestVersion === version) state.value = { status: 'error', data: null }
+    }
+  }
+  return { state, load, reset }
 }
+
+function loadUsage() {
+  if (!authenticated.value) return
+  void loadUsageSummary()
+  void loadUsageRecords()
+}
+
+watch([authenticated, () => currentUser.value?.id, () => currentTenant.value?.id], ([signedIn, userId, tenantId]) => {
+  if (signedIn && userId && tenantId) {
+    loadUsage()
+  } else {
+    resetUsageSummary()
+    resetUsageRecords()
+  }
+})
+
 async function loadIdentity() {
   const identity = await request<{ user: User; tenant: Tenant }>('/auth/me')
   currentUser.value = identity.user
@@ -445,7 +482,6 @@ async function loadIdentity() {
   await loadWorkspace()
   await loadPlatformAdminAccess()
   await loadBilling()
-  await loadUsage()
 }
 onMounted(async () => {
   if (!getStoredSession()) return
@@ -530,7 +566,7 @@ function go(next: Page) {
   page.value = next
   mobileOpen.value = false
   query.value = ''
-  if (next === 'usage' || next === 'overview') void loadUsage()
+  if (next === 'usage' || next === 'overview') loadUsage()
   if (next === 'billing') void loadBilling()
   if (next === 'planAdmin' && platformBillingManage.value) void loadPlanCatalog()
 }
@@ -1113,14 +1149,27 @@ async function revokeKey(key: ApiKey) {
     <section class="hero"><div><span><Sparkles :size="14"/>让 AI 助手开始为你工作</span><h2>你好，{{currentUser?.display_name||'用户'}} <i>✦</i></h2><p>创建助手并关联知识库，让它使用你的资料回答问题。</p><button @click="go('personas')">管理我的助手 <ArrowRight :size="15"/></button></div><div class="hero-art"><div class="orbit one"></div><div class="orbit two"></div><img src="/logo-rounded.svg" alt=""><i class="orb-a"></i><i class="orb-b"></i><i class="orb-c"></i></div></section>
     <section class="stats">
      <article><div><span class="ico blue"><Bot :size="18"/></span>我的助手<button @click="go('personas')"><MoreHorizontal :size="17"/></button></div><strong>{{personas.length}}<small>个</small></strong><footer><b>{{personas.filter(p=>p.enabled).length}} 个已启用</b><span>共创建</span></footer></article>
-     <article><div><span class="ico purple"><Zap :size="18"/></span>本月 Token 消耗<button @click="go('usage')"><MoreHorizontal :size="17"/></button></div><strong>—</strong><footer><span>Phase 4 接入真实计量</span></footer></article>
+     <article aria-label="本月 Token 消耗">
+      <div><span class="ico purple"><Zap :size="18"/></span>本月 Token 消耗<button aria-label="查看消耗记录" @click="go('usage')"><MoreHorizontal :size="17"/></button></div>
+      <strong aria-live="polite">{{ monthlyTokenText }}</strong>
+      <footer v-if="summaryState.status === 'error'"><button class="btn secondary small" @click="loadUsageSummary">重试月度用量</button></footer>
+     </article>
      <article><div><span class="ico green"><Wallet :size="18"/></span>{{trialTokenQuota?'剩余试用 Token':pointQuota?'本月剩余 AI 点数':'剩余请求额度'}}<button @click="go('billing')"><MoreHorizontal :size="17"/></button></div><strong>{{(trialTokenQuota ?? pointQuota ?? apiRequestQuota)?.remaining_units.toLocaleString() ?? '—'}}</strong><footer><span>{{billingEntitlements?.subscription?.plan_name ?? '未开通订阅'}}</span><a @click="go('billing')">查看套餐 →</a></footer></article>
      <article><div><span class="ico amber"><Database :size="18"/></span>知识库文档<button @click="go('knowledge')"><MoreHorizontal :size="17"/></button></div><strong>{{totalDocs}}<small>份</small></strong><footer><span>{{kbs.length}} 个知识库</span><a @click="go('knowledge')">管理知识库 →</a></footer></article>
     </section>
-    <section class="dashboard"><article class="panel chart-panel"><div class="panel-title"><div><b>本月 Token 用量</b><small>根据模型供应商返回的实际 usage 字段统计。</small></div><label class="running">真实计量</label></div><div class="usage-mini-grid"><div><small>输入 Token</small><b>{{usageSummary?.current_month.prompt_tokens.toLocaleString() ?? '—'}}</b></div><div><small>输出 Token</small><b>{{usageSummary?.current_month.completion_tokens.toLocaleString() ?? '—'}}</b></div><div><small>总 Token</small><b>{{usageSummary?.current_month.total_tokens.toLocaleString() ?? '—'}}</b></div></div><small class="usage-footnote">{{usageSummary?.current_month.unmetered_requests ?? 0}} 次请求暂未获得供应商 usage 统计，不计入 Token 总量。</small></article>
+    <section class="dashboard"><article class="panel chart-panel" aria-label="本月 Token 用量">
+      <div class="panel-title"><div><b>本月 Token 用量</b><small>根据模型供应商返回的实际 usage 字段统计。</small></div><label v-if="usageSummary" class="running">真实计量</label></div>
+      <div class="usage-mini-grid">
+       <div><small>输入 Token</small><b>{{ usageSummary?.current_month.prompt_tokens.toLocaleString() ?? '—' }}</b></div>
+       <div><small>输出 Token</small><b>{{ usageSummary?.current_month.completion_tokens.toLocaleString() ?? '—' }}</b></div>
+       <div><small>总 Token</small><b>{{ monthlyTokenText }}</b></div>
+      </div>
+      <small v-if="usageSummary" class="usage-footnote">{{ usageSummary.current_month.unmetered_requests }} 次请求暂未获得供应商 usage 统计，不计入 Token 总量。</small>
+     </article>
      <article class="panel resource"><div class="panel-title"><div><b>资源概览</b><small>当前工作空间资源使用情况</small></div><Gauge :size="18"/></div><div class="resource-line"><div><span>助手启用状态</span><b>{{personas.filter(p=>p.enabled).length}}/{{personas.length}}</b></div><i><span :style="{width:personaRatio+'%'}"></span></i><small>已启用的助手</small></div><div class="resource-line"><div><span>模型供应商</span><b>{{providers.filter(p=>p.enabled).length}}/{{providers.length}}</b></div><i><span class="violet" :style="{width:(providers.length?providers.filter(p=>p.enabled).length/providers.length*100:0)+'%'}"></span></i><small>已启用的模型供应商</small></div><div class="secure-note"><ShieldCheck :size="16"/>数据按用户空间隔离，其他用户无法访问你的资源。</div></article></section>
     <section class="panel"><div class="panel-title"><div><b>最近使用的助手</b><small>快速进入助手配置</small></div><a @click="go('personas')">查看全部 →</a></div><div v-if="personas.length" class="persona-shortcuts"><button v-for="p in personas" :key="p.id" @click="editPersona(p)"><span class="persona-icon" :class="p.color"><Bot :size="18"/></span><span><b>{{p.name}}</b><small>{{p.model_name}}</small></span><i :class="{off:!p.enabled}"></i><ChevronRight :size="15"/></button></div><div v-else class="empty"><b>尚未创建助手</b><small>选择模型并填写提示词，即可创建第一个助手。</small><button class="btn primary" @click="editPersona()"><Plus :size="15"/>新建助手</button></div></section>
-    <section class="panel"><div class="panel-title"><div><b>最近调用</b><small>最近 10 条模型网关请求</small></div><a @click="go('usage')">查看全部 →</a></div><div v-if="usageRecords.length" class="usage-list"><div v-for="record in usageRecords.slice(0,5)" :key="record.id" class="usage-row"><div><b>{{record.persona_slug}}</b><small>{{new Date(record.created_at).toLocaleString()}}</small></div><span>{{record.total_tokens?.toLocaleString() ?? '未统计'}} Token</span><label :class="record.status==='succeeded'?'running':'paused'">{{record.status==='succeeded'?'成功':record.status==='cancelled'?'已取消':'失败'}}</label></div></div><div v-else class="empty"><Activity :size="26"/><b>暂时没有调用记录</b><small>创建 API Key 并通过 /v1/chat/completions 发起一次请求后，这里会显示真实用量。</small></div></section>
+    <RecentUsageRecords :records="recordsState.data" :failed="recordsState.status === 'error'" :limit="recentUsageLimit"
+      @retry="loadUsageRecords" @view-all="go('usage')" />
    </template>
 
    <template v-else-if="page==='personas'">
@@ -1327,9 +1376,10 @@ async function revokeKey(key: ApiKey) {
    </template>
 
    <template v-else-if="page==='usage'">
-    <section class="metric-strip"><div><small>本月请求次数</small><b>{{usageSummary?.current_month.requests.toLocaleString() ?? '—'}}</b></div><div><small>输入 Token</small><b>{{usageSummary?.current_month.prompt_tokens.toLocaleString() ?? '—'}}</b></div><div><small>输出 Token</small><b>{{usageSummary?.current_month.completion_tokens.toLocaleString() ?? '—'}}</b></div><div><small>本月总 Token</small><b class="green-text">{{usageSummary?.current_month.total_tokens.toLocaleString() ?? '—'}}</b></div></section>
-    <section class="panel"><div class="panel-title"><div><b>用量统计</b><small>本月数据从 {{usageSummary ? new Date(usageSummary.month_start).toLocaleDateString() : '—'}} 起累计</small></div><button class="btn secondary small" @click="loadUsage(true)" :disabled="usageLoading"><Activity :size="14"/>刷新</button></div><div class="usage-mini-grid"><div><small>累计请求</small><b>{{usageSummary?.all_time.requests.toLocaleString() ?? '—'}}</b></div><div><small>累计 Token</small><b>{{usageSummary?.all_time.total_tokens.toLocaleString() ?? '—'}}</b></div><div><small>未返回 usage 的请求</small><b>{{usageSummary?.all_time.unmetered_requests.toLocaleString() ?? '—'}}</b></div></div><small class="usage-footnote">仅统计模型供应商明确返回的 Token 数量。未返回 usage 的请求会单独标记，不会估算或虚构 Token。金额和余额请到「套餐与账单」核对。</small></section>
-    <section class="panel"><div class="panel-title"><div><b>最近调用记录</b><small>记录助手、供应商模型、状态、Token 和响应时间；不保存对话正文。</small></div></div><div v-if="usageRecords.length" class="usage-list"><div v-for="record in usageRecords" :key="record.id" class="usage-row"><div><b>{{record.persona_slug}}</b><small>{{record.model_source==='platform'?'平台模型':'自定义模型'}} · {{record.model_name}} · {{new Date(record.created_at).toLocaleString()}}</small></div><span>{{record.prompt_tokens?.toLocaleString() ?? '—'}} / {{record.completion_tokens?.toLocaleString() ?? '—'}}</span><span>{{record.total_tokens?.toLocaleString() ?? '未统计'}} Token</span><label :class="record.status==='succeeded'?'running':'paused'">{{record.status==='succeeded'?'成功':record.status==='cancelled'?'已取消':'失败'}}</label><small>{{record.latency_ms.toLocaleString()}} ms</small></div></div><div v-else class="empty"><Activity :size="28"/><b>暂无模型调用记录</b><small>通过 API 接口发起一次模型请求后，真实记录会显示在这里。</small></div></section>
+    <section class="metric-strip"><div><small>本月请求次数</small><b>{{usageSummary?.current_month.requests.toLocaleString() ?? '—'}}</b></div><div><small>输入 Token</small><b>{{usageSummary?.current_month.prompt_tokens.toLocaleString() ?? '—'}}</b></div><div><small>输出 Token</small><b>{{usageSummary?.current_month.completion_tokens.toLocaleString() ?? '—'}}</b></div><div><small>本月总 Token</small><b class="green-text">{{ monthlyTokenText }}</b></div></section>
+    <section class="panel"><div class="panel-title"><div><b>用量统计</b><small>本月数据从 {{usageSummary ? new Date(usageSummary.month_start).toLocaleDateString() : '—'}} 起累计</small></div><button class="btn secondary small" @click="loadUsage" :disabled="usageLoading"><Activity :size="14"/>{{ summaryState.status === 'error' ? '重试' : '刷新' }}</button></div><div class="usage-mini-grid"><div><small>累计请求</small><b>{{usageSummary?.all_time.requests.toLocaleString() ?? '—'}}</b></div><div><small>累计 Token</small><b>{{usageSummary?.all_time.total_tokens.toLocaleString() ?? '—'}}</b></div><div><small>未返回 usage 的请求</small><b>{{usageSummary?.all_time.unmetered_requests.toLocaleString() ?? '—'}}</b></div></div><small class="usage-footnote">仅统计模型供应商明确返回的 Token 数量。未返回 usage 的请求会单独标记，不会估算或虚构 Token。金额和余额请到「套餐与账单」核对。</small></section>
+    <RecentUsageRecords detailed :records="recordsState.data" :failed="recordsState.status === 'error'" :limit="recentUsageLimit"
+      @retry="loadUsageRecords" />
    </template>
 
 
