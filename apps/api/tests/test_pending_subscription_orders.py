@@ -4,7 +4,7 @@ from uuid import UUID
 
 import pytest
 from alembic import command
-from app.models.billing import TenantSubscription
+from app.models.billing import BillingPlan, TenantSubscription
 from app.models.identity import Tenant
 from app.models.payments import PaymentOrder
 from sqlalchemy import func, inspect, select
@@ -100,10 +100,13 @@ def test_migration_preserves_old_checkout_and_guards_downgrade(pg_schema):
 
     command.upgrade(config, before)
     with Session(engine) as db:
-        tenant, tier = Tenant(name="Billing migration"), plan(8900)
-        db.add_all([tenant, tier])
+        tenant = Tenant(name="Billing migration")
+        db.add(tenant)
         db.flush()
-        tenant_id, plan_id = tenant.id, tier.id
+        tenant_id = tenant.id
+        plan_id = db.scalars(
+            select(BillingPlan.id).where(BillingPlan.code == "ai-standard-month")
+        ).one()
 
         old = pending(tenant_id, plan_id, "alipay_page")
         db.add(old)
