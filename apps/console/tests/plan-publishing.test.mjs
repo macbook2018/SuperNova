@@ -3,7 +3,9 @@ import test from 'node:test'
 import { chromium } from 'playwright-core'
 import { createServer } from 'vite'
 
-test('billing managers publish plans and tenants see the effective catalog', async t => {
+const button = (page, name) => page.getByRole('button', { name, exact: true })
+
+async function setupBilling(t) {
   const server = await createServer({
     server: { host: '127.0.0.1', port: 0 },
     define: { 'import.meta.env.VITE_API_BASE_URL': JSON.stringify('/test-api') },
@@ -16,7 +18,6 @@ test('billing managers publish plans and tenants see the effective catalog', asy
   const plans = []
   const errors = []
   const topups = []
-  const button = (page, name) => page.getByRole('button', { name, exact: true })
 
   async function enterWorkspace(account, permissions) {
     const page = await browser.newPage()
@@ -54,13 +55,14 @@ test('billing managers publish plans and tenants see the effective catalog', asy
         const payload = req.postDataJSON()
         topups.push(payload)
         return route.fulfill({ status: 201, json: {
-          id: 'recharge-' + topups.length, provider: payload.channel, state: 'pending',
+          id: 'recharge-' + topups.length, provider: payload.channel,
+          state: 'pending', amount_minor: payload.amount_minor,
         } })
       }
-      if (path.endsWith('/alipay-page')) return route.fulfill({ json: {
+      if (path === '/billing/orders/recharge-1/alipay-page') return route.fulfill({ json: {
         checkout_url: 'https://openapi.alipay.com/gateway.do?test=topup',
       } })
-      if (path.endsWith('/wechat-native')) return route.fulfill({ json: {
+      if (path === '/billing/orders/recharge-2/wechat-native') return route.fulfill({ json: {
         order_id: 'recharge-2', amount_minor: 1001, qr_image: 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"/>',
       } })
       if (path === '/usage/summary') {
@@ -76,6 +78,11 @@ test('billing managers publish plans and tenants see the effective catalog', asy
     return page
   }
 
+  return { enterWorkspace, errors, plans, topups }
+}
+
+test('billing managers publish plans and tenants see the effective catalog', async t => {
+  const { enterWorkspace, errors, plans } = await setupBilling(t)
   const manager = await enterWorkspace('manager', ['platform.billing.manage'])
   await button(manager, '套餐管理').click()
   await manager.getByText('暂无已发布套餐', { exact: true }).waitFor()
@@ -117,7 +124,7 @@ test('billing managers publish plans and tenants see the effective catalog', asy
   }
   const records = await enterWorkspace('records', ['platform.users.read', 'platform.billing.read', 'platform.billing.manage'])
   await button(records, '用户记录').click()
-  await records.getByText('records@example.invalid', { exact: true }).waitFor()
+  await records.getByRole('table').getByText('records@example.invalid', { exact: true }).waitFor()
   await button(records, '订单记录').click()
   await records.getByText('暂无订单。', { exact: true }).waitFor()
   assert.equal(await button(records, '执行对账').count(), 0)
@@ -134,7 +141,16 @@ test('billing managers publish plans and tenants see the effective catalog', asy
   await button(shopper, '微信扫码支付').waitFor()
   await shopper.getByLabel('支付方式').selectOption('alipay_page')
   await button(shopper, '支付宝支付').waitFor()
-  await shopper.getByLabel('交易类型').selectOption('topup')
+  assert.deepEqual(errors, [])
+})
+
+test('workspace owners top up directly from the billing transactions tab', async t => {
+  const { enterWorkspace, errors, topups } = await setupBilling(t)
+  const shopper = await enterWorkspace('topup-owner', [])
+  await button(shopper, '套餐与账单').click()
+  await button(shopper, '交易与账单').click()
+  assert.equal(await shopper.getByLabel('交易类型').inputValue(), 'topup')
+  await shopper.getByLabel('支付方式').selectOption('alipay_page')
   const amount = shopper.getByLabel('充值金额（CNY）')
   await amount.fill('9.99')
   await button(shopper, '支付宝支付').click()
@@ -142,7 +158,9 @@ test('billing managers publish plans and tenants see the effective catalog', asy
   assert.equal(topups.length, 0)
   await amount.fill('10')
   await button(shopper, '支付宝支付').click()
-  await shopper.getByRole('link', { name: '打开支付宝收银台' }).waitFor()
+  const checkout = shopper.getByRole('region', { name: '支付宝收银台' })
+  await checkout.getByText('支付宝支付 CNY 10.00', { exact: true }).waitFor()
+  await checkout.getByRole('link', { name: '打开支付宝收银台' }).waitFor()
   await button(shopper, '关闭').click()
   await shopper.getByLabel('支付方式').selectOption('wechat_native')
   await amount.fill('10.01')
