@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import CurrentPrincipal, DatabaseSession, Principal
 from app.billing.entitlements import check_persona_capacity
+from app.core.config import get_settings
 from app.core.secret_encryption import encrypt_provider_api_key
 from app.models.billing import PlatformModel, PlatformModelPrice, TenantBillingPolicy
 from app.models.catalog import (
@@ -373,6 +374,7 @@ def _knowledge_base_read(db: Session, item: KnowledgeBase) -> KnowledgeBaseRead:
     )
     return KnowledgeBaseRead(
         id=item.id,
+        max_upload_bytes=get_settings().knowledge_upload_limit_bytes,
         name=item.name,
         description=item.description,
         embedding_source=item.embedding_source,

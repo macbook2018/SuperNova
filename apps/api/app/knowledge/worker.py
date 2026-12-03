@@ -289,7 +289,9 @@ def _process_ingest(
         document.sha256 = digest
         db.commit()
     else:
-        body = get_object(document.object_key, settings.knowledge_max_upload_bytes)
+        body = get_object(
+            document.object_key, document.file_size_bytes or settings.knowledge_max_upload_bytes
+        )
         mime_type = validate_document_bytes(document.original_filename, document.mime_type, body)
 
     blocks = parse_document(document.original_filename, mime_type, body)

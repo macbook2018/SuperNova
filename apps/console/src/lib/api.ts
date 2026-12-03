@@ -41,6 +41,7 @@ export interface ModelProvider {
 
 export interface KnowledgeBase {
   id: string
+  max_upload_bytes?: number
   name: string
   description: string
   embedding_source: 'platform' | 'byok'

@@ -207,7 +207,8 @@ def _parse_source(doc, member, config):
     settings = get_settings()
     body = get_object(
         doc.object_key,
-        max(settings.knowledge_max_upload_bytes, settings.knowledge_max_url_bytes),
+        doc.file_size_bytes
+        or max(settings.knowledge_max_upload_bytes, settings.knowledge_max_url_bytes),
     )
     if hashlib.sha256(body).hexdigest() != member.source_sha256:
         raise ValueError("index_source_hash_mismatch")

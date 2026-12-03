@@ -7,10 +7,11 @@ from urllib.parse import quote
 from uuid import UUID, uuid4
 
 import httpx
-from fastapi import APIRouter, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import Response
 from sqlalchemy import and_, func, select
 from sqlalchemy.exc import IntegrityError
+from starlette.datastructures import UploadFile as FormFile
 
 from app.api.chunk_drafts import router as chunk_draft_router
 from app.api.deps import CurrentPrincipal, DatabaseSession
@@ -256,6 +257,26 @@ def preview_document_chunks(
         raise HTTPException(409, detail={"code": str(exc), "message": message}) from None
 
 
+def _upload_too_large(limit: int) -> HTTPException:
+    return HTTPException(413, detail={
+        "code": "file_too_large", "limit_bytes": limit,
+        "message": f"单次上传文件总大小不能超过 {limit / 1024**2:g} MB",
+    })
+
+
+async def _single_document_upload(request: Request, file: Annotated[UploadFile, File()]):
+    form = await request.form()
+    files = [part for _, part in form.multi_items() if isinstance(part, FormFile)]
+    limit = get_settings().knowledge_upload_limit_bytes
+    if sum(part.size or 0 for part in files) > limit:
+        raise _upload_too_large(limit)
+    if len(files) != 1:
+        raise HTTPException(
+            422, detail={"code": "single_document_required", "message": "每个请求只接收一份文档"}
+        )
+    return file
+
+
 @router.post(
     "/knowledge-bases/{knowledge_base_id}/documents/upload",
     response_model=KnowledgeDocumentRead,
@@ -265,7 +286,7 @@ def upload_knowledge_document(
     knowledge_base_id: UUID,
     principal: CurrentPrincipal,
     db: DatabaseSession,
-    file: Annotated[UploadFile, File()],
+    file: Annotated[UploadFile, Depends(_single_document_upload)],
 ) -> KnowledgeDocumentRead:
     knowledge_base = _get_knowledge_base(db, principal.tenant.id, knowledge_base_id, lock=True)
     settings = get_settings()
@@ -275,12 +296,10 @@ def upload_knowledge_document(
             status_code=422,
             detail={"code": "invalid_filename", "message": "文件名无效或过长"},
         )
-    body = file.file.read(settings.knowledge_max_upload_bytes + 1)
-    if len(body) > settings.knowledge_max_upload_bytes:
-        raise HTTPException(
-            status_code=413,
-            detail={"code": "file_too_large", "message": "上传文件超过知识库大小限制"},
-        )
+    limit = settings.knowledge_upload_limit_bytes
+    body = file.file.read(limit + 1)
+    if len(body) > limit:
+        raise _upload_too_large(limit)
     try:
         mime_type = validate_document_bytes(filename, file.content_type or "", body)
     except ValueError as exc:
@@ -799,7 +818,8 @@ def download_knowledge_document(
     try:
         body = get_object(
             document.object_key,
-            max(settings.knowledge_max_upload_bytes, settings.knowledge_max_url_bytes),
+            document.file_size_bytes
+            or max(settings.knowledge_max_upload_bytes, settings.knowledge_max_url_bytes),
         )
     except Exception:
         raise HTTPException(

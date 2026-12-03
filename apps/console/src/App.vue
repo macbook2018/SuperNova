@@ -229,6 +229,9 @@ const selectedKb = computed<KnowledgeBaseView>(() =>
   kbs.value[0] ??
   { id: '', name: '', description: '', embedding_source: 'platform', platform_embedding_model_id: null, embedding_provider_id: null, embedding_model_name: null, embedding_dimensions: 1536, chunk_size: 800, chunk_overlap: 120, retrieval_top_k: 5, retrieval_score_threshold: 0.15, enabled: true, documents_count: 0, created_at: '', updated_at: '', color: 'blue', docs: [] },
 )
+const maxKnowledgeUploadBytes = 20 * 1024 ** 2
+const knowledgeUploadLimit = computed(() => Math.min(selectedKb.value.max_upload_bytes ?? maxKnowledgeUploadBytes, maxKnowledgeUploadBytes))
+const knowledgeUploadLimitLabel = computed(() => `${knowledgeUploadLimit.value / 1024 ** 2} MB`)
 const linkedPersonas = computed(() =>
   personas.value.filter(persona => persona.knowledge_base_ids.includes(selectedKb.value.id)),
 )
@@ -907,6 +910,10 @@ function upload() {
   input.onchange = () => {
     const files = Array.from(input.files ?? [])
     if (!files.length || view !== kbView) return
+    if (files.reduce((total, file) => total + file.size, 0) > knowledgeUploadLimit.value) {
+      notify(`单次上传文件总大小不能超过 ${knowledgeUploadLimitLabel.value}，请重新选择。`)
+      return
+    }
     void updateKnowledge(async kbId => {
       for (const file of files) {
         if (currentTenant.value?.id !== tenantId) throw new Error('工作空间已切换')
@@ -1132,7 +1139,7 @@ async function revokeKey(key: ApiKey) {
    </template>
 
    <PlatformOrderRecords v-else-if="page==='platformOrders' && platformBillingRead" :can-manage="platformBillingManage" :can-read-users="platformUsersRead" />
-   <PlatformAccessView v-else-if="page==='platformUsers' && platformUsersRead" directory-only :can-read-users="true" :can-read-tenants="platformTenantsRead" />
+   <PlatformAccessView v-else-if="page==='platformUsers' && platformUsersRead" directory-only :can-read-users="true" :can-read-tenants="platformTenantsRead" :can-grant-membership="platformBillingManage" />
    <PlatformAdminView v-else-if="page==='platformAdmin'" />
    <PlatformAccessView v-else-if="page==='platformAccess'" :can-manage="platformRbacManage" :can-audit="platformAuditRead" :can-read-users="platformUsersRead" :can-read-tenants="platformTenantsRead" :can-manage-tenants="platformTenantsManage" :can-read-analytics="platformAnalyticsRead" :can-read-operations="platformOperationsRead" />
 
@@ -1167,7 +1174,7 @@ async function revokeKey(key: ApiKey) {
      <div><small>活动切片</small><b>{{knowledgeUsage?.active_chunks.toLocaleString() ?? '—'}}</b></div>
     </section>
     <section class="panel">
-     <div class="panel-title"><div><b>文档管理</b><small>支持 PDF、DOCX、PPTX、XLSX、TXT、Markdown、CSV、HTML；单文件默认上限 25 MB。</small></div><div class="heading-actions"><button class="btn secondary small" @click="importKnowledgeUrl" :disabled="knowledgeBusy">导入网页 URL</button><button class="btn primary small" @click="upload" :disabled="knowledgeBusy"><Upload :size="14"/>上传文件</button><button class="btn secondary small" @click="reindexAllKnowledgeBase" :disabled="knowledgeBusy">全部重建索引</button><button class="btn secondary small" @click="loadKnowledgeDetail(true)" :disabled="knowledgeBusy"><Activity :size="14"/>刷新</button></div></div>
+     <div class="panel-title"><div><b>文档管理</b><small>支持 PDF、DOCX、PPTX、XLSX、TXT、Markdown、CSV 和 HTML。单次可选多份文件，合计不超过 {{ knowledgeUploadLimitLabel }}。</small></div><div class="heading-actions"><button class="btn secondary small" @click="importKnowledgeUrl" :disabled="knowledgeBusy">导入网页 URL</button><button class="btn primary small" @click="upload" :disabled="knowledgeBusy"><Upload :size="14"/>上传文件</button><button class="btn secondary small" @click="reindexAllKnowledgeBase" :disabled="knowledgeBusy">全部重建索引</button><button class="btn secondary small" @click="loadKnowledgeDetail(true)" :disabled="knowledgeBusy"><Activity :size="14"/>刷新</button></div></div>
      <div v-if="knowledgeBusy && !knowledgeDocuments.length" class="empty"><Activity :size="25"/><b>正在读取知识库</b></div>
      <div v-else-if="knowledgeLoadError" class="empty" role="alert"><AlertCircle :size="24"/><b>{{knowledgeLoadError}}</b><button class="btn secondary small" @click="loadKnowledgeDetail()">重试</button></div>
      <div v-else-if="knowledgeDocuments.length" class="usage-list">
@@ -1251,7 +1258,7 @@ async function revokeKey(key: ApiKey) {
     <template v-else>
     <section class="metric-strip">
      <div><small>当前套餐</small><b class="small-metric">{{billingEntitlements?.subscription?.plan_name ?? (billingEntitlements?.legacy_unmetered?'历史 BYOK':'未开通')}}</b></div>
-     <div><small>订阅状态</small><b class="small-metric">{{billingEntitlements?.subscription?.status==='sandbox'?'测试订阅':['active','wechat_paid','alipay_paid'].includes(billingEntitlements?.subscription?.status ?? '')?'有效':billingEntitlements?.subscription?.status==='trialing'?'试用':billingEntitlements?.legacy_unmetered?'兼容模式':'未订阅'}}</b></div>
+     <div><small>订阅状态</small><b class="small-metric">{{billingEntitlements?.subscription?.status==='sandbox'?'测试订阅':['active','wechat_paid','alipay_paid','granted'].includes(billingEntitlements?.subscription?.status ?? '')?'有效':billingEntitlements?.subscription?.status==='trialing'?'试用':billingEntitlements?.legacy_unmetered?'兼容模式':'未订阅'}}</b></div>
      <div><small>{{pointQuota?'本月剩余 AI 点数':'API 请求剩余'}}</small><b>{{billingEntitlements?.legacy_unmetered?'不限':(pointQuota ?? apiRequestQuota)?.remaining_units.toLocaleString() ?? '—'}}</b></div>
      <div><small>可用平台模型</small><b>{{platformModels.length}}</b></div>
     </section>

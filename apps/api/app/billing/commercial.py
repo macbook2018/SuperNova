@@ -39,8 +39,8 @@ def _error(status: int, code: str, message: str) -> HTTPException:
 
 def current_subscription_statuses() -> tuple[str, ...]:
     if simulator_enabled():
-        return ("active", "trialing", "sandbox")
-    return ("active", "trialing", "wechat_paid", "alipay_paid")
+        return ("active", "trialing", "granted", "sandbox")
+    return ("active", "trialing", "granted", "wechat_paid", "alipay_paid")
 
 
 def _lock_tenant(db: Session, tenant_id: UUID):
@@ -67,7 +67,7 @@ def _add_months(start: datetime, count: int) -> datetime:
     return start.replace(year=year, month=month + 1, day=day)
 
 
-def _period_end(start: datetime, interval: str) -> datetime:
+def subscription_period_end(start: datetime, interval: str) -> datetime:
     return _add_months(start, 12 if interval == "year" else 1)
 
 
@@ -98,7 +98,7 @@ def quote_subscription(db: Session, tenant_id: UUID, kind: str, plan_id: UUID):
         if last:
             raise _error(409, "subscription_exists", "已有已付套餐，请选择续费或变更套餐")
     elif kind in {"renew", "upgrade", "downgrade"}:
-        valid = {"wechat_paid", "alipay_paid"} if wallet_mode() == "live" else {"sandbox"}
+        valid = renewable_term_statuses(wallet_mode() == "live")
         if not last or last.status not in valid:
             raise _error(409, "sandbox_subscription_required", "请先购买当前渠道的套餐")
         previous = db.get(BillingPlan, last.plan_id)
@@ -131,6 +131,10 @@ def quote_subscription(db: Session, tenant_id: UUID, kind: str, plan_id: UUID):
     )
 
 
+def renewable_term_statuses(live: bool) -> set[str]:
+    return {"granted", "wechat_paid", "alipay_paid"} if live else {"granted", "sandbox"}
+
+
 def subscription_term_conflicts(db: Session, order, now: datetime) -> bool:
     last = latest_subscription_term(db, order.tenant_id, now)
     anchor = order.pricing_snapshot.get("previous_term_id")
@@ -138,7 +142,7 @@ def subscription_term_conflicts(db: Session, order, now: datetime) -> bool:
         return last is not None
     previous = db.get(TenantSubscription, UUID(anchor))
     live = getattr(order, "provider", "") in {"wechat_native", "alipay_page"}
-    valid = {"wechat_paid", "alipay_paid"} if live else {"sandbox"}
+    valid = renewable_term_statuses(live)
     return (
         previous is None or previous.status not in valid
         or (last is not None and last.id != previous.id)
@@ -173,7 +177,7 @@ def apply_subscription_payment(db: Session, order):
             getattr(order, "provider", ""), "sandbox"
         ),
         current_period_start=start,
-        current_period_end=_period_end(start, snap["billing_interval"]),
+        current_period_end=subscription_period_end(start, snap["billing_interval"]),
     )
     db.add(term)
     db.flush()
@@ -312,7 +316,9 @@ def prepaid_resource_allowed(policy, subscription, entitlement) -> bool:
         and policy.overage_wallet_mode == wallet_mode()
         and (
             subscription.status == "sandbox" and wallet_mode() == "sandbox"
-            or subscription.status in {"wechat_paid", "alipay_paid", "active", "trialing"}
+            or subscription.status in {
+                "wechat_paid", "alipay_paid", "active", "trialing", "granted"
+            }
             and wallet_mode() == "live" and entitlement.resource_code == "ai_points"
         )
         and policy.overage_enabled
