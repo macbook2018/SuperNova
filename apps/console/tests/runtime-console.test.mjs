@@ -21,9 +21,9 @@ test('tenant console manages an instance and retries the same chat delivery safe
   const user = { id: 'user', display_name: '用户', email: 'tenant@example.invalid' }
   const tenant = { id: 'tenant', name: '测试工作空间', role: 'owner' }
   const personas = [
-    { id: 'first', name: '第一个人格', enabled: true },
-    { id: 'second', name: '第二个人格', enabled: true },
-    { id: 'disabled', name: '停用的人格', enabled: false },
+    { id: 'first', name: '第一个助手', enabled: true },
+    { id: 'second', name: '第二个助手', enabled: true },
+    { id: 'disabled', name: '停用的助手', enabled: false },
   ]
   await page.addInitScript(session => {
     localStorage.setItem('supernova.auth.session.v1', JSON.stringify(session))
@@ -82,8 +82,8 @@ test('tenant console manages an instance and retries the same chat delivery safe
   })
   await page.goto(server.resolvedUrls.local[0])
   const button = name => page.getByRole('button', { name, exact: true })
-  await button('微信渠道').click()
-  await page.getByText('还没有微信渠道', { exact: true }).waitFor()
+  await button('微信账号').click()
+  await page.getByText('还没有微信账号', { exact: true }).waitFor()
   await button('绑定账号').click()
   assert.equal(await page.getByLabel('接入方式').inputValue(), '个人微信')
   assert.equal(await page.getByLabel('接入方式').isEditable(), false)
@@ -92,15 +92,15 @@ test('tenant console manages an instance and retries the same chat delivery safe
   await button('取消').click()
   await button('机器人实例').click()
   await page.getByLabel('实例名称').fill('测试机器人')
-  const persona = page.getByLabel('绑定人格')
+  const persona = page.getByLabel('绑定助手')
   await persona.selectOption('first')
   assert.equal(await persona.locator('option[value=disabled]').count(), 0)
   await button('创建实例').click()
   await page.getByRole('heading', { name: '测试机器人' }).waitFor()
   await button('编辑配置').click()
-  await page.getByLabel('改绑人格').selectOption('second')
+  await page.getByLabel('改绑助手').selectOption('second')
   await button('保存配置').click()
-  await page.locator('dd', { hasText: '第二个人格' }).waitFor()
+  await page.locator('dd', { hasText: '第二个助手' }).waitFor()
   await button('启动').click()
   await page.getByLabel('测试消息').fill('问候')
   assert.equal(await button('编辑配置').isDisabled(), true)

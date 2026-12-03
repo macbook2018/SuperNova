@@ -6,7 +6,7 @@ export const orderNames: Record<OrderKind, string> = {
 }
 
 export const resourceNames: Record<string, string> = {
-  ai_points: '每月 AI 点数', persona_slots: '人格数量上限',
+  ai_points: '每月 AI 点数', persona_slots: '助手数量上限',
   api_requests: 'API 请求', platform_model_requests: '平台模型请求',
   platform_input_tokens: '平台输入 Token', platform_output_tokens: '平台输出 Token',
 }

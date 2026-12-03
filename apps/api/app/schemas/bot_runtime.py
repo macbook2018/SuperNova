@@ -52,7 +52,7 @@ class BotInstanceUpdate(BaseModel):
         if ("name" in self.model_fields_set and self.name is None) or (
             "persona_id" in self.model_fields_set and self.persona_id is None
         ):
-            raise ValueError("名称与人格不能为空")
+            raise ValueError("名称与助手不能为空")
         if self.name is not None:
             self.name = _trim_required(self.name)
         return self

@@ -40,7 +40,7 @@ function price(plan: BillingPlan) {
           <button class="btn primary buy" :disabled="!canBuy || plan.subscription_price_minor < 1" @click="$emit('select', plan)">{{ canBuy ? '选择套餐并支付' : '请管理员购买' }}</button>
         </article>
       </div>
-      <p v-if="plans.some(plan => plan.entitlements.some(item => item.resource_code === 'ai_points'))" class="points-note">所有人格共享每月点数。每个输入 Token 扣 1 点，输出扣 4 点。授权后超额每百万点 8 元，余额 10 元起充。</p>
+      <p v-if="plans.some(plan => plan.entitlements.some(item => item.resource_code === 'ai_points'))" class="points-note">所有助手共享每月点数。每个输入 Token 扣 1 点，输出扣 4 点。授权后超额每百万点 8 元，余额 10 元起充。</p>
     </template>
     <div v-else class="empty"><b>暂无已发布套餐</b><small>平台发布并生效的套餐会显示在这里。</small></div>
   </section>

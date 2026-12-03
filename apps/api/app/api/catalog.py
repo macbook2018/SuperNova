@@ -30,7 +30,7 @@ from app.schemas.catalog import (
     PersonaUpdate,
 )
 
-router = APIRouter(tags=["人格、模型供应商与知识库"])
+router = APIRouter(tags=["助手、模型供应商与知识库"])
 
 
 def _not_found(resource: str) -> HTTPException:
@@ -349,7 +349,7 @@ def delete_model_provider(
         ).limit(1)
     )
     if used is not None:
-        raise _conflict("model_provider_in_use", "该供应商仍被人格使用，请先修改相关人格配置")
+        raise _conflict("model_provider_in_use", "该供应商仍被助手使用，请先修改相关助手配置")
     db.delete(provider)
     try:
         db.commit()
@@ -357,7 +357,7 @@ def delete_model_provider(
         db.rollback()
         raise _conflict(
             "model_provider_in_use",
-            "该供应商仍被人格使用，请先修改相关人格配置",
+            "该供应商仍被助手使用，请先修改相关助手配置",
         ) from None
 
 
@@ -426,7 +426,7 @@ def _validate_knowledge_embedding_config(
                 status_code=422,
                 detail={
                     "code": "embedding_source_conflict",
-                    "message": "BYOK Embedding 不能绑定平台模型",
+                    "message": "自定义 Embedding 不能绑定平台模型",
                 },
             )
         if embedding_provider_id is None or not embedding_model_name:
@@ -434,7 +434,7 @@ def _validate_knowledge_embedding_config(
                 status_code=422,
                 detail={
                     "code": "embedding_provider_required",
-                    "message": "BYOK Embedding 必须选择供应商并填写模型名称",
+                    "message": "自定义 Embedding 必须选择供应商并填写模型名称",
                 },
             )
         provider = _get_provider(db, principal, embedding_provider_id)
@@ -653,7 +653,10 @@ def create_persona(
         if payload.model_name is None:
             raise HTTPException(
                 status_code=422,
-                detail={"code": "model_name_required", "message": "BYOK 模式必须填写上游模型名称"},
+                detail={
+                    "code": "model_name_required",
+                    "message": "使用自定义模型时必须填写上游模型名称",
+                },
             )
         model_name = payload.model_name
         provider_id = payload.provider_id
@@ -702,7 +705,7 @@ def create_persona(
         db.commit()
     except IntegrityError:
         db.rollback()
-        raise _conflict("persona_slug_exists", "同一工作空间内的人格调用标识不能重复") from None
+        raise _conflict("persona_slug_exists", "同一工作空间内的助手调用标识不能重复") from None
     db.refresh(persona)
     return _persona_read(db, principal, persona)
 
@@ -779,7 +782,10 @@ def update_persona(
         if updates.get("model_name", persona.model_name) is None:
             raise HTTPException(
                 status_code=422,
-                detail={"code": "model_name_required", "message": "BYOK 模式必须填写上游模型名称"},
+                detail={
+                    "code": "model_name_required",
+                    "message": "使用自定义模型时必须填写上游模型名称",
+                },
             )
     if "knowledge_base_ids" in payload.model_fields_set:
         knowledge_base_ids = _validate_knowledge_bases(
@@ -816,7 +822,7 @@ def update_persona(
         db.commit()
     except IntegrityError:
         db.rollback()
-        raise _conflict("persona_slug_exists", "同一工作空间内的人格调用标识不能重复") from None
+        raise _conflict("persona_slug_exists", "同一工作空间内的助手调用标识不能重复") from None
     db.refresh(persona)
     return _persona_read(db, principal, persona)
 
@@ -846,4 +852,4 @@ def delete_persona(
         db.commit()
     except IntegrityError:
         db.rollback()
-        raise _conflict("persona_in_use", "请先将绑定该人格的渠道切换到其他人格") from None
+        raise _conflict("persona_in_use", "请先将绑定该助手的渠道切换到其他助手") from None

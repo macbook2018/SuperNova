@@ -95,6 +95,32 @@ async function setupBilling(t) {
   return { enterWorkspace, errors, plans, orderRequests, knowledgeBases }
 }
 
+test('workspace navigation, page titles and assistant settings use the same labels', async t => {
+  const { enterWorkspace, errors } = await setupBilling(t)
+  const page = await enterWorkspace('workspace-owner', [])
+  const nav = page.getByRole('navigation')
+  for (const group of ['工作空间', '模型设置', '开发者中心']) {
+    await nav.getByText(group, { exact: true }).waitFor()
+  }
+  for (const title of ['数据看板', '知识库', '微信账号', '聊天记录分析', '自定义模型', 'API 接口', '套餐与账单', '消耗记录', 'AI助手设定']) {
+    await button(nav, title).click()
+    await page.getByRole('heading', { level: 1, name: title, exact: true }).waitFor()
+    assert.equal(await page.locator('.crumb b').innerText(), title)
+  }
+
+  await page.getByPlaceholder('搜索助手名称或调用标识...').waitFor()
+  await button(page, '新建助手').click()
+  await page.getByLabel('助手名称').waitFor()
+  await page.getByLabel('助手简介').waitFor()
+  const source = page.getByLabel('模型来源')
+  await source.selectOption({ label: '自定义模型' })
+  assert.equal(await source.inputValue(), 'byok')
+  assert.doesNotMatch(await page.locator('.modal').innerText(), /人格|BYOK|\bPersona\b/i)
+  await button(page, '保存助手').click()
+  await page.getByText('请填写助手名称、调用标识和系统提示词', { exact: true }).waitFor()
+  assert.deepEqual(errors, [])
+})
+
 test('user management grants a plan to the selected workspace and displays its expiry', async t => {
   const { enterWorkspace, errors, plans } = await setupBilling(t)
   plans.push({ id: 'monthly', name: '标准版', revision: 1, billing_interval: 'month', status: 'active' })
@@ -181,7 +207,7 @@ test('billing managers publish plans and tenants see the effective catalog', asy
   await manager.getByLabel('计费周期').selectOption('year')
   await manager.getByLabel('每期价格（人民币元）').fill('219.39')
   const quotas = [
-    ['人格数量上限', 'persona_slots', 2], ['每月 AI 点数', 'ai_points', 1234],
+    ['助手数量上限', 'persona_slots', 2], ['每月 AI 点数', 'ai_points', 1234],
   ]
   for (const [label, , units] of quotas) await manager.getByLabel(label).fill(String(units))
   await button(manager, '发布套餐').click()

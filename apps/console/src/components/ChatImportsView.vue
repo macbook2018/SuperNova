@@ -122,7 +122,7 @@ async function loadAnalysisConfig() {
     if (!publishKnowledgeBaseId.value) publishKnowledgeBaseId.value = knowledgeData.find(item => item.enabled)?.id ?? ''
     if (!modelData.length && providers.value.length) analysisModelSource.value = 'byok'
   } catch (error) {
-    notify(error instanceof Error ? error.message : '读取分析模型配置失败')
+    notify(error instanceof Error ? error.message : '读取分析模型设置失败')
   }
 }
 
@@ -192,7 +192,7 @@ async function startAnalysis(job: ChatImportJob) {
     await request('/chat-imports/' + job.id + '/analyze', 'POST', body)
     await loadAnalysis(job.id, true)
     await loadJobs(true)
-    notify('Persona 与 FAQ 提炼任务已进入队列')
+    notify('助手风格与 FAQ 提炼任务已进入队列')
   } catch (error) {
     notify(error instanceof Error ? error.message : '启动聊天提炼失败')
   } finally {
@@ -211,9 +211,9 @@ async function savePersonaDraft() {
       system_prompt_suggestion: draft.system_prompt_suggestion,
     })
     await loadAnalysis(selectedAnalysisJobId.value, true)
-    notify('Persona 草稿已保存，状态已回到待审核')
+    notify('助手草稿已保存，状态已回到待审核')
   } catch (error) {
-    notify(error instanceof Error ? error.message : '保存 Persona 草稿失败')
+    notify(error instanceof Error ? error.message : '保存助手草稿失败')
   } finally {
     personaReviewBusy.value = false
   }
@@ -226,9 +226,9 @@ async function reviewPersona(action: 'approve' | 'reject') {
   try {
     await request('/persona-drafts/' + draft.id + '/' + action, 'POST', {})
     await loadAnalysis(selectedAnalysisJobId.value, true)
-    notify(action === 'approve' ? 'Persona 草稿已批准' : 'Persona 草稿已拒绝')
+    notify(action === 'approve' ? '助手草稿已批准' : '助手草稿已拒绝')
   } catch (error) {
-    notify(error instanceof Error ? error.message : 'Persona 审核操作失败')
+    notify(error instanceof Error ? error.message : '助手草稿审核失败')
   } finally {
     personaReviewBusy.value = false
   }
@@ -237,12 +237,12 @@ async function reviewPersona(action: 'approve' | 'reject') {
 async function applyPersonaDraft() {
   const draft = analysisBundle.value?.persona_draft
   if (!draft || !selectedPersonaId.value) {
-    notify('请选择要应用学习结果的 Persona')
+    notify('请选择要应用学习结果的助手')
     return
   }
   if (
     personaApplyMode.value === 'replace'
-    && !window.confirm('替换会覆盖目标 Persona 当前的 system_prompt，确定继续吗？')
+    && !window.confirm('替换会覆盖目标助手当前的系统提示词，确定继续吗？')
   ) return
   personaReviewBusy.value = true
   try {
@@ -256,9 +256,9 @@ async function applyPersonaDraft() {
       item.id === latest.id ? { ...item, updated_at: new Date().toISOString() } : item,
     )
     await loadAnalysis(selectedAnalysisJobId.value, true)
-    notify('Persona 已应用学习结果')
+    notify('学习结果已应用到助手')
   } catch (error) {
-    notify(error instanceof Error ? error.message : '应用 Persona 失败')
+    notify(error instanceof Error ? error.message : '应用到助手失败')
   } finally {
     personaReviewBusy.value = false
   }
@@ -654,7 +654,7 @@ onUnmounted(() => {
                 </div>
                 <p v-if="job.error_summary" class="chat-job-error">{{ job.error_summary }}</p>
                 <small v-if="job.status === 'ready_for_analysis'" class="chat-analysis-hint">
-                  本人身份已确认，可以开始 Persona 人格学习与 FAQ 提取。
+                  本人身份已确认，可以开始 助手风格学习与 FAQ 提取。
                 </small>
               </div>
               <div class="chat-job-actions">
@@ -691,7 +691,7 @@ onUnmounted(() => {
           <div class="panel-title">
             <div>
               <b>提炼模型设置</b>
-              <small>选择用于 Persona 学习和 FAQ 提取的大模型；支持平台模型与自带 API Key。</small>
+              <small>选择用于助手风格学习和 FAQ 提取的大模型；支持平台模型与自带 API Key。</small>
             </div>
             <span class="chat-counter">仅分析已确认本人的数据</span>
           </div>
@@ -700,7 +700,7 @@ onUnmounted(() => {
               模型来源
               <select v-model="analysisModelSource">
                 <option value="platform">平台模型</option>
-                <option value="byok">自带 API Key（BYOK）</option>
+                <option value="byok">自定义模型</option>
               </select>
             </label>
             <label v-if="analysisModelSource === 'platform'">
@@ -729,17 +729,17 @@ onUnmounted(() => {
             </template>
           </div>
           <p v-if="analysisModelSource === 'platform' && !platformModels.length" class="chat-analysis-hint">
-            当前没有可用的平台模型，请配置平台模型价格与凭据，或切换到 BYOK。
+            当前没有可用的平台模型，请配置平台模型价格与凭据，或切换到自定义模型。
           </p>
           <p v-if="analysisModelSource === 'byok' && !providers.length" class="chat-analysis-hint">
-            当前没有已启用且配置 API Key 的供应商，请先到「模型供应商」添加。
+            当前没有已启用且配置 API Key 的供应商，请先到「自定义模型」添加供应商。
           </p>
         </section>
 
         <section v-if="selectedAnalysisJobId && analysisBundle" class="panel chat-learning-results">
           <div class="panel-title">
             <div>
-              <b>Persona 与 FAQ 学习结果</b>
+              <b>助手风格与 FAQ 学习结果</b>
               <small>
                 {{ analysisBundle.analysis_job
                   ? analysisStatusLabel(analysisBundle.analysis_job.status) + ' · ' + analysisBundle.analysis_job.model_name
@@ -767,7 +767,7 @@ onUnmounted(() => {
             <section v-if="analysisBundle.persona_draft" class="chat-review-section">
               <div class="chat-review-heading">
                 <div>
-                  <b>6.2 Persona 人格学习草稿</b>
+                  <b>6.2 助手风格学习草稿</b>
                   <small>{{ reviewStatusLabel(analysisBundle.persona_draft.status) }} · 基于 {{ analysisBundle.persona_draft.evidence_message_count }} 条本人消息</small>
                 </div>
                 <span class="chat-review-status">{{ reviewStatusLabel(analysisBundle.persona_draft.status) }}</span>
@@ -778,7 +778,7 @@ onUnmounted(() => {
                 <pre>{{ JSON.stringify(analysisBundle.persona_draft.profile_json, null, 2) }}</pre>
               </details>
               <label class="chat-review-field">
-                Persona 提示词建议
+                助手提示词建议
                 <textarea v-model="analysisBundle.persona_draft.system_prompt_suggestion" rows="7" maxlength="20000"></textarea>
               </label>
               <div class="chat-review-actions">
@@ -800,9 +800,9 @@ onUnmounted(() => {
               </div>
               <div v-if="analysisBundle.persona_draft.status === 'approved'" class="chat-persona-apply">
                 <label>
-                  应用到现有 Persona
+                  应用到现有助手
                   <select v-model="selectedPersonaId">
-                    <option value="">请选择目标 Persona</option>
+                    <option value="">请选择目标助手</option>
                     <option v-for="item in personas" :key="item.id" :value="item.id">
                       {{ item.name }} · {{ item.slug }}
                     </option>
@@ -820,7 +820,7 @@ onUnmounted(() => {
                 </button>
               </div>
               <p v-if="analysisBundle.persona_draft.status === 'applied'" class="chat-analysis-hint">
-                已应用到 Persona ID：{{ analysisBundle.persona_draft.applied_persona_id }}
+                已应用到助手 ID：{{ analysisBundle.persona_draft.applied_persona_id }}
               </p>
             </section>
 
@@ -951,7 +951,7 @@ onUnmounted(() => {
 
       <section v-else class="panel empty chat-no-source">
         <Database :size="34" /><b>选择或创建一个来源账号</b>
-        <small>每个微信登录账号使用独立的 Source Account ID。聊天文本仅用于提炼人格设定和知识库，不作为聊天记录保存。</small>
+        <small>每个微信登录账号使用独立的 Source Account ID。聊天文本仅用于提炼助手设定和知识库，不作为聊天记录保存。</small>
         <button class="btn primary" @click="sourceModal = true"><Plus :size="15" />创建来源账号</button>
       </section>
     </div>

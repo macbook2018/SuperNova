@@ -656,9 +656,9 @@ def search_persona_knowledge(
         select(Persona).where(Persona.id == persona_id, Persona.tenant_id == tenant_id)
     )
     if persona is None:
-        raise HTTPException(404, detail={"code": "persona_not_found", "message": "人格不存在"})
+        raise HTTPException(404, detail={"code": "persona_not_found", "message": "助手不存在"})
     if not persona.enabled:
-        raise HTTPException(409, detail={"code": "persona_disabled", "message": "人格已停用"})
+        raise HTTPException(409, detail={"code": "persona_disabled", "message": "助手已停用"})
     options = {}
     current = ChatMessage(role="user", content=payload.query)
     turns = [*payload.history, current]

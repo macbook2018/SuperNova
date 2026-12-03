@@ -5,7 +5,7 @@ import { positiveMinor } from '../lib/billing'
 
 const emit = defineEmits<{ published: [plan: BillingPlan] }>()
 const resources = [
-  { code: 'persona_slots', label: '人格数量上限', unit: '个' },
+  { code: 'persona_slots', label: '助手数量上限', unit: '个' },
   { code: 'ai_points', label: '每月 AI 点数', unit: '点' },
 ] as const
 
@@ -88,7 +88,7 @@ async function publish() {
       </fieldset>
       <fieldset :disabled="busy" class="publisher-fields">
         <legend>每期资源额度</legend>
-        <p class="publisher-hint">所有人格共享每月点数。年付分 12 个订阅月发放，每月刷新。平台模型每个输入 Token 扣 1 点，输出扣 4 点；授权后超额每百万点 8 元。</p>
+        <p class="publisher-hint">所有助手共享每月点数。年付分 12 个订阅月发放，每月刷新。平台模型每个输入 Token 扣 1 点，输出扣 4 点；授权后超额每百万点 8 元。</p>
         <div class="publisher-grid">
           <label v-for="resource in form.quotas" :key="resource.code">{{ resource.label }}
             <input v-model.trim="resource.amount" :name="resource.code" inputmode="numeric" required>

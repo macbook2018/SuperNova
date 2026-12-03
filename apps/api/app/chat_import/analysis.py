@@ -219,7 +219,7 @@ def _faq_fingerprint(question: str, answer: str) -> str:
 
 def _persona_system_prompt(profile: dict[str, Any], summary: str) -> str:
     sections = [
-        "你是一个根据真实表达样本整理出来的 AI 人格。",
+        "你是一个根据真实表达样本整理出来的 AI 助手。",
         "遵循以下可观察的表达特征，不要编造个人经历、身份或事实。",
         f"风格摘要：{summary}",
     ]

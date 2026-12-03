@@ -437,9 +437,9 @@ function errorMessage(payload: unknown, fallback: string): string {
     }
     if (Array.isArray(detail)) {
       const fieldNames: Record<string, string> = {
-        name: '人格名称',
+        name: '助手名称',
         slug: '调用标识',
-        description: '人格简介',
+        description: '助手简介',
         system_prompt: '系统提示词',
         provider_id: '模型供应商',
         model_name: '模型名称',

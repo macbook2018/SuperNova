@@ -42,8 +42,8 @@ async function search() {
 
 <template>
   <details class="full persona-search">
-    <summary>测试人格知识检索</summary>
-    <p>使用已保存的人格和关联知识库，按实际引用顺序显示结果。每次测试会调用查询向量模型。</p>
+    <summary>测试助手知识检索</summary>
+    <p>使用已保存的助手和关联知识库，按实际引用顺序显示结果。每次测试会调用查询向量模型。</p>
     <label v-if="followupEnabled" class="previous">上一轮客户问题（可选）
       <input v-model="previous" maxlength="4000" placeholder="例如：专业版能退货吗？">
     </label>
