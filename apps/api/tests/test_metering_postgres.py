@@ -59,7 +59,7 @@ def postgres_session_factory():
         admin_engine.dispose()
 
 
-@pytest.mark.parametrize("resource", ["api_requests", "chat_rounds"])
+@pytest.mark.parametrize("resource", ["api_requests", "trial_tokens"])
 def test_postgres_row_lock_prevents_concurrent_quota_overbooking(
     postgres_session_factory, resource,
 ) -> None:
@@ -133,7 +133,7 @@ def test_postgres_row_lock_prevents_concurrent_quota_overbooking(
                     request_hash=(key.encode().hex() + "0" * 64)[:64],
                     model_source="byok",
                     input_token_reservation=0,
-                    output_token_reservation=0,
+                    output_token_reservation=1,
                     price_version_id=None,
                 )
                 return "reserved"

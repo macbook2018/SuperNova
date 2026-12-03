@@ -45,6 +45,7 @@ class ReservationDecision:
     reservation_id: UUID
     replay_response: dict | None = None
     replay_status: int | None = None
+    output_limit: int | None = None
 
 
 def estimate_input_token_upper_bound(messages: list[dict]) -> int:
@@ -281,8 +282,10 @@ def reserve_gateway_request(
         if model_source == "platform" and reserve_platform_tokens:
             requested["ai_points"] = ai_points(input_token_reservation, output_token_reservation)
 
-    if "chat_rounds" in entitlements:
-        requested = {"chat_rounds": 1} if chat_request else {}
+    output_limit = None
+    if "trial_tokens" in entitlements:
+        token_budget = input_token_reservation + output_token_reservation
+        requested = {"trial_tokens": token_budget} if chat_request else {}
 
     _, price = _currency_and_price(
         db,
@@ -308,7 +311,7 @@ def reserve_gateway_request(
             end,
             resource_code,
             sandbox_term=(
-                subscription.id if monthly_points or resource_code == "chat_rounds"
+                subscription.id if monthly_points or resource_code == "trial_tokens"
                 or subscription.status == "sandbox" else None
             ),
         )
@@ -321,12 +324,17 @@ def reserve_gateway_request(
             resource_code=resource_code,
         )
         limit = _effective_limit(entitlement)
-        if used + held + units > limit:
-            if resource_code == "chat_rounds":
+        if resource_code == "trial_tokens":
+            available_output = limit - used - held - input_token_reservation
+            if available_output <= 0:
                 raise HTTPException(429, {
                     "code": "quota_exceeded",
-                    "message": "30 轮试用额度已用完或正在使用，请开通付费套餐。",
+                    "message": "剩余试用 Token 不足以处理本次对话，请缩短上下文或开通套餐。",
                 })
+            output_limit = min(output_token_reservation, available_output)
+            requested[resource_code] = input_token_reservation + output_limit
+            continue
+        if used + held + units > limit:
             overage_resources[resource_code] = reserve_resource(
                 policy=policy, subscription=subscription, entitlement=entitlement,
                 price=price, used=used, held=held, units=units,
@@ -380,7 +388,7 @@ def reserve_gateway_request(
         if existing is not None:
             return _existing_decision(existing, request_hash)
         raise
-    return ReservationDecision(reservation_id=reservation.id)
+    return ReservationDecision(reservation_id=reservation.id, output_limit=output_limit)
 
 
 def _record_event(
@@ -674,7 +682,7 @@ def finalize_gateway_request(
             ]:
                 reserved_item = item_by_code.get(resource_code)
                 reserved_units = reserved_item.reserved_units if reserved_item else 0
-                if "ai_points" in item_by_code or "chat_rounds" in item_by_code:
+                if {"ai_points", "trial_tokens", "chat_rounds"}.intersection(item_by_code):
                     reserved_units = quantity  # Raw tokens are observed separately from points.
                 included = min(quantity, reserved_units)
                 overage = max(0, quantity - included)
@@ -758,6 +766,8 @@ def finalize_gateway_request(
                 if resource_code == "platform_input_tokens"
                 else trusted_usage["completion_tokens"]
             )
+            if resource_code == "trial_tokens":
+                actual = trusted_usage["prompt_tokens"] + trusted_usage["completion_tokens"]
             if resource_code == "ai_points":
                 actual = ai_points(
                     trusted_usage["prompt_tokens"], trusted_usage["completion_tokens"]
@@ -1123,12 +1133,17 @@ def settle_unknown_reservation_with_usage(
                 "message": "只有 usage 未知的预留记录可以人工补录结算",
             },
         )
-    if reservation.model_source != "platform":
+    if reservation.model_source != "platform" and not db.scalar(
+        select(BillingReservationItem.id).where(
+            BillingReservationItem.reservation_id == reservation.id,
+            BillingReservationItem.resource_code == "trial_tokens",
+        )
+    ):
         raise HTTPException(
             status_code=409,
             detail={
                 "code": "manual_token_settlement_not_applicable",
-                "message": "只有平台模型的未知 Token 用量需要人工补录结算",
+                "message": "该预留没有需要补录的 Token 用量",
             },
         )
     if reservation.usage_record_id is None:

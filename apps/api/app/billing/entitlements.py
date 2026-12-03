@@ -82,7 +82,18 @@ def _period_usage(
 ) -> int:
     if resource_code == "persona_slots":
         return db.scalar(select(func.count(Persona.id)).where(Persona.tenant_id == tenant_id))
-    if resource_code in {"ai_points", "chat_rounds"}:
+    if resource_code == "trial_tokens":
+        # Actual chat usage also includes calls admitted under the former round quota.
+        return int(db.scalar(
+            select(func.coalesce(
+                func.sum(UsageRecord.prompt_tokens + UsageRecord.completion_tokens), 0
+            ))
+            .join(BillingReservation, BillingReservation.usage_record_id == UsageRecord.id)
+            .where(BillingReservation.tenant_id == tenant_id,
+                   BillingReservation.subscription_id == sandbox_term,
+                   UsageRecord.request_type == "chat")
+        ))
+    if resource_code == "ai_points":
         return int(db.scalar(
             select(func.coalesce(func.sum(BillingReservationItem.consumed_units), 0))
             .join(
@@ -192,18 +203,18 @@ def require_current_subscription(db: Session, tenant_id: UUID):
     return current
 
 
-def check_trial_rounds(db: Session, tenant_id: UUID) -> None:
+def check_trial_tokens(db: Session, tenant_id: UUID) -> None:
     term, plan = require_current_subscription(db, tenant_id)
     if not plan.admin_only:
         return
-    item = _entitlement_map(db, plan.id)["chat_rounds"]
+    item = _entitlement_map(db, plan.id)["trial_tokens"]
     start, end = term.current_period_start, term.current_period_end
-    used = _period_usage(db, tenant_id, start, end, "chat_rounds", sandbox_term=term.id)
+    used = _period_usage(db, tenant_id, start, end, "trial_tokens", sandbox_term=term.id)
     held = _reserved_usage(db, tenant_id=tenant_id, subscription_id=term.id,
-                           period_start=start, period_end=end, resource_code="chat_rounds")
+                           period_start=start, period_end=end, resource_code="trial_tokens")
     if used + held >= _effective_limit(item):
         raise HTTPException(429, {"code": "quota_exceeded",
-                                  "message": "30 轮试用额度已用完或正在使用，请开通付费套餐。"})
+                                  "message": "试用 Token 已用完或正在使用，请稍后重试或开通套餐。"})
 
 
 def check_persona_capacity(db: Session, tenant_id: UUID) -> None:
@@ -242,7 +253,7 @@ def build_entitlement_snapshot(db: Session, tenant_id: UUID) -> BillingEntitleme
             code,
             sandbox_term=(
                 subscription.id
-                if subscription.status == "sandbox" or code in {"ai_points", "chat_rounds"}
+                if subscription.status == "sandbox" or code in {"ai_points", "trial_tokens"}
                 else None
             ),
         )
@@ -295,8 +306,8 @@ def check_gateway_entitlements(
         )
     if "ai_points" in entitlements:
         required = ["ai_points"] if model_source == "platform" else []
-    if "chat_rounds" in entitlements:
-        required = ["chat_rounds"]
+    if "trial_tokens" in entitlements:
+        required = ["trial_tokens"]
     for code in required:
         item = entitlements.get(code)
         if item is None:
@@ -315,7 +326,7 @@ def check_gateway_entitlements(
             code,
             sandbox_term=(
                 subscription.id
-                if subscription.status == "sandbox" or code in {"ai_points", "chat_rounds"}
+                if subscription.status == "sandbox" or code in {"ai_points", "trial_tokens"}
                 else None
             ),
         )

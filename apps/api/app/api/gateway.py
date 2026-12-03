@@ -38,7 +38,7 @@ from app.audio.silk import (
 from app.billing.credentials import resolve_platform_api_key
 from app.billing.entitlements import (
     check_gateway_entitlements,
-    check_trial_rounds,
+    check_trial_tokens,
     require_current_subscription,
 )
 from app.billing.metering import (
@@ -859,7 +859,7 @@ def _transcribe_audio(
             status_code=existing.replay_status or 200,
         )
 
-    check_trial_rounds(db, principal.tenant.id)
+    check_trial_tokens(db, principal.tenant.id)
     upstream_api_key = resolve_platform_api_key(credential_ref)
     _validate_provider_target(base_url)
     endpoint = _audio_transcriptions_url(base_url)
@@ -1222,7 +1222,7 @@ def _gateway_chat(
             status_code=existing.replay_status or 200,
         )
 
-    check_trial_rounds(db, principal.tenant.id)
+    check_trial_tokens(db, principal.tenant.id)
     rag_context = ""
     citations: list[dict] = []
     latest_user_message = next(
@@ -1305,6 +1305,9 @@ def _gateway_chat(
             status_code=reservation.replay_status or 200,
         )
     reservation_id = reservation.reservation_id
+
+    if reservation.output_limit is not None:
+        upstream_payload["max_tokens"] = reservation.output_limit
 
     endpoint = resolved.endpoint
     headers = {

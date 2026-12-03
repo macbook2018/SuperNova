@@ -81,7 +81,7 @@ async function grant() {
       <label for="grant-plan">会员套餐</label>
       <select id="grant-plan" v-model="planId" required>
         <option value="" disabled>请选择套餐</option>
-        <option v-for="plan in plans" :key="plan.id" :value="plan.id">{{ plan.name }} v{{ plan.revision }} · {{ plan.billing_interval === 'day' ? '24 小时 / 30 轮 / 1 个助手' : plan.billing_interval === 'year' ? '年付' : '月付' }}</option>
+        <option v-for="plan in plans" :key="plan.id" :value="plan.id">{{ plan.name }} v{{ plan.revision }} · {{ plan.billing_interval === 'day' ? `24 小时 / ${plan.entitlements.find(item => item.resource_code === 'trial_tokens')?.included_units.toLocaleString('en-US')} Token / 1 个助手` : plan.billing_interval === 'year' ? '年付' : '月付' }}</option>
       </select>
       <small v-if="!plans.length && !error">暂无已发布且生效的套餐。</small>
       <label v-if="!trial" for="grant-duration">有效期</label>
