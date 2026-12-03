@@ -167,3 +167,45 @@ def test_grant_membership_applies_plan_quotas_and_extends_once(workspace):
         db.commit()
     assert ok(client.get(path, headers=_headers(staff))) == []
     assert client.post(path, headers=hdr, json=payload).status_code == 404
+
+
+def test_private_trial_grant_catalog_and_purchase(workspace):
+    from fastapi import HTTPException
+
+    client, sessions = workspace
+    staff = _register(client, "trial-admin@example.com")
+    buyer = _register(client, "trial-member@example.com")
+    tenant = UUID(buyer["tenant"]["id"])
+    with sessions() as db:
+        role = _seed_role(db, code="trials", name="Trials",
+                          permissions=("platform.users.read", "platform.billing.manage"))
+        _assign_role(db, user_id=UUID(staff["user"]["id"]), role=role)
+        trial, paid = plan(0, "admin-trial-day"), plan(8900, "paid")
+        trial.admin_only, trial.billing_interval = True, "day"
+        db.add_all([trial, paid])
+        db.commit()
+        trial_id, paid_id = trial.id, paid.id
+    assert all(p["id"] != str(trial_id) for p in ok(client.get(
+        "/billing/plans", headers=_headers(buyer))))
+    assert client.get("/admin/billing/plans", headers=_headers(buyer)).status_code == 403
+    assert str(trial_id) in {p["id"] for p in ok(client.get(
+        "/admin/billing/plans", headers=_headers(staff)))}
+    payload = {"tenant_id": str(tenant), "plan_id": str(trial_id)}
+    path = f"/admin/billing/users/{buyer['user']['id']}/membership"
+    headers = {**_headers(staff), "Idempotency-Key": str(uuid4())}
+    response = ok(client.post(path, headers=headers, json=payload))
+    assert response["status"] == "trialing"
+    assert (datetime.fromisoformat(response["current_period_end"])
+            - datetime.fromisoformat(response["current_period_start"])) == timedelta(days=1)
+    assert ok(client.post(path, headers=headers, json=payload))["id"] == response["id"]
+    assert client.post(path, headers={**headers, "Idempotency-Key": str(uuid4())},
+                       json=payload).status_code == 409
+    with sessions() as db:
+        for kind in ("purchase", "renew", "upgrade", "downgrade"):
+            try:
+                quote_subscription(db, tenant, kind, trial_id)
+            except HTTPException as exc:
+                assert exc.detail["code"] == "plan_unavailable"
+            else:
+                raise AssertionError("trial must never be purchasable")
+        assert quote_subscription(db, tenant, "purchase", paid_id)[0] == 8900

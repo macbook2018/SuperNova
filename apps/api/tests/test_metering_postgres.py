@@ -59,8 +59,9 @@ def postgres_session_factory():
         admin_engine.dispose()
 
 
+@pytest.mark.parametrize("resource", ["api_requests", "chat_rounds"])
 def test_postgres_row_lock_prevents_concurrent_quota_overbooking(
-    postgres_session_factory,
+    postgres_session_factory, resource,
 ) -> None:
     tenant_id = uuid4()
     plan_id = uuid4()
@@ -99,7 +100,7 @@ def test_postgres_row_lock_prevents_concurrent_quota_overbooking(
             BillingPlanEntitlement(
                 id=uuid4(),
                 plan_id=plan_id,
-                resource_code="api_requests",
+                resource_code=resource,
                 unit="requests",
                 included_units=1,
                 hard_limit_units=1,

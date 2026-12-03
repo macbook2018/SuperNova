@@ -48,7 +48,6 @@ class Settings(BaseSettings):
     platform_credentials_json: str = "{}"
     billing_sandbox_overage_enabled: bool = False
     billing_sandbox_overage_effective_at: datetime | None = None
-    billing_subscription_enforcement_enabled: bool = True
     alipay_page_enabled: bool = False
     alipay_notify_url: str = ""
     wechat_native_enabled: bool = False

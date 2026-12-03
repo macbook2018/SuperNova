@@ -84,11 +84,24 @@ def list_billing_plans(
     principal: CurrentPrincipal,
     db: DatabaseSession,
 ) -> list[BillingPlanRead]:
-    plans = db.scalars(
+    return _effective_plans(db, include_private=False)
+
+
+@router.get("/admin/billing/plans", response_model=list[BillingPlanRead])
+def list_grant_plans(principal: CurrentPrincipal, db: DatabaseSession):
+    require_platform_permission(principal, "platform.billing.manage")
+    return _effective_plans(db, include_private=True)
+
+
+def _effective_plans(db, *, include_private):
+    query = (
         select(BillingPlan)
         .where(BillingPlan.status == "active")
         .order_by(BillingPlan.subscription_price_minor.asc(), BillingPlan.code.asc())
-    ).all()
+    )
+    if not include_private:
+        query = query.where(BillingPlan.admin_only.is_(False))
+    plans = db.scalars(query).all()
     now = datetime.now(UTC)
     return [_plan_read(db, plan) for plan in plans if plan_is_effective(plan, now)]
 
@@ -200,6 +213,8 @@ def assign_tenant_subscription(
             detail={"code": "tenant_not_found", "message": "工作空间不存在"},
         )
     plan = db.get(BillingPlan, payload.plan_id)
+    if plan and plan.admin_only:
+        raise HTTPException(409, detail="请在用户管理中开通试用套餐")
     if plan is None or plan.status != "active":
         raise HTTPException(
             status_code=409,

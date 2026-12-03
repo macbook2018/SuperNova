@@ -38,7 +38,7 @@ class BillingPlan(Base):
         CheckConstraint("effective_until > effective_from", name="ck_plan_sales_window"),
         CheckConstraint("subscription_price_minor >= 0", name="ck_billing_plan_price"),
         CheckConstraint(
-            "billing_interval IN ('month', 'year')",
+            "billing_interval IN ('day', 'month', 'year')",
             name="ck_billing_plan_interval",
         ),
     )
@@ -47,6 +47,7 @@ class BillingPlan(Base):
     code: Mapped[str] = mapped_column(String(48), nullable=False)
     revision: Mapped[int] = mapped_column(Integer, nullable=False)
     name: Mapped[str] = mapped_column(String(100), nullable=False)
+    admin_only: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     billing_interval: Mapped[str] = mapped_column(String(12), nullable=False)
     currency: Mapped[str] = mapped_column(String(3), nullable=False)
     effective_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

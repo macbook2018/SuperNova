@@ -287,7 +287,7 @@ def test_small_charges_round_cumulatively(db):
     )
 
 
-def test_paid_terms_renew_change_cancel_and_legacy_restore(db, monkeypatch):
+def test_paid_terms_renew_change_cancel_and_block_after_refund(db, monkeypatch):
     tenant, actor, first, _ = setup_tenant(db, legacy=True)
     current = db.get(TenantSubscription, first.subscription_id)
     premium = plan(2000, "premium")
@@ -329,11 +329,15 @@ def test_paid_terms_renew_change_cancel_and_legacy_restore(db, monkeypatch):
     db.commit()
     assert current.status == "refunded"
     assert get_current_subscription(db, tenant) is None
-    assert reserve(db, tenant, "legacy-after-refund")
+    with pytest.raises(HTTPException) as denied:
+        reserve(db, tenant, "legacy-after-refund")
+    assert denied.value.detail["code"] == "subscription_required"
     monkeypatch.setenv("SUPERNOVA_PAYMENT_SIMULATOR_ENABLED", "false")
     get_settings.cache_clear()
     assert get_current_subscription(db, tenant, last.current_period_start) is None
-    assert reserve(db, tenant, "legacy-after-pause")
+    with pytest.raises(HTTPException) as denied:
+        reserve(db, tenant, "legacy-after-pause")
+    assert denied.value.detail["code"] == "subscription_required"
 
 
 def test_concurrent_prepaid_holds_postgres(pg_sessions):

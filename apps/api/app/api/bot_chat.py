@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.bot_runtime import _get_bot
 from app.api.deps import CurrentPrincipal, DatabaseSession
+from app.billing.entitlements import require_current_subscription
 from app.core.config import get_settings
 from app.runtime.ingress import ingress_key, signed_headers
 from app.schemas.knowledge import PersonaKnowledgeCitation
@@ -35,6 +36,7 @@ async def chat_with_bot(
     idempotency_key: Annotated[UUID | None, Header(alias="Idempotency-Key")] = None,
 ) -> BotChatResponse:
     bot = _get_bot(db, principal, bot_id)
+    require_current_subscription(db, principal.tenant.id)
     if bot.desired_state != "running" or bot.actual_state != "running":
         raise HTTPException(409, detail={"code": "runtime_not_ready", "message": "请等待实例启动"})
     try:

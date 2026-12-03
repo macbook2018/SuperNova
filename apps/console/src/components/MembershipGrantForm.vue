@@ -19,6 +19,7 @@ const error = ref('')
 const dialog = ref<HTMLDialogElement | null>(null)
 const path = `/admin/billing/users/${encodeURIComponent(props.user.id)}/membership`
 const selectedWorkspace = computed(() => workspaces.value.find(item => item.id === tenantId.value))
+const trial = computed(() => plans.value.find(item => item.id === planId.value)?.billing_interval === 'day')
 const dateFormat = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', dateStyle: 'medium', timeStyle: 'short', hour12: false,
 })
@@ -27,7 +28,7 @@ onMounted(async () => {
   dialog.value?.showModal()
   try {
     const [targets, catalog] = await Promise.all([
-      apiRequest<Workspace[]>(path), apiRequest<BillingPlan[]>('/billing/plans'),
+      apiRequest<Workspace[]>(path), apiRequest<BillingPlan[]>('/admin/billing/plans'),
     ])
     workspaces.value = targets
     plans.value = catalog
@@ -46,7 +47,7 @@ async function grant() {
   saving.value = true
   try {
     const start = selectedWorkspace.value.term_ends_at
-    const end = duration.value === 'custom' ? new Date(expiry.value + '+08:00') : null
+    const end = !trial.value && duration.value === 'custom' ? new Date(expiry.value + '+08:00') : null
     if (end && (!Number.isFinite(end.getTime()) || end.getTime() <= Math.max(Date.now(), start ? Date.parse(start) : 0))) {
       throw new Error('到期时间必须晚于本次会员生效时间')
     }
@@ -80,18 +81,19 @@ async function grant() {
       <label for="grant-plan">会员套餐</label>
       <select id="grant-plan" v-model="planId" required>
         <option value="" disabled>请选择套餐</option>
-        <option v-for="plan in plans" :key="plan.id" :value="plan.id">{{ plan.name }} v{{ plan.revision }} · {{ plan.billing_interval === 'year' ? '年付' : '月付' }}</option>
+        <option v-for="plan in plans" :key="plan.id" :value="plan.id">{{ plan.name }} v{{ plan.revision }} · {{ plan.billing_interval === 'day' ? '24 小时 / 30 轮 / 1 个助手' : plan.billing_interval === 'year' ? '年付' : '月付' }}</option>
       </select>
       <small v-if="!plans.length && !error">暂无已发布且生效的套餐。</small>
-      <label for="grant-duration">有效期</label>
-      <select id="grant-duration" v-model="duration"><option value="plan">一个套餐周期</option><option value="custom">自定义到期时间</option></select>
-      <small v-if="selectedWorkspace">{{ selectedWorkspace.term_ends_at ? '新周期从 ' + dateFormat.format(new Date(selectedWorkspace.term_ends_at)) + '（北京时间）开始。' : '确认后立即生效。' }}</small>
-      <label v-if="duration === 'custom'">到期时间（北京）<input v-model="expiry" type="datetime-local" required></label>
+      <label v-if="!trial" for="grant-duration">有效期</label>
+      <select v-if="!trial" id="grant-duration" v-model="duration"><option value="plan">一个套餐周期</option><option value="custom">自定义到期时间</option></select>
+      <small v-if="trial">{{ selectedWorkspace?.term_ends_at ? '该工作空间已有有效套餐。' : '确认后立即生效，24 小时后自动到期。' }}</small>
+      <small v-else-if="selectedWorkspace">{{ selectedWorkspace.term_ends_at ? '新周期从 ' + dateFormat.format(new Date(selectedWorkspace.term_ends_at)) + '（北京时间）开始。' : '确认后立即生效。' }}</small>
+      <label v-if="!trial && duration === 'custom'">到期时间（北京）<input v-model="expiry" type="datetime-local" required></label>
       <label>开通备注（选填）<input v-model="reason" maxlength="300"></label>
       <p v-if="error" role="alert">{{ error }}</p>
       <footer>
         <button type="button" class="btn secondary" :disabled="saving" @click="emit('close')">取消</button>
-        <button class="btn primary" :disabled="saving || !tenantId || !planId">{{ saving ? '正在开通…' : '确认开通' }}</button>
+        <button class="btn primary" :disabled="saving || !tenantId || !planId || Boolean(trial && selectedWorkspace?.term_ends_at)">{{ saving ? '正在开通…' : '确认开通' }}</button>
       </footer>
     </form>
     <button v-if="loading" type="button" class="btn secondary" @click="emit('close')">取消</button>

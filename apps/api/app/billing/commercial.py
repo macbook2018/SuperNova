@@ -1,7 +1,7 @@
 """Test merchant entitlement terms and prospective prepaid overage authorization."""
 
 from calendar import monthrange
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -68,6 +68,8 @@ def _add_months(start: datetime, count: int) -> datetime:
 
 
 def subscription_period_end(start: datetime, interval: str) -> datetime:
+    if interval == "day":
+        return start + timedelta(days=1)
     return _add_months(start, 12 if interval == "year" else 1)
 
 
@@ -88,12 +90,14 @@ def ai_points(prompt: int, completion: int) -> int:
 def quote_subscription(db: Session, tenant_id: UUID, kind: str, plan_id: UUID):
     now = datetime.now(UTC)
     plan = db.get(BillingPlan, plan_id)
-    if plan is None or not plan_is_effective(plan, now):
+    if plan is None or plan.admin_only or not plan_is_effective(plan, now):
         raise _error(409, "plan_unavailable", "请选择已生效的已发布套餐版本")
     policy = db.get(TenantBillingPolicy, tenant_id)
     if policy and policy.currency != plan.currency:
         raise _error(409, "currency_mismatch", "套餐币种与工作空间结算币种不一致")
     last = latest_subscription_term(db, tenant_id, now)
+    if last and db.get(BillingPlan, last.plan_id).admin_only:
+        last = None
     if kind == "purchase":
         if last:
             raise _error(409, "subscription_exists", "已有已付套餐，请选择续费或变更套餐")
@@ -139,7 +143,7 @@ def subscription_term_conflicts(db: Session, order, now: datetime) -> bool:
     last = latest_subscription_term(db, order.tenant_id, now)
     anchor = order.pricing_snapshot.get("previous_term_id")
     if not anchor:
-        return last is not None
+        return last is not None and not db.get(BillingPlan, last.plan_id).admin_only
     previous = db.get(TenantSubscription, UUID(anchor))
     live = getattr(order, "provider", "") in {"wechat_native", "alipay_page"}
     valid = renewable_term_statuses(live)
@@ -167,6 +171,9 @@ def apply_subscription_payment(db: Session, order):
             )
         )
         return
+    last = latest_subscription_term(db, order.tenant_id, now)
+    if last and db.get(BillingPlan, last.plan_id).admin_only:
+        last.status = "expired"
     start = now
     if snap.get("previous_term_id"):
         start = max(now, datetime.fromisoformat(snap["starts_at"]))
@@ -186,7 +193,7 @@ def apply_subscription_payment(db: Session, order):
     if db.get(TenantBillingPolicy, order.tenant_id) is None:
         db.add(
             TenantBillingPolicy(
-                tenant_id=order.tenant_id, currency=order.currency, legacy_byok_compatible=True
+                tenant_id=order.tenant_id, currency=order.currency, legacy_byok_compatible=False
             )
         )
 
@@ -258,7 +265,7 @@ def set_overage_policy(
         raise _error(409, "sandbox_overage_disabled", "超额计费尚未启用或未到生效时间")
     policy = db.get(TenantBillingPolicy, tenant_id)
     if policy is None:
-        policy = TenantBillingPolicy(tenant_id=tenant_id, legacy_byok_compatible=True)
+        policy = TenantBillingPolicy(tenant_id=tenant_id, legacy_byok_compatible=False)
         db.add(policy)
     codes = sorted(set(resource_codes))
     if (policy.overage_wallet_mode, policy.overage_enabled, policy.overage_budget_minor,
