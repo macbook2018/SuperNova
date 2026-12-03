@@ -155,7 +155,7 @@ def payment_webhook(
 @router.post("/billing/orders/{order_id}/wechat-native")
 def wechat_checkout(order_id: UUID, principal: BillingManager, db: DatabaseSession):
     provider = get_native_provider()
-    order = payments._locked_order(db, principal.tenant.id, order_id)
+    order = payments.order_for_checkout(db, principal.tenant.id, order_id)
     checkout = provider.checkout(order)
     db.commit()
     return checkout
@@ -184,7 +184,7 @@ def wechat_notify(request: Request, db: DatabaseSession,
 @router.post("/billing/orders/{order_id}/alipay-page")
 def alipay_checkout(order_id: UUID, principal: BillingManager, db: DatabaseSession):
     provider = get_alipay_provider()
-    order = payments._locked_order(db, principal.tenant.id, order_id)
+    order = payments.order_for_checkout(db, principal.tenant.id, order_id)
     return provider.checkout(order)
 
 

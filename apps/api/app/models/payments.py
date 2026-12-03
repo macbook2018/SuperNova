@@ -15,7 +15,6 @@ from sqlalchemy import (
     UniqueConstraint,
     Uuid,
     func,
-    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -45,13 +44,6 @@ class PaymentOrder(Base):
             name="ck_payment_order_state",
         ),
         Index("ix_payment_orders_merchant_day", "provider", "merchant_id", "paid_at"),
-        Index(
-            "uq_payment_pending_plan",
-            "tenant_id",
-            unique=True,
-            postgresql_where=text("kind <> 'topup' AND state = 'pending'"),
-            sqlite_where=text("kind <> 'topup' AND state = 'pending'"),
-        ),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)

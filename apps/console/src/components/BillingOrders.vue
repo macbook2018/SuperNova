@@ -135,6 +135,7 @@ async function showPayment(order: PaymentOrder) {
   if (order.provider === 'alipay_page') {
     stopCheckout()
     const result = await apiRequest<{checkout_url: string}>(`/billing/orders/${order.id}/alipay-page`, { method: 'POST' })
+    if (disposed) return
     const target = new URL(result.checkout_url)
     if (target.origin !== 'https://openapi.alipay.com' || target.pathname !== '/gateway.do') throw new Error('支付宝收银台地址无效')
     alipayLink.value = target.href
@@ -148,18 +149,11 @@ async function createOrder() {
   const payload = kind.value === 'topup'
     ? { kind: kind.value, amount_minor: positiveMinor(topup.value, digits.value) }
     : { kind: kind.value, plan_id: planId.value }
-  const pending = kind.value !== 'topup' && statement.value?.orders.find(row =>
-    row.state === 'pending' && row.kind !== 'topup' && row.plan_id === planId.value)
-  if (pending) {
-    notice.value = '此套餐已有待支付订单，已打开原订单。'
-    await showPayment(pending)
-    return
-  }
   const body = policy.value.simulator_enabled ? payload : { ...payload, channel: channel.value }
+  stopCheckout()
   const order = await submitPayment<PaymentOrder>(props.tenant.id, '/billing/orders', body)
   notice.value = `订单已创建 · ${order.id}`
   topup.value = ''
-  planId.value = ''
   await load(0)
   await showPayment(order)
 }
@@ -261,7 +255,7 @@ onMounted(() => perform(async () => {
         :value="topup" @input="topup = ($event.target as HTMLInputElement).value"
         required type="number" :min="policy?.currency === 'CNY' ? 10 : undefined" :step="10 ** -digits" :placeholder="policy?.currency === 'CNY' ? '10 元起充' : ''"></label>
       <label v-else>套餐版本<select v-model="planId" required><option value="" disabled>请选择套餐</option><option v-for="plan in eligiblePlans" :key="plan.id" :value="plan.id">{{plan.name}} v{{plan.revision}} · {{amountLabel(plan.subscription_price_minor, plan.currency, plan.currency_exponent)}} / {{plan.billing_interval === 'month' ? '月' : '年'}}</option></select></label>
-      <label v-if="!policy?.simulator_enabled">支付方式<select v-model="channel">
+      <label v-if="!policy?.simulator_enabled">支付方式<select v-model="channel" :disabled="busy" @change="stopCheckout">
         <option v-if="policy?.wechat_native_enabled" value="wechat_native">微信支付</option>
         <option :disabled="!policy?.alipay_page_enabled" value="alipay_page">{{ policy?.alipay_page_enabled ? '支付宝' : '支付宝（暂未开放）' }}</option>
       </select></label>
@@ -297,7 +291,7 @@ onMounted(() => perform(async () => {
         <td>{{ amountLabel(row.amount_minor, row.currency, row.currency_exponent) }}<small v-if="row.refunded_minor">已退 {{ amountLabel(row.refunded_minor, row.currency, row.currency_exponent) }}</small></td>
         <td>{{ stateLabel(row.state) }}<small v-if="row.benefit_status === 'conflict' && row.state !== 'refunded'">已付款，权益周期冲突，可申请退款。</small></td>
         <td><div v-if="owner" class="billing-actions">
-          <button v-if="row.provider === 'wechat_native' && row.state === 'pending' && policy?.wechat_native_enabled" class="btn secondary small" :disabled="busy" @click="perform(() => openCheckout(row.id))">扫码支付</button>
+          <button v-if="row.provider === 'wechat_native' && row.state === 'pending' && policy?.wechat_native_enabled" class="btn secondary small" :disabled="busy" @click="perform(() => openCheckout(row.id))">继续微信支付</button>
           <button v-if="row.provider === 'alipay_page' && row.state === 'pending' && policy?.alipay_page_enabled" class="btn secondary small" :disabled="busy" @click="perform(() => showPayment(row))">继续支付宝支付</button>
           <button v-if="row.provider === 'alipay_page'" class="btn secondary small" :disabled="busy" @click="refresh()">刷新状态</button>
           <button v-else class="btn secondary small" :disabled="busy || !(policy?.simulator_enabled || policy?.wechat_native_enabled || policy?.alipay_page_enabled)" @click="perform(() => queryOrder(row.id))">查单</button>

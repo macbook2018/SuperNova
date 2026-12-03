@@ -131,28 +131,26 @@ def quote_subscription(db: Session, tenant_id: UUID, kind: str, plan_id: UUID):
     )
 
 
+def subscription_term_conflicts(db: Session, order, now: datetime) -> bool:
+    last = latest_subscription_term(db, order.tenant_id, now)
+    anchor = order.pricing_snapshot.get("previous_term_id")
+    if not anchor:
+        return last is not None
+    previous = db.get(TenantSubscription, UUID(anchor))
+    live = getattr(order, "provider", "") in {"wechat_native", "alipay_page"}
+    valid = {"wechat_paid", "alipay_paid"} if live else {"sandbox"}
+    return (
+        previous is None or previous.status not in valid
+        or (last is not None and last.id != previous.id)
+    )
+
+
 def apply_subscription_payment(db: Session, order):
     if order.subscription_id:
         return
     now = datetime.now(UTC)
     snap = order.pricing_snapshot
-    last = latest_subscription_term(db, order.tenant_id, now)
-    paid_status = {"wechat_native": "wechat_paid", "alipay_page": "alipay_paid"}.get(
-        getattr(order, "provider", ""), "sandbox"
-    )
-    anchor = snap.get("previous_term_id")
-    if anchor:
-        previous = db.get(TenantSubscription, UUID(anchor))
-        stale = (
-            previous is None
-            or previous.status not in (
-                {"sandbox"} if paid_status == "sandbox" else {"wechat_paid", "alipay_paid"}
-            )
-            or (last is not None and last.id != previous.id)
-        )
-    else:
-        stale = last is not None
-    if stale:
+    if subscription_term_conflicts(db, order, now):
         order.pricing_snapshot = {**snap, "benefit_status": "conflict"}
         db.add(
             BillingAuditEvent(
@@ -165,11 +163,15 @@ def apply_subscription_payment(db: Session, order):
             )
         )
         return
-    start = max(now, datetime.fromisoformat(snap["starts_at"])) if anchor else now
+    start = now
+    if snap.get("previous_term_id"):
+        start = max(now, datetime.fromisoformat(snap["starts_at"]))
     term = TenantSubscription(
         tenant_id=order.tenant_id,
         plan_id=order.plan_id,
-        status=paid_status,
+        status={"wechat_native": "wechat_paid", "alipay_page": "alipay_paid"}.get(
+            getattr(order, "provider", ""), "sandbox"
+        ),
         current_period_start=start,
         current_period_end=_period_end(start, snap["billing_interval"]),
     )

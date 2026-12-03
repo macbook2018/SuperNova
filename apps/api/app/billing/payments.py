@@ -1,6 +1,7 @@
 """Order and refund state transitions. The caller commits once after successful completion."""
 
 import hashlib
+from datetime import UTC, datetime
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -41,6 +42,17 @@ def _locked_order(db: Session, tenant_id: UUID, order_id: UUID) -> PaymentOrder:
     )
     if order is None:
         raise HTTPException(status_code=404, detail="payment_order_not_found")
+    return order
+
+
+def order_for_checkout(db: Session, tenant_id: UUID, order_id: UUID) -> PaymentOrder:
+    order = _locked_order(db, tenant_id, order_id)
+    if (
+        order.state == "pending"
+        and order.kind != "topup"
+        and commercial.subscription_term_conflicts(db, order, datetime.now(UTC))
+    ):
+        raise HTTPException(409, detail="此订单对应的套餐周期已变更，请刷新账单查看当前订阅。")
     return order
 
 
@@ -100,17 +112,6 @@ def create_order(
             )
         snapshot = {"revision": 1, "kind": "topup"}
     else:
-        if (
-            db.scalar(
-                select(PaymentOrder.id).where(
-                    PaymentOrder.tenant_id == tenant_id,
-                    PaymentOrder.kind != "topup",
-                    PaymentOrder.state == "pending",
-                )
-            )
-            is not None
-        ):
-            raise HTTPException(status_code=409, detail="pending_subscription_order")
         amount_minor, currency, snapshot = commercial.quote_subscription(
             db, tenant_id, kind, plan_id
         )

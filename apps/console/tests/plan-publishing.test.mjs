@@ -17,9 +17,10 @@ async function setupBilling(t) {
 
   const plans = []
   const errors = []
-  const topups = []
+  const orderRequests = []
 
   async function enterWorkspace(account, permissions) {
+    const orders = []
     const page = await browser.newPage()
     page.on('pageerror', error => errors.push(error.message))
     const user = { id: account, display_name: account, email: account + '@example.invalid' }
@@ -47,24 +48,35 @@ async function setupBilling(t) {
         currency: 'CNY', balance_minor: 0, pending_refunds_minor: 0, overage_budget_minor: 0,
         overage_resource_codes: [], wechat_native_enabled: true, alipay_page_enabled: true,
       } })
-      if (path === '/billing/statement') return route.fulfill({ json: { orders: [], ledger: [] } })
+      if (path === '/billing/statement') return route.fulfill({ json: { orders, ledger: [] } })
       if (path === '/billing/entitlements') return route.fulfill({ json: {
         legacy_unmetered: false, subscription: null, resources: [],
       } })
       if (path === '/billing/orders' && req.method() === 'POST') {
         const payload = req.postDataJSON()
-        topups.push(payload)
-        return route.fulfill({ status: 201, json: {
-          id: 'recharge-' + topups.length, provider: payload.channel,
-          state: 'pending', amount_minor: payload.amount_minor,
+        orderRequests.push(payload)
+        const plan = plans.find(item => item.id === payload.plan_id)
+        const order = {
+          id: 'order-' + orderRequests.length, kind: payload.kind, plan_id: payload.plan_id ?? null,
+          provider: payload.channel, state: 'pending', refunds: [], currency: 'CNY', currency_exponent: 2,
+          amount_minor: payload.amount_minor ?? plan.subscription_price_minor,
+        }
+        orders.unshift(order)
+        return route.fulfill({ status: 201, json: order })
+      }
+      if (path.startsWith('/billing/orders/')) {
+        const [, , , id, checkout] = path.split('/')
+        const order = orders.find(item => item.id === id)
+        if (!order) return route.fulfill({ status: 404 })
+        if (!checkout) return route.fulfill({ json: order })
+        if (checkout !== order.provider.replace('_', '-')) return route.fulfill({ status: 409 })
+        if (checkout === 'alipay-page') return route.fulfill({ json: {
+          checkout_url: 'https://openapi.alipay.com/gateway.do?order=' + id,
+        } })
+        return route.fulfill({ json: {
+          order_id: id, amount_minor: order.amount_minor, qr_image: 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"/>',
         } })
       }
-      if (path === '/billing/orders/recharge-1/alipay-page') return route.fulfill({ json: {
-        checkout_url: 'https://openapi.alipay.com/gateway.do?test=topup',
-      } })
-      if (path === '/billing/orders/recharge-2/wechat-native') return route.fulfill({ json: {
-        order_id: 'recharge-2', amount_minor: 1001, qr_image: 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"/>',
-      } })
       if (path === '/usage/summary') {
         return route.fulfill({ contentType: 'application/json', body: 'null' })
       }
@@ -78,7 +90,7 @@ async function setupBilling(t) {
     return page
   }
 
-  return { enterWorkspace, errors, plans, topups }
+  return { enterWorkspace, errors, plans, orderRequests }
 }
 
 test('billing managers publish plans and tenants see the effective catalog', async t => {
@@ -145,7 +157,7 @@ test('billing managers publish plans and tenants see the effective catalog', asy
 })
 
 test('workspace owners top up directly from the billing transactions tab', async t => {
-  const { enterWorkspace, errors, topups } = await setupBilling(t)
+  const { enterWorkspace, errors, orderRequests } = await setupBilling(t)
   const shopper = await enterWorkspace('topup-owner', [])
   await button(shopper, '套餐与账单').click()
   await button(shopper, '交易与账单').click()
@@ -155,7 +167,7 @@ test('workspace owners top up directly from the billing transactions tab', async
   await amount.fill('9.99')
   await button(shopper, '支付宝支付').click()
   assert.equal(await amount.evaluate(input => input.validity.rangeUnderflow), true)
-  assert.equal(topups.length, 0)
+  assert.equal(orderRequests.length, 0)
   await amount.fill('10')
   await button(shopper, '支付宝支付').click()
   const checkout = shopper.getByRole('region', { name: '支付宝收银台' })
@@ -166,9 +178,43 @@ test('workspace owners top up directly from the billing transactions tab', async
   await amount.fill('10.01')
   await button(shopper, '微信扫码支付').click()
   await shopper.getByRole('img', { name: '微信支付订单二维码' }).waitFor()
-  assert.deepEqual(topups, [
+  assert.deepEqual(orderRequests, [
     { kind: 'topup', amount_minor: 1000, channel: 'alipay_page' },
     { kind: 'topup', amount_minor: 1001, channel: 'wechat_native' },
+  ])
+  assert.deepEqual(errors, [])
+})
+
+test('an unpaid Alipay plan order can coexist with a new WeChat checkout', async t => {
+  const { enterWorkspace, errors, plans, orderRequests } = await setupBilling(t)
+  const plan = {
+    id: 'standard', code: 'standard', name: '标准版', revision: 1, status: 'active',
+    billing_interval: 'month', currency: 'CNY', currency_exponent: 2, subscription_price_minor: 8900, entitlements: [],
+  }
+  plans.push(plan)
+  const page = await enterWorkspace('plan-buyer', [])
+  await button(page, '套餐与账单').click()
+  await button(page, '选择套餐并支付').click()
+  const channel = page.getByLabel('支付方式')
+  await channel.selectOption('alipay_page')
+  await button(page, '支付宝支付').click()
+  const cashier = page.getByRole('region', { name: '支付宝收银台' })
+  const qr = page.getByRole('region', { name: '微信支付二维码' })
+  await cashier.getByText(/order-1/).waitFor()
+  await page.getByLabel('套餐版本').selectOption(plan.id)
+  await channel.selectOption('wechat_native')
+  await button(page, '微信扫码支付').click()
+  await qr.getByText(/order-2/).waitFor({ timeout: 5000 })
+  assert.equal(await cashier.count(), 0)
+  assert.equal(await page.getByLabel('套餐版本').inputValue(), plan.id)
+  const rows = page.getByRole('row')
+  await button(rows.filter({ hasText: 'order-1' }), '继续支付宝支付').click()
+  assert.match(await cashier.getByRole('link').getAttribute('href'), /order=order-1$/)
+  await button(rows.filter({ hasText: 'order-2' }), '继续微信支付').click()
+  await qr.getByText(/order-2/).waitFor()
+  assert.deepEqual(orderRequests, [
+    { kind: 'purchase', plan_id: plan.id, channel: 'alipay_page' },
+    { kind: 'purchase', plan_id: plan.id, channel: 'wechat_native' },
   ])
   assert.deepEqual(errors, [])
 })
