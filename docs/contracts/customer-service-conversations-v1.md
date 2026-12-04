@@ -53,3 +53,28 @@ curl -sS -X POST "$API/inbox/channel/messages/$OUTBOUND/release" \
 ## AstrBot 只读来源
 
 已授权且保存历史的 v4.29.4 实例可用服务端 data scope 凭据查询。控制台只接收已核验的会话条目及其详情。远端列表为 GET /api/v1/conversations；详情为 GET /api/v1/conversations/{cid}?user_id={UMO}。本地轻量运行时默认零留存。直连渠道使用上述本地消息表。
+
+### 网页服务端直接使用 SuperNova 人格
+
+网页适配器可在客户消息入库后调用下面的接口。站点令牌限定来源，额外的通用 SuperNova API Key 必须属于同租户。网关读取所属会话历史、调用人格知识库和模型、计量并排队回复。响应只含消息回执。重复请求复用同一轮计量和回执，在最终面向访客的请求中 release 后才取到文字。
+
+```sh
+curl -sS "$API/inbox/channel/messages/$INBOUND/generate" -H "Authorization: Bearer $SOURCE_TOKEN" \
+  -H "X-SuperNova-API-Key: $GATEWAY_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"customer-support"}'
+curl -sS "$API/inbox/channel/conversations/$CONVERSATION/messages?external_id=visitor-17" \
+  -H "Authorization: Bearer $SOURCE_TOKEN"
+```
+
+访客历史接口核对来源和 external_id，并且只返回已收到或已实际交给渠道的消息。成员查看工作台历史可以看到被拦截和失败的投递。接手接口以 JWT 里的成员身份为负责人，响应示例为 `{"state":"human","assignee_id":"成员 UUID"}`，竞争失败返回 409 和 `claim_conflict`。调用 read 时可传 `?through_seq=12`，只把已经显示到的序号标为已读。
+
+### 历史、计量与投递约定
+
+- 已启用记录的已核验渠道以数据库内仍可见的问答为准。网关保留本次请求的指令和当前问题，按原角色加载最近最多 8 轮。在调用知识库前计算窗口，知识片段加入后再按模型窗口与回答预留量核算一次。人工回复用 assistant 角色，未发送、被拦截和失败的答复不进入历史。通用 OpenAI 客户端继续自行携带 messages。
+- 相同消息处理中可返回 409 和 `idempotency_in_progress`。完成后重试复用原响应。个人微信已删除或过期的原回复重试返回 410。人工接手后实际已生成的模型用量仍按供应商用量结算。网页与企微使用客户入站所在接待阶段作为发信条件，即使结束后重新打开会话，旧阶段排队的回复也会失效。
+- 工作台只读既有记录。过期内容立即从列表、详情和上下文排除，后台每小时清理，缩短保留期与删除会话会清理相关原文及对应计量重放缓存。用量、金额及流水保留。企微的可取得原生人工文字来自 sync_msg 的 origin=5；发送前持会话锁并向官方 service_state/get 复核接待状态。
+- 历史实例由服务端登记。每个地址对应一个租户专用的持久化实例和具有 data scope 的令牌，在 SUPERNOVA_PLATFORM_CREDENTIALS_JSON 中保存令牌引用。SUPERNOVA_INBOX_ASTRBOT_SOURCES_JSON 示例见下。控制台不提交远端地址或密钥。服务端核对当前租户、实例记录及登记，再从列表核验 cid 和 UMO 的组合，校验详情返回值。接口为 GET /inbox/astrbot/instances、GET /inbox/astrbot/{instance_id}/conversations 及 GET /inbox/astrbot/{instance_id}/history?cid=…&user_id=…。仅显示有授权的来源。
+
+```json
+{"11111111-1111-4111-8111-111111111111":{"tenant_id":"22222222-2222-4222-8222-222222222222","url":"https://archive.example.test","credential_ref":"astrbot-archive-data"}}
+```

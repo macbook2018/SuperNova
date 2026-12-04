@@ -157,7 +157,7 @@ WeXTool 当前固定发送 `stream: false`。网关保留原有 OpenAI 兼容流
 
 启用人格的「结合本次对话补查」后，客户端可把同一登录账号、同一会话的最近消息按时间顺序放入 `messages`。例如，先发送 `{"role":"user","content":"专业版能退货吗？"}`，再把这条与当前的 `{"role":"user","content":"那运费呢？"}` 放在同一请求里。普通回复和流式末段都会提供 `supernova.query_rewrite`，其中 `status` 表明补查结果，`history_turns` 为使用的历史客户问题数，`candidate_count` 为本地补查候选数，`extra_model_calls` 为 0。采用补查时，引用可带 `query_lanes`、`original_query_rank` 和 `followup_query_rank`。
 
-仅发送当前一句时，按原问检索。群聊客户端应将历史客户消息的 `name` 设为发言人原生标识，与本轮的 `sender_profile.wxid` 一致。发言人不明、客户切换或历史预算耗尽时也会回到原问。已完成的普通请求携带相同 `Idempotency-Key` 和请求体重放时，复用此前的响应和用量。
+已核验的个人微信启用对话记录后，仅发当前一句也会从本会话读取最近问答，再按人格设置执行检索。群聊客户端应将历史客户消息的 `name` 设为发言人原生标识，与本轮的 `sender_profile.wxid` 一致。发言人不明、客户切换或历史预算耗尽时也会回到原问。已完成的普通请求携带相同 `Idempotency-Key` 和请求体重放时，复用此前的响应和用量。
 
 ## 2. 语音转写
 
@@ -216,7 +216,7 @@ multipart 字段：
 
 网关以 `tenant_id + platform + source_account_id + user` 的有序 JSON 数组，加会话命名空间后计算 SHA-256，将其作为会话标识写入渠道收件记录及 chat 用量。`user` 在私聊表示联系人，在群聊表示群。群成员交替发言归属同一群会话。同一联系人或群从另一个登录微信上报时产生不同会话标识。ASR 请求只凭专用密钥归属渠道，其用量记录的会话字段为空。
 
-跨轮上下文来自客户端为本会话提交的 `messages`。收件记录只保存标识摘要、请求指纹、状态、错误码和时间。成功重放使用现有 shadow 计量预留中的原始响应；没有将这些响应追加为聊天历史的读取路径。
+租户在「对话记录」启用后，已核验渠道从独立的会话表读取最近问答。可选的 `message_id` 或 `Idempotency-Key` 标记真实重投；缺少稳定标识时，每次相同文字均算一条新发言。其余通用调用沿用自带 `messages`。详见 [客服会话接口 v1](customer-service-conversations-v1.md)。
 
 ### 3.1 私聊和群聊规则
 

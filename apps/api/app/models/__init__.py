@@ -38,6 +38,7 @@ from app.models.chat_import import (
 from app.models.chunk_drafts import ChunkDraft, ChunkDraftChange, DraftChunk
 from app.models.finance import InvoiceRequest, PaymentDifference
 from app.models.identity import ApiKey, RefreshSession, Tenant, TenantMembership, User
+from app.models.inbox import Conversation, ConversationMessage, InboxSettings, InboxSource
 from app.models.knowledge import (
     KnowledgeChunk,
     KnowledgeDocument,
@@ -88,6 +89,10 @@ __all__ = [
     "BillingReservationItem",
     "BillingUsageEvent",
     "ChannelAccount",
+    "Conversation",
+    "ConversationMessage",
+    "InboxSettings",
+    "InboxSource",
     "ChatAnalysisJob",
     "ChatAnalysisReviewEvent",
     "FaqCandidate",

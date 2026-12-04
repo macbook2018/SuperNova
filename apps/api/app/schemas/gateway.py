@@ -129,6 +129,7 @@ class ChatCompletionRequest(BaseModel):
     # For WeChat integrations, user is the conversation/session ID, not the sender wxid.
     user: str | None = Field(default=None, min_length=1, max_length=512)
     # The logged-in WeChat account identity is independent of the conversation and speaker.
+    message_id: str | None = Field(default=None, min_length=1, max_length=256)
     account_wxid: str | None = Field(default=None, min_length=1, max_length=255)
     sender_profile: SenderProfile | None = None
     # Only adapters carrying native mention metadata may assert this value.
