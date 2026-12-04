@@ -1,7 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
 from app.api import gateway
@@ -186,6 +186,8 @@ def test_web_release_is_fenced_by_handoff_claim_and_close(client):
         res.raise_for_status()
         return {"Authorization": "Bearer " + res.json()["secret"]}
 
+    unsupported = client.post("/inbox/sources", headers=admin, json=site | {"platform": "wecom_kf"})
+    assert unsupported.status_code == 422
     port, other = token(site), token(site | {"source_id": str(uuid4())})
     path = "/inbox/channel/messages"
     inbound = {
@@ -428,103 +430,6 @@ def test_site_gateway_uses_verified_site_history_and_scoped_key(client, upstream
     assert "3800" in delivery["text"] and ("user", BUDGET) in upstream[-1][:-1]
 
 
-def test_wecom_suppresses_reply_across_worker_phases_and_records_operator(client):
-    from app.models.channel import ChannelAccount
-    from app.models.inbox import InboxSettings
-    from app.models.wecom_kf import WeComMessage
-    from app.wecom.worker import _stage_page, deliver_one
-    from test_wecom_kf import WeComStub, configure
-
-    owner = register(client)
-    cid, _ = configure(client, owner)
-    admin = enable(client, owner)
-    factory = app.state.test_session_factory
-    service = WeComStub([])
-    with factory() as db:
-        acct = db.get(ChannelAccount, UUID(cid))
-        policy = db.get(InboxSettings, UUID(owner["tenant"]["id"]))
-        policy.enabled_at = acct.started_at = datetime.now(UTC) - timedelta(minutes=1)
-        db.commit()
-        now = datetime.now(UTC)
-        source = {
-            "open_kfid": acct.account_wxid,
-            "external_userid": "wm-demo",
-            "origin": 3,
-            "msgtype": "text",
-            "msgid": "w1",
-            "send_time": int(now.timestamp()),
-            "text": {"content": BUDGET},
-        }
-        _stage_page(db, acct, [source], now)
-        db.commit()
-        assert deliver_one(db, service, factory, generate=lambda *_: "已记下预算。")
-        job = db.scalar(select(WeComMessage))
-        assert job.state == "send"
-        conv = db.scalar(select(Conversation))
-        client.post(f"/inbox/conversations/{conv.id}/claim", headers=admin).raise_for_status()
-        assert deliver_one(db, service, factory)
-        assert job.state == "stopped" and service.sends == []
-        human = source | {
-            "origin": 5,
-            "msgid": "human1",
-            "send_time": int(datetime.now(UTC).timestamp()) + 1,
-            "servicer_userid": "agent-7",
-            "text": {"content": "我来帮您确认。"},
-        }
-        _stage_page(db, acct, [human, human], now)
-        db.commit()
-        texts = client.get(f"/inbox/conversations/{conv.id}/messages", headers=admin).json()[
-            "items"
-        ]
-        assert [(v["role"], v["delivery"]) for v in texts] == [
-            ("customer", "received"),
-            ("assistant", "suppressed"),
-            ("human", "accepted"),
-        ]
-        assert texts[-1]["sender_id"] == "agent-7"
-
-
-def test_wecom_handoff_during_generation_and_expired_pending(client):
-    from app.models.channel import ChannelAccount
-    from app.models.inbox import InboxSettings
-    from app.models.wecom_kf import WeComMessage
-    from app.wecom.worker import _stage_page, deliver_one
-    from test_wecom_kf import WeComStub, configure
-
-    owner = register(client)
-    cid, _ = configure(client, owner)
-    admin = enable(client, owner)
-    factory = app.state.test_session_factory
-    with factory() as db:
-        account = db.get(ChannelAccount, UUID(cid))
-        db.get(InboxSettings, UUID(owner["tenant"]["id"])).enabled_at = account.started_at = (
-            datetime.now(UTC) - timedelta(minutes=2)
-        )
-        now = datetime.now(UTC)
-        source = {
-            "open_kfid": account.account_wxid,
-            "external_userid": "wm-test",
-            "origin": 3,
-            "msgtype": "text",
-            "msgid": "gen",
-            "send_time": int(now.timestamp()),
-            "text": {"content": QUESTION},
-        }
-        db.commit()
-        _stage_page(db, account, [source], now)
-        db.commit()
-        conv = db.scalar(select(Conversation))
-
-        def taking_over(*_):
-            client.post(f"/inbox/conversations/{conv.id}/handoff", headers=admin).raise_for_status()
-            return "已过时的 AI 回复"
-
-        service = WeComStub([])
-        assert deliver_one(db, service, factory, generate=taking_over)
-        assert db.scalar(select(WeComMessage)).state == "stopped"
-        assert not deliver_one(db, service, factory) and not service.sends
-
-
 def test_request_contains_only_recent_complete_turns(client, upstream):
     owner, _, key = account(client, "trim-turns@example.com", "wxid_a")
     enable(client, owner)
@@ -533,49 +438,6 @@ def test_request_contains_only_recent_complete_turns(client, upstream):
     assert [text for role, text in upstream[-1] if role == "user"] == [
         f"独立问题 {n}" for n in range(2, 11)
     ]
-
-
-def test_official_wecom_state_checked_immediately_before_send(client):
-    from app.models.channel import ChannelAccount
-    from app.models.inbox import InboxSettings
-    from app.models.wecom_kf import WeComMessage
-    from app.wecom.worker import _stage_page, deliver_one
-    from test_wecom_kf import WeComStub, configure
-
-    owner = register(client)
-    channel_id, _ = configure(client, owner)
-    enable(client, owner)
-    factory = app.state.test_session_factory
-    with factory() as db:
-        channel = db.get(ChannelAccount, UUID(channel_id))
-        policy = db.get(InboxSettings, UUID(owner["tenant"]["id"]))
-        policy.enabled_at = channel.started_at = datetime.now(UTC) - timedelta(minutes=1)
-        db.commit()
-        now = datetime.now(UTC)
-        source = {
-            "open_kfid": channel.account_wxid,
-            "external_userid": "peer",
-            "origin": 3,
-            "msgtype": "text",
-            "msgid": "official",
-            "send_time": int(now.timestamp()),
-            "text": {"content": "请帮我核对预算"},
-        }
-        _stage_page(db, channel, [source], now)
-        db.commit()
-        remote = WeComStub([])
-        assert deliver_one(db, remote, factory, generate=lambda *_: "这是回复")
-        # No local handoff occurred; the operator accepted in the official client.
-        remote.service_state = 3
-        assert deliver_one(db, remote, factory)
-        assert remote.sends == [] and db.scalar(select(WeComMessage)).state == "stopped"
-        assert db.scalar(select(Conversation)).state == "waiting"
-        assert (
-            db.scalar(
-                select(ConversationMessage.delivery).where(ConversationMessage.role == "assistant")
-            )
-            == "suppressed"
-        )
 
 
 def test_server_history_reaches_followup_retrieval_before_model(client, upstream, monkeypatch):

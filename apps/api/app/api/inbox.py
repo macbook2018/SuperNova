@@ -26,7 +26,6 @@ from app.inbox.service import (
     turn_open,
     utc,
 )
-from app.models.channel import ChannelAccount
 from app.models.identity import Tenant, User
 from app.models.inbox import Conversation, ConversationMessage, InboxSettings, InboxSource
 
@@ -45,7 +44,7 @@ class SettingsInput(Input):
 
 
 class SourceInput(Input):
-    platform: Literal["web", "wecom_kf"]
+    platform: Literal["web"]
     source_id: UUID
     name: str = Field(min_length=1, max_length=80)
 
@@ -109,14 +108,6 @@ def issue_source(body: SourceInput, principal: CurrentPrincipal, db: DatabaseSes
     owner(principal)
     tid = principal.tenant.id
     db.scalar(select(Tenant.id).where(Tenant.id == tid).with_for_update())
-    if body.platform == "wecom_kf" and not db.scalar(
-        select(ChannelAccount.id).where(
-            ChannelAccount.tenant_id == tid,
-            ChannelAccount.platform == "wecom_kf",
-            ChannelAccount.source_account_id == body.source_id,
-        )
-    ):
-        raise error(404, "channel_not_found", "渠道账号不存在")
     row = db.get(InboxSource, (tid, body.platform, body.source_id))
     if row is None:
         row = InboxSource(tenant_id=tid, platform=body.platform, source_id=body.source_id)
@@ -133,21 +124,14 @@ def get_source(db: DatabaseSession, authorization: Annotated[str | None, Header(
         row = db.scalar(
             select(InboxSource)
             .join(Tenant)
-            .where(InboxSource.token_hash == hash_secret(token), Tenant.status == "active")
+            .where(
+                InboxSource.token_hash == hash_secret(token),
+                InboxSource.platform == "web",
+                Tenant.status == "active",
+            )
         )
         if row:
-            if row.platform == "web":
-                return Source(row.tenant_id, row.platform, row.source_id, row.name)
-            channel = db.scalar(
-                select(ChannelAccount).where(
-                    ChannelAccount.tenant_id == row.tenant_id,
-                    ChannelAccount.platform == row.platform,
-                    ChannelAccount.source_account_id == row.source_id,
-                    ChannelAccount.enabled.is_(True),
-                )
-            )
-            if channel:
-                return Source.channel(channel)
+            return Source(row.tenant_id, row.platform, row.source_id, row.name)
     raise error(401, "invalid_inbox_token", "来源凭据无效")
 
 

@@ -1189,7 +1189,6 @@ def run_channel_chat(
     request_id: str,
     idempotency_key: str,
     channel: ChannelAccount,
-    inbox_inbound_id: UUID | None = None,
 ):
     """Chat for a verified official account. The outbox owns delivery and counters."""
     require_current_subscription(db, principal.tenant.id)
@@ -1203,7 +1202,6 @@ def run_channel_chat(
         channel=channel,
         bound_persona_id=channel.persona_id,
         channel_session_id=channel_session_key(channel, payload.user),
-        inbox_inbound_id=inbox_inbound_id,
     )
     raw_key = _validated_event_key(idempotency_key, request_id)
     return _gateway_chat(

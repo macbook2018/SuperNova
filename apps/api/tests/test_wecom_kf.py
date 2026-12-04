@@ -139,16 +139,12 @@ class WeComStub:
         self.sends = []
         self.reads = []
         self.send_error = None
-        self.service_state = 1
 
     def call(self, config, path, payload):
         assert config.app_secret == CREDS["app_secret"]
         if path == "sync_msg":
             self.reads.append(payload)
             return next(self.pages)
-        if path == "service_state/get":
-            return {"errcode": 0, "service_state": self.service_state}
-        assert path == "send_msg"
         self.sends.append(payload)
         if self.send_error:
             raise self.send_error

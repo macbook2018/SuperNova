@@ -52,8 +52,6 @@ class WeComMessage(Base):
         ForeignKey("wecom_kf_bindings.channel_id", ondelete="CASCADE")
     )
     msgid: Mapped[str] = mapped_column(String(256))
-    # Keep the original ID after erasure so a queued job cannot recreate a deleted turn.
-    inbox_inbound_id: Mapped[UUID | None] = mapped_column(Uuid)
     # Payload contains external_userid and either input or generated text. Erase on completion.
     payload: Mapped[str | None] = mapped_column(Text)
     state: Mapped[str] = mapped_column(String(20))

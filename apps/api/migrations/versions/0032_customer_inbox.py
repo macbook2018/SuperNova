@@ -105,12 +105,10 @@ def upgrade():
     op.create_index("ix_inbox_expiry", "inbox_messages", ["tenant_id", "created_at"], unique=False)
     op.create_index("ix_inbox_reply_to", "inbox_messages", ["reply_to"], unique=False)
     op.add_column("channel_chat_receipts", sa.Column("inbox_inbound_id", sa.Uuid(), nullable=True))
-    op.add_column("wecom_kf_messages", sa.Column("inbox_inbound_id", sa.Uuid(), nullable=True))
 
 
 def downgrade():
     op.drop_column("channel_chat_receipts", "inbox_inbound_id")
-    op.drop_column("wecom_kf_messages", "inbox_inbound_id")
     op.drop_table("inbox_messages")
     op.drop_table("inbox_conversations")
     op.drop_table("inbox_sources")

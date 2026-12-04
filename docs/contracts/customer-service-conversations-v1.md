@@ -1,6 +1,6 @@
 # 客服会话接口 v1
 
-本分支维护会话、消息、租户留存设置和渠道服务凭据的表及迁移。网页客服和企业微信复用同一套写入、历史和接待状态。下列路径相对于 SuperNova API 根路径，时间使用带时区的 ISO 8601。
+本分支维护会话、消息、租户留存设置和渠道服务凭据的表及迁移。个人微信网关和网页客服共用会话归属、历史与上下文。网页适配器使用下列来源与投递接口。下列路径相对于 SuperNova API 根路径，时间使用带时区的 ISO 8601。
 
 ## 启用与身份
 
@@ -8,7 +8,7 @@
 
 个人微信沿用现有 URL、API Key 和人格 ID，网关核验登录微信、专用密钥、人格和租户。分区键为租户、平台、来源账号或站点 UUID、外部会话 ID。群 ID 作为会话，发送者另存。可选的 `message_id` 或 `Idempotency-Key` 用于重放。两者都缺少时每次是新的发言。语音在现有转写完成后的聊天请求中入库。
 
-网页后端验证访问者的站点会话，企微后端验证渠道回调后，再调用下列接口。服务端持有专用来源令牌，不下发给浏览器。所有者通过 `POST /inbox/sources` 创建或轮换令牌。网页示例为 `{"platform":"web","source_id":"c6bbb989-97e7-4cc5-8388-0b58a4a26021","name":"官网客服"}`，其中 source_id 是该租户站点的稳定 UUID。企微使用 `platform:"wecom_kf"` 和已有渠道的 source_account_id。返回 secret 仅显示一次。服务端从凭据导出租户、平台和来源。请求体不能覆盖这些值。内置企微 worker 直接复用相同服务。
+网页后端验证访客的站点会话后再调用下列接口。服务端持有专用来源令牌，不下发给浏览器。所有者通过 `POST /inbox/sources` 创建或轮换令牌。网页示例为 `{"platform":"web","source_id":"c6bbb989-97e7-4cc5-8388-0b58a4a26021","name":"官网客服"}`，其中 source_id 是该租户站点的稳定 UUID。返回 secret 仅显示一次。服务端从凭据导出租户、平台和来源。请求体不能覆盖这些值。
 
 ## 渠道消息与投递
 
@@ -32,7 +32,7 @@ curl -sS -X POST "$API/inbox/channel/messages/$OUTBOUND/release" \
   -H "Authorization: Bearer $SOURCE_TOKEN"
 ```
 
-网页最终投递时调用 release，成功返回 text 和消息 ID，浏览器按 ID 去重。请在实际交付边界执行，不要提前领取再异步发信。内置企微在同一会话锁内检查接待状态并调用 send_msg。对已取得渠道回执的消息可调用 `PATCH /inbox/channel/messages/{id}/delivery`，例如 `{"delivery":"accepted"}` 或 `{"delivery":"failed"}`。人工回复用同一写入接口、`role:"human"`、真实接待人员的 sender_id 和渠道消息 ID。received 为已接收，pending 为待发送，released 为已交给适配器，accepted 为渠道已接受，failed 为投递失败，suppressed 为人工接待等原因拦截。个人微信只显示 gateway_returned（网关已返回）。
+网页最终投递时调用 release，成功返回 text 和消息 ID，浏览器按 ID 去重。请在实际交付边界执行，不要提前领取再异步发信。对已取得渠道回执的消息可调用 `PATCH /inbox/channel/messages/{id}/delivery`，例如 `{"delivery":"accepted"}` 或 `{"delivery":"failed"}`。人工回复用同一写入接口、`role:"human"`、真实接待人员的 sender_id 和渠道消息 ID。received 为已接收，pending 为待发送，released 为已交给适配器，accepted 为渠道已接受，failed 为投递失败，suppressed 为人工接待等原因拦截。个人微信只显示 gateway_returned（网关已返回）。
 
 ## 客服工作台
 
@@ -67,8 +67,8 @@ curl -sS "$API/inbox/channel/conversations/$CONVERSATION/messages?external_id=vi
 ## 历史、计量与投递约定
 
 - 已启用记录的已核验渠道以数据库内仍可见的问答为准。网关保留本次请求的指令和当前问题，按原角色加载最近最多 8 轮。在调用知识库前计算窗口，知识片段加入后再按模型窗口与回答预留量核算一次。人工回复用 assistant 角色，未发送、被拦截和失败的答复不进入历史。通用 OpenAI 客户端继续自行携带 messages。
-- 相同消息处理中可返回 409 和 `idempotency_in_progress`。完成后重试复用原响应。已删除或过期的个人微信原回复重试返回 410。网页、企微的来源消息擦除后仅保留去重摘要。同一事件的重投不会恢复原文，新的事件 ID 仍可正常发言。人工接手后实际已生成的模型用量仍按供应商用量结算。网页与企微使用客户入站所在接待阶段作为发信条件，即使结束后重新打开会话，旧阶段排队的回复也会失效。
-- 工作台只读既有记录。过期内容立即从列表、详情和上下文排除，后台每小时清理，缩短保留期与删除会话会清理相关原文及对应计量重放缓存。用量、金额及流水保留。企微的可取得原生人工文字来自 sync_msg 的 origin=5。发送前持会话锁并向官方 service_state/get 复核接待状态。
+- 相同消息处理中可返回 409 和 `idempotency_in_progress`。完成后重试复用原响应。已删除或过期的个人微信原回复重试返回 410。网页的来源消息擦除后仅保留去重摘要。同一事件的重投不会恢复原文，新的事件 ID 仍可正常发言。人工接手后实际已生成的模型用量仍按供应商用量结算。网页使用客户入站所在接待阶段作为发信条件，即使结束后重新打开会话，旧阶段排队的回复也会失效。
+- 工作台只读既有记录。过期内容立即从列表、详情和上下文排除，后台每小时清理，缩短保留期与删除会话会清理相关原文及对应计量重放缓存。用量、金额及流水保留。
 
 ## AstrBot 只读来源
 

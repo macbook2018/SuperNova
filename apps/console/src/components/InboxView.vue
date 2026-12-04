@@ -78,7 +78,6 @@ const states: Record<string, string> = {
 }
 const channels: Record<string, string> = {
   wechat: '个人微信',
-  wecom_kf: '企业微信',
   web: '网页客服',
 }
 const roles: Record<string, string> = { customer: '客户', assistant: 'AI 助手', human: '人工客服' }
@@ -711,10 +710,6 @@ onMounted(async () => {
 .wechat {
   background: #e2f3ec;
   color: #27785c;
-}
-.wecom_kf {
-  background: #e7ebfc;
-  color: #625aa0;
 }
 .queue footer,
 .pages {

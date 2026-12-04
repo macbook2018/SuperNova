@@ -32,7 +32,7 @@ class InboxSettings(Base):
 
 
 class InboxSource(Base):
-    """Server-only credential for a web site or an official channel adapter."""
+    """Server-only credential for a website."""
 
     __tablename__ = "inbox_sources"
 
