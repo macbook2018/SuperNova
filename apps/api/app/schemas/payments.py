@@ -1,4 +1,4 @@
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -7,7 +7,6 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
-    field_validator,
     model_validator,
 )
 
@@ -52,6 +51,10 @@ class OrderRead(BaseModel):
     pricing_snapshot: dict
     created_at: datetime
     paid_at: datetime | None
+
+
+class OrderQueryRead(OrderRead):
+    query_status: Literal["waiting", "not_found", "closed", "closed_review"] | None = None
 
 
 class RefundCreate(BillingInput):
@@ -139,12 +142,11 @@ class InvoiceCreate(BillingInput):
 class PaymentReconciliationCreate(BillingInput):
     business_date: date
 
-    @field_validator("business_date")
-    @classmethod
-    def reject_future_day(cls, value: date) -> date:
-        if value > datetime.now(UTC).date():
-            raise ValueError("对账日期不能晚于 UTC 当天")
-        return value
+    provider: Literal["simulator", "wechat_native", "alipay_page"] = "simulator"
+    merchant_id: (
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+        | None
+    ) = None
 
 
 class DifferenceReview(BillingInput):

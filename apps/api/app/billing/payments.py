@@ -236,6 +236,14 @@ def _apply_payment(db: Session, order: PaymentOrder, event: ProviderEvent) -> No
         raise HTTPException(status_code=409, detail="payment_reference_mismatch")
     order.provider_reference = event.provider_reference
     if order.payment_tx_id is not None:
+        # A direct query can omit send_pay_date. A delayed signed notification
+        # supplies the payment day without creating another receipt or term.
+        if (order.pricing_snapshot.get("alipay_query_time_estimated")
+                and event.event_id.startswith("alipay:") and event.kind == "payment.succeeded"):
+            order.paid_at = event.occurred_at
+            snapshot = dict(order.pricing_snapshot)
+            snapshot.pop("alipay_query_time_estimated")
+            order.pricing_snapshot = snapshot
         return
     if event.kind == "payment.failed":
         order.state = "failed"
@@ -252,7 +260,8 @@ def _apply_payment(db: Session, order: PaymentOrder, event: ProviderEvent) -> No
         positive_account="wallet" if order.kind == "topup" else "subscription",
         negative_account="clearing",
         amount_minor=order.amount_minor,
-        metadata={"order_id": str(order.id), "provider_reference": event.provider_reference},
+        metadata={"order_id": str(order.id), "provider_reference": event.provider_reference,
+                  "provider": order.provider, "merchant_id": order.merchant_id},
     )
     order.payment_tx_id = journal.id
     order.paid_at = event.occurred_at
@@ -301,6 +310,7 @@ def _apply_refund(
             "order_id": str(order.id),
             "refund_id": str(refund.id),
             "original_transaction_id": str(order.payment_tx_id),
+            "provider": order.provider, "merchant_id": order.merchant_id,
             "provider_reference": event.provider_reference,
         },
     )
@@ -343,7 +353,14 @@ def _apply_event(db: Session, order: PaymentOrder, event: ProviderEvent, provide
     digest = hashlib.sha256(event.model_dump_json().encode()).hexdigest()
     previous = db.get(PaymentEvent, event.event_id)
     if previous:
-        if previous.payload_hash != digest:
+        same_alipay_receipt = (
+            provider.name == "alipay_page" and previous.kind == event.kind == "payment.succeeded"
+            and previous.order_id == order.id and order.payment_tx_id is not None
+            and previous.provider_reference == order.provider_reference == event.provider_reference
+        )
+        # Alipay can send a new notification time for the same signed trade.
+        # Merchant, order, currency and amount were all verified above.
+        if previous.payload_hash != digest and not same_alipay_receipt:
             raise HTTPException(status_code=409, detail="conflicting_payment_event")
         return False
     try:

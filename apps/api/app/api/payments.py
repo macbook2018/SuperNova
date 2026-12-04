@@ -5,7 +5,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
-from sqlalchemy import func, or_, select
+from sqlalchemy import String, case, cast, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import CurrentPrincipal, DatabaseSession, Principal
@@ -26,6 +26,7 @@ from app.schemas.payments import (
     DifferenceReview,
     InvoiceCreate,
     OrderCreate,
+    OrderQueryRead,
     OrderRead,
     PaymentReconciliationCreate,
     PolicyRead,
@@ -98,7 +99,7 @@ def get_order(order_id: UUID, principal: CurrentPrincipal, db: DatabaseSession):
     return order
 
 
-@router.post("/billing/orders/{order_id}/query", response_model=OrderRead)
+@router.post("/billing/orders/{order_id}/query", response_model=OrderQueryRead)
 def query_order(order_id: UUID, principal: BillingManager, db: DatabaseSession):
     order = payments.query_order(db, principal.tenant.id, order_id, actor_user_id=principal.user.id)
     db.commit()
@@ -301,6 +302,40 @@ def request_invoice(payload: InvoiceCreate, principal: BillingManager, db: Datab
     return invoice
 
 
+def _order_benefit_status():
+    # Earlier conflict evidence also exists as an immutable audit event.
+    audit_conflict = (
+        select(BillingAuditEvent.id)
+        .where(
+            BillingAuditEvent.tenant_id == PaymentOrder.tenant_id,
+            BillingAuditEvent.action == "paid_term_conflict",
+            BillingAuditEvent.subject_type == "payment_order",
+            func.replace(BillingAuditEvent.subject_id, "-", "")
+            == func.replace(cast(PaymentOrder.id, String), "-", ""),
+        )
+        .exists()
+    )
+    conflict = or_(
+        PaymentOrder.pricing_snapshot["benefit_status"].as_string() == "conflict", audit_conflict
+    )
+    return case(
+        (PaymentOrder.kind == "topup", "not_applicable"),
+        (PaymentOrder.payment_tx_id.is_(None), "unpaid"),
+        (
+            conflict,
+            case(
+                (PaymentOrder.refunded_minor == PaymentOrder.amount_minor, "conflict_refunded"),
+                (PaymentOrder.refunded_minor > 0, "conflict_partial"),
+                else_="conflict_pending",
+            ),
+        ),
+        (PaymentOrder.pricing_snapshot["benefit_status"].as_string() == "revoked", "revoked"),
+        (PaymentOrder.refunded_minor == PaymentOrder.amount_minor, "revoked"),
+        (PaymentOrder.subscription_id.is_not(None), "granted"),
+        else_="unconfirmed",
+    )
+
+
 @router.get("/admin/billing/orders")
 def platform_order_records(
     principal: CurrentPrincipal,
@@ -310,10 +345,16 @@ def platform_order_records(
     q: Annotated[str, Query(max_length=160)] = "",
     provider: Literal["wechat_native", "alipay_page", "simulator"] | None = None,
     state: Literal["pending", "paid", "failed", "partially_refunded", "refunded"] | None = None,
+    benefit: Literal["pending", "conflict_partial", "conflict_refunded", "granted", "revoked"]
+    | None = None,
     refund_state: Literal["requested", "rejected", "pending", "failed", "refunded"] | None = None,
 ) -> dict:
     require_platform_permission(principal, "platform.billing.read")
     conditions = []
+    benefit_status = _order_benefit_status()
+    if benefit:
+        conditions.append(benefit_status.in_(("conflict_pending", "conflict_partial"))
+                          if benefit == "pending" else benefit_status == benefit)
     if provider:
         conditions.append(PaymentOrder.provider == provider)
     if state:
@@ -334,7 +375,7 @@ def platform_order_records(
     total = db.scalar(select(func.count(PaymentOrder.id)).where(*conditions)) or 0
     can_read_tenants = "platform.tenants.read" in principal.platform_permissions
     rows = db.execute(
-        select(PaymentOrder, BillingPlan.name, Tenant.name)
+        select(PaymentOrder, BillingPlan.name, Tenant.name, benefit_status)
         .outerjoin(BillingPlan, BillingPlan.id == PaymentOrder.plan_id)
         .join(Tenant, Tenant.id == PaymentOrder.tenant_id)
         .where(*conditions)
@@ -342,7 +383,7 @@ def platform_order_records(
         .offset(offset)
         .limit(limit)
     ).all()
-    refunds = finance.refunds_for_orders(db, [order.id for order, _, _ in rows])
+    refunds = finance.refunds_for_orders(db, [order.id for order, _, _, _ in rows])
     buyers = {}
     if rows and "platform.users.read" in principal.platform_permissions:
         # Use the order creator, including historic orders, even if membership has since changed.
@@ -359,7 +400,7 @@ def platform_order_records(
                 .where(
                     BillingAuditEvent.action == "payment_order_created",
                     BillingAuditEvent.subject_type == "payment_order",
-                    BillingAuditEvent.subject_id.in_([str(order.id) for order, _, _ in rows]),
+                    BillingAuditEvent.subject_id.in_([str(order.id) for order, _, _, _ in rows]),
                 )
             )
         }
@@ -370,6 +411,8 @@ def platform_order_records(
                 "id": order.id,
                 "tenant_id": order.tenant_id,
                 "tenant_name": tenant_name if can_read_tenants else None,
+                "benefit_status": benefit,
+                "subscription_id": order.subscription_id,
                 "buyer": buyers.get((order.tenant_id, str(order.id))),
                 "kind": order.kind,
                 "plan_name": plan_name,
@@ -385,7 +428,7 @@ def platform_order_records(
                 "created_at": order.created_at,
                 "paid_at": order.paid_at,
             }
-            for order, plan_name, tenant_name in rows
+            for order, plan_name, tenant_name, benefit in rows
         ],
     }
 
@@ -457,7 +500,8 @@ def reconcile_day(
     request: Request,
 ) -> dict:
     require_platform_permission(principal, "platform.billing.manage")
-    run = finance.reconcile_day(db, principal.user.id, payload.business_date)
+    run = finance.reconcile_day(db, principal.user.id, payload.business_date,
+                                payload.provider, payload.merchant_id)
     record_platform_audit(
         db,
         actor_user_id=principal.user.id,
@@ -467,7 +511,7 @@ def reconcile_day(
         resource_id=str(run["id"]),
         reason="执行支付渠道日终对账",
         request_id=request.state.request_id,
-        details={"business_date": str(payload.business_date)},
+        details={"business_date": str(payload.business_date), "provider": payload.provider},
     )
     db.commit()
     return run

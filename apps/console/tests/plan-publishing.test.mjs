@@ -70,7 +70,7 @@ async function setupBilling(t) {
         const [, , , id, checkout] = path.split('/')
         const order = orders.find(item => item.id === id)
         if (!order) return route.fulfill({ status: 404 })
-        if (!checkout) return route.fulfill({ json: order })
+        if (!checkout || checkout === 'query') return route.fulfill({ json: order })
         if (checkout !== order.provider.replace('_', '-')) return route.fulfill({ status: 409 })
         if (checkout === 'alipay-page') return route.fulfill({ json: {
           checkout_url: 'https://openapi.alipay.com/gateway.do?order=' + id,
@@ -286,7 +286,8 @@ test('billing managers publish plans and tenants see the effective catalog', asy
   await records.getByText('暂无订单。', { exact: true }).waitFor()
   assert.equal(await button(records, '执行对账').count(), 0)
   await button(records, '日终对账').click()
-  const utcInput = records.getByLabel('交易日（UTC）')
+  await records.getByLabel('账单渠道').selectOption('simulator')
+  const utcInput = records.getByLabel('账单日（UTC）')
   await utcInput.fill('2099-12-31')
   assert.equal(await utcInput.evaluate(input => input.validity.rangeOverflow), true)
   const shopper = await enterWorkspace('checkout-owner', [])
@@ -361,6 +362,10 @@ test('an unpaid Alipay plan order can coexist with a new WeChat checkout', async
     { kind: 'purchase', plan_id: plan.id, channel: 'alipay_page' },
     { kind: 'purchase', plan_id: plan.id, channel: 'wechat_native' },
   ])
+  const resultRequest = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/order-1/query'))
+  await button(rows.filter({ hasText: 'order-1' }), '查询支付结果').click()
+  await resultRequest
+  await page.getByRole('status').filter({hasText:'等待付款'}).waitFor()
   assert.deepEqual(errors, [])
 })
 
@@ -453,4 +458,72 @@ test('customers see refund decisions and finance managers issue original-channel
   assert.deepEqual(events, [['request', 2000, '金额有误'], ['reject', '已与客户核对'],
     ['request', 1000, '重复购买'], ['approve', ''], ['direct', 500]])
   assert.deepEqual(errors, [])
+})
+
+test('finance reviews statement availability, four discrepancies and the linked refund action', async t => {
+  const { enterWorkspace, errors } = await setupBilling(t)
+  const page = await enterWorkspace('statement-manager', ['platform.billing.read','platform.billing.manage'])
+  const localId = '00000000-0000-4000-8000-000000000001'
+  const diffs = [
+    ['internal_entry_missing', null], ['provider_entry_missing', localId],
+    ['amount_minor_mismatch', localId], ['multiple_provider_entries', localId],
+  ].map(([reason, order_id], i) => ({
+    id: 'diff-' + i, kind: 'payment', reference_id: 'reference-' + i, reasons: [reason],
+    order_id, local_rows: [], provider_rows: [],
+  }))
+  const base = { id: 'run', business_date: '2026-12-01', provider: 'alipay_page', merchant_id: 'sample',
+    status: 'needs_review', created_at: '2026-12-02T05:00:00Z', totals: {}, matched: [], differences: [] }
+  let report = { ...base, statement_status: 'not_ready', statement_message: '渠道尚未生成该日交易账单' }
+  const requests = []
+  await page.route('**/admin/billing/payment-reconciliations**', async route => {
+    const req = route.request()
+    if (req.method() === 'POST') {
+      requests.push(req.postDataJSON())
+      return route.fulfill({ status: 201, json: report })
+    }
+    return route.fulfill({ json: new URL(req.url()).pathname.endsWith('/run') ? report : [report] })
+  })
+  const order = {id:localId,kind:'purchase',provider:'alipay_page',currency:'CNY',currency_exponent:2,
+    amount_minor:1000,refunded_minor:200,state:'partially_refunded',benefit_status:'conflict_partial',
+    tenant_id:'sample-tenant',created_at:base.created_at,refunds:[]}
+  const filters = []
+  await page.route('**/admin/billing/orders?**', async route => {
+    const params = new URL(route.request().url()).searchParams
+    filters.push(Object.fromEntries(params))
+    return route.fulfill({json:{total:1,items:[order]}})
+  })
+  await button(page,'订单管理').click()
+  await page.getByLabel('会员权益').selectOption('pending')
+  await button(page,'查询').click()
+  await page.getByText('权益待处理 · 已部分退款').waitFor()
+  assert.equal(filters.at(-1).benefit,'pending')
+  await button(page,'日终对账').click()
+  await page.getByLabel('账单渠道').selectOption('alipay_page')
+  await page.getByLabel('账单日（北京时间）').fill(base.business_date)
+  await button(page,'执行对账').click()
+  await page.getByRole('status').filter({hasText:'账单尚未生成'}).waitFor()
+  assert.equal(requests.at(-1).provider,'alipay_page')
+  assert.equal(await page.getByText('无差异',{exact:true}).count(),0)
+  report = {...base,statement_status:'fetch_failed',statement_message:'渠道连接超时'}
+  await button(page,'执行对账').click()
+  await page.getByRole('status').filter({hasText:'账单获取失败'}).waitFor()
+  assert.equal(await page.getByText('无差异',{exact:true}).count(),0)
+  report = {...base,statement_status:'verified',status:'completed'}
+  await button(page,'执行对账').click()
+  await page.getByRole('status').filter({hasText:'无差异'}).waitFor()
+  report = {...base,statement_status:'verified',differences:diffs}
+  await button(page,'执行对账').click()
+  await page.getByRole('status').filter({hasText:'存在差异'}).waitFor()
+  for (const [i,label] of ['仅渠道有记录','仅平台有记录','金额不符','流水重复'].entries()) {
+    await button(page,label+'（1）').click()
+    await page.getByText('reference-'+i,{exact:false}).first().waitFor()
+    assert.equal(await button(page,'查看本地订单').count(),i===0?0:1)
+  }
+  await button(page,'查看本地订单').click()
+  await page.getByText(localId,{exact:true}).waitFor()
+  assert.equal(filters.at(-1).q,localId)
+  assert.equal(filters.at(-1).benefit,undefined)
+  await button(page,'发起退款').click()
+  assert.equal(await page.getByLabel('退款金额',{exact:true}).inputValue(),'8.00')
+  assert.deepEqual(errors,[])
 })

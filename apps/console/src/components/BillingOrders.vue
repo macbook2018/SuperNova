@@ -160,8 +160,10 @@ async function createOrder() {
   await showPayment(order)
 }
 async function queryOrder(id: string) {
-  const order = await apiRequest<PaymentOrder>(`/billing/orders/${id}/query`, { method: 'POST' })
-  notice.value = `查单结果 · ${stateLabel(order.state)}`
+  const order = await apiRequest<PaymentOrder & {query_status?: string}>(`/billing/orders/${id}/query`, { method: 'POST' })
+  const labels: Record<string,string> = {waiting:'等待付款', not_found:'渠道尚无这笔交易，请稍后重试',
+    closed:'支付宝交易已关闭', closed_review:'支付宝交易已关闭且有付款记录，请核对账单'}
+  notice.value = `查单结果 · ${labels[order.query_status ?? ''] ?? (order.state === 'pending' ? '等待付款' : stateLabel(order.state))}`
   await load()
   emit('changed')
 }
@@ -307,8 +309,8 @@ onMounted(() => perform(async () => {
         <td><div v-if="owner" class="billing-actions">
           <button v-if="row.provider === 'wechat_native' && row.state === 'pending' && policy?.wechat_native_enabled" class="btn secondary small" :disabled="busy" @click="perform(() => openCheckout(row.id))">继续微信支付</button>
           <button v-if="row.provider === 'alipay_page' && row.state === 'pending' && policy?.alipay_page_enabled" class="btn secondary small" :disabled="busy" @click="perform(() => showPayment(row))">继续支付宝支付</button>
-          <button v-if="row.provider === 'alipay_page'" class="btn secondary small" :disabled="busy" @click="refresh()">刷新状态</button>
-          <button v-else class="btn secondary small" :disabled="busy || !(policy?.simulator_enabled || policy?.wechat_native_enabled || policy?.alipay_page_enabled)" @click="perform(() => queryOrder(row.id))">查单</button>
+          <button v-if="row.provider === 'alipay_page' && !['pending','failed'].includes(row.state)" class="btn secondary small" :disabled="busy" @click="refresh()">刷新状态</button>
+          <button v-else class="btn secondary small" :disabled="busy || !(policy?.simulator_enabled || policy?.wechat_native_enabled || policy?.alipay_page_enabled)" @click="perform(() => queryOrder(row.id))">查询支付结果</button>
           <template v-if="['paid','partially_refunded'].includes(row.state)">
             <button v-if="refundableMinor(row) > 0" class="btn secondary small" :disabled="busy" @click="startAction(row.id, 'refund')">申请退款</button>
             <button v-if="!row.invoice" class="btn secondary small" :disabled="busy" @click="startAction(row.id, 'invoice')">申请开票</button>

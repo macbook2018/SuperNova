@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, "feat/**", "fix/**"]
   pull_request:
-    branches: [main]
+    branches: [main, "feat/phase-6-knowledge-base-rag"]
   workflow_dispatch:
 
 permissions:
@@ -92,6 +92,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install public contract verifier
+        run: |
+          python3 -m venv "$RUNNER_TEMP/public-contract"
+          "$RUNNER_TEMP/public-contract/bin/pip" install openapi-spec-validator==0.7.2
+          echo "$RUNNER_TEMP/public-contract/bin" >> "$GITHUB_PATH"
+
       - name: Validate Compose
         run: docker compose -f deploy/docker/compose.yaml config --quiet
 
@@ -110,7 +116,7 @@ jobs:
           bash -n deploy/scripts/bootstrap-staging.sh
           bash -n deploy/scripts/deploy-staging.sh
           bash -n deploy/scripts/rollback-staging.sh
-          python3 -m unittest discover -s deploy/tests
+          python3 -m unittest discover -s deploy/tests -v
           docker compose --project-name supernova-staging -f deploy/docker/compose.staging.yaml config --quiet
 
       - name: Test bootstrap with punctuation in MinIO secret
@@ -304,6 +310,12 @@ jobs:
           npm install --prefix apps/console --ignore-scripts --no-audit --no-fund
           command -v google-chrome
 
+      - name: Install public contract verifier
+        run: |
+          python3 -m venv "$RUNNER_TEMP/public-contract"
+          "$RUNNER_TEMP/public-contract/bin/pip" install openapi-spec-validator==0.7.2
+          echo "$RUNNER_TEMP/public-contract/bin" >> "$GITHUB_PATH"
+
       - name: Verify deployment target before opening SSH
         env:
           STAGING_HOST: ${{ secrets.ALIYUN_STAGING_HOST }}
@@ -399,6 +411,7 @@ jobs:
             "chmod 700 '$STAGING_DEPLOY_PATH/'*.sh"
 
       - name: Deploy immutable images
+        id: host_deploy
         if: steps.bootstrap.outputs.ready == 'true' && steps.latest.outputs.is_current == 'true'
         run: |
           ssh -p "$STAGING_SSH_PORT" "$STAGING_USER@$STAGING_HOST" \
@@ -407,23 +420,27 @@ jobs:
              ./deploy-staging.sh '$GITHUB_SHA'"
 
       - name: Verify deployed billing routes
-        if: steps.bootstrap.outputs.ready == 'true' && steps.latest.outputs.is_current == 'true'
+        id: public_verification
+        if: steps.host_deploy.outcome == 'success'
+        run: python3 deploy/scripts/verify-public-billing.py "$STAGING_API_BASE_URL"
+
+      - name: Summarize Staging release
+        if: always()
+        env:
+          HOST_RESULT: ${{ steps.host_deploy.outcome }}
+          PUBLIC_RESULT: ${{ steps.public_verification.outcome }}
+          BOOTSTRAP_READY: ${{ steps.bootstrap.outputs.ready }}
+          LATEST_REVISION: ${{ steps.latest.outputs.is_current }}
         run: |
-          curl --fail --silent --show-error --max-time 20 "$STAGING_API_BASE_URL/openapi.json" > "$RUNNER_TEMP/staging-openapi.json"
-          python3 - "$RUNNER_TEMP/staging-openapi.json" <<'PYTHON'
-          import json
-          import sys
-          with open(sys.argv[1]) as stream:
-              paths = json.load(stream)["paths"]
-          for path, method in [
-              ("/billing/plans", "get"),
-              ("/billing/orders", "post"),
-              ("/billing/orders/{order_id}/refunds", "post"),
-              ("/admin/billing/payment-reconciliations", "get"),
-          ]:
-              if method not in paths.get(path, {}):
-                  raise SystemExit(f"Missing deployed billing operation: {method} {path}")
-          PYTHON
+          {
+            echo "### Staging 发布结果"
+            echo "| 项目 | 结果 |"
+            echo "| --- | --- |"
+            echo "| 部署 SHA | \`$GITHUB_SHA\` |"
+            echo "| 主机部署 | ${HOST_RESULT:-skipped} |"
+            echo "| 公网接口验证 | ${PUBLIC_RESULT:-skipped} |"
+            echo "| 主机已初始化 / 提交为最新 | ${BOOTSTRAP_READY:-unknown} / ${LATEST_REVISION:-unknown} |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run two-tenant acceptance through the deployed robot instance UI
         if: env.VITE_BOT_INSTANCES_UI == 'true' && steps.bootstrap.outputs.ready == 'true' && steps.latest.outputs.is_current == 'true'
