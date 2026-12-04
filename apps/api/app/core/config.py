@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     refresh_token_ttl_days: int = 30
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     platform_admin_emails: str = ""
+    inbox_astrbot_sources_json: str = "{}"
     platform_credentials_json: str = "{}"
     billing_sandbox_overage_enabled: bool = False
     billing_sandbox_overage_effective_at: datetime | None = None

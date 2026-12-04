@@ -5,6 +5,7 @@ import PersonaRerank from './components/PersonaRerank.vue'
 import PersonaKnowledgeSearch from './components/PersonaKnowledgeSearch.vue'
 import KnowledgeLexicalIndex from './components/KnowledgeLexicalIndex.vue'
 import KnowledgeChunkPreview from './components/KnowledgeChunkPreview.vue'
+import InboxView from './components/InboxView.vue'
 import ChannelAccountsView from './components/ChannelAccountsView.vue'
 import ChatImportsView from './components/ChatImportsView.vue'
 import BillingOrders from './components/BillingOrders.vue'
@@ -51,12 +52,12 @@ import {
   type UsageSummary,
 } from './lib/api'
 
-type Page = 'overview' | 'personas' | 'bots' | 'providers' | 'knowledge' | 'knowledgeDetail' | 'chatImports' | 'channels' | 'api' | 'billing' | 'usage' | 'settings' | 'planAdmin' | 'platformUsers' | 'platformOrders' | 'platformAdmin' | 'platformAccess'
+type Page = 'overview' | 'personas' | 'bots' | 'providers' | 'knowledge' | 'knowledgeDetail' | 'chatImports' | 'channels' | 'inbox' | 'api' | 'billing' | 'usage' | 'settings' | 'planAdmin' | 'platformUsers' | 'platformOrders' | 'platformAdmin' | 'platformAccess'
 type PersonaView = Persona & { color: string }
 type KnowledgeBaseView = KnowledgeBase & { color: string; docs: KnowledgeDocument[] }
 
 const botInstancesVisible = import.meta.env.VITE_BOT_INSTANCES_UI === 'true'
-const page = ref<Page>('overview')
+const page = ref<Page>(/^#inbox(?:\/|$)/.test(location.hash) ? 'inbox' : 'overview')
 const mobileOpen = ref(false)
 const query = ref('')
 const membershipNotice = '当前工作空间没有有效套餐，请开通套餐或联系客服。'
@@ -80,6 +81,7 @@ const titles: Record<Page, string> = {
   knowledgeDetail: '知识库详情',
   chatImports: '聊天记录分析',
   channels: '微信账号',
+  inbox: '对话记录',
   api: 'API 接口',
   billing: '套餐与账单',
   planAdmin: '套餐管理',
@@ -97,6 +99,7 @@ const descriptions: Record<Page, string> = {
   providers: '添加自己的模型供应商和 API Key，模型费用由供应商收取。',
   knowledge: '集中管理知识库资料空间，并关联到一个或多个 AI 助手。',
   knowledgeDetail: '管理文档导入、索引状态、混合检索与 RAG 来源。',
+  inbox: '查找客户会话、回看逐轮问答并处理人工接待。',
   channels: '绑定接收消息的账号，查看回复状态和失败原因。',
   chatImports: '导入历史聊天文本，提炼助手表达风格与业务知识；不保存聊天记录。',
   api: '使用一个用户级 API Key，通过 OpenAI 兼容接口调用多个独立助手。',
@@ -118,6 +121,7 @@ const nav = [
       ...(botInstancesVisible ? [{ key: 'bots' as Page, icon: Cpu }] : []),
       { key: 'knowledge' as Page, icon: Database },
       { key: 'channels' as Page, icon: MessageSquare },
+      { key: 'inbox' as Page, icon: Users },
       { key: 'chatImports' as Page, icon: MessageSquare },
     ],
   },
@@ -563,6 +567,9 @@ async function logout() {
   notify('已退出登录')
 }
 function go(next: Page) {
+  if (next === 'inbox' || location.hash.startsWith('#inbox')) {
+    history.replaceState(null, '', location.pathname + location.search + (next === 'inbox' ? '#inbox' : ''))
+  }
   page.value = next
   mobileOpen.value = false
   query.value = ''
@@ -1284,6 +1291,8 @@ async function revokeKey(key: ApiKey) {
 
 
 
+   <InboxView v-else-if="page==='inbox' && currentTenant && currentUser" :key="currentTenant.id"
+    :owner="currentTenant.role==='owner'" :user-id="currentUser.id" />
    <ChannelAccountsView v-else-if="page==='channels' && currentTenant"
     :key="currentTenant.id" :can-manage="currentTenant.role === 'owner'" :personas="personas"
     :api-keys="apiKeys" :base-url="baseUrl" @notify="notify" @copy="copy"
