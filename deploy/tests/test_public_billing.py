@@ -70,11 +70,15 @@ class PublicBillingTests(unittest.TestCase):
     def run_case(self, sequence, trusted=True):
         type(self).sequence = list(sequence)
         type(self).requests = []
-        with patch.dict(os.environ, {"NO_PROXY": "127.0.0.1", "CURL_CA_BUNDLE":
+        result_file = Path(self.temp.name) / "result.txt"
+        result_file.write_text("")
+        with patch.dict(os.environ, {"NO_PROXY": "127.0.0.1", "GITHUB_OUTPUT": str(result_file),
+                                     "CURL_CA_BUNDLE":
                                      self.ca if trusted else "/etc/ssl/certs/ca-certificates.crt"}):
             with contextlib.redirect_stdout(io.StringIO()) as output:
                 success = verifier.verify(f"https://127.0.0.1:{self.server.server_port}",
                                           sleep=lambda _: None)
+        self.summary = dict(line.split("=", 1) for line in result_file.read_text().splitlines())
         self.assertEqual(self.requests, ["/openapi.json"] * len(self.requests))
         return success, output.getvalue()
 
@@ -84,6 +88,7 @@ class PublicBillingTests(unittest.TestCase):
         self.assertEqual(len(self.requests), 2)
         self.assertIn("result=transient_transport", log)
         self.assertIn("attempt=2/3 result=verified", log)
+        self.assertEqual(self.summary, {"attempts":"2", "result":"verified"})
         self.assertEqual(log.count("public_route method="), 4)
 
     def test_exhausted_disconnects(self):
@@ -91,6 +96,7 @@ class PublicBillingTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(len(self.requests), 3)
         self.assertIn("result=retries_exhausted", log)
+        self.assertEqual(self.summary, {"attempts":"3", "result":"retries_exhausted"})
 
     def test_missing_path_and_wrong_method(self):
         for method_error in (False, True):
@@ -102,7 +108,9 @@ class PublicBillingTests(unittest.TestCase):
                     doc["paths"][path] = {"get": copy.deepcopy(op["post"])}
                 ok, log = self.run_case([(200, json.dumps(doc).encode())])
                 self.assertFalse(ok)
-                self.assertIn("method_mismatch" if method_error else "route_missing", log)
+                expected = "method_mismatch" if method_error else "route_missing"
+                self.assertIn(expected, log)
+                self.assertEqual(self.summary, {"attempts":"1", "result":expected})
                 self.assertEqual(len(self.requests), 1)
                 self.assertEqual(log.count("public_route method="), 4)
 

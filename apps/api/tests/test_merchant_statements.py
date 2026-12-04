@@ -5,7 +5,7 @@ import hashlib
 import io
 import json
 import zipfile
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from urllib.parse import parse_qs
 from uuid import uuid4
@@ -16,6 +16,7 @@ from app.billing import alipay_checkout, finance, merchant_statements, payments
 from app.billing.payment_provider import ProviderEvent, get_payment_provider
 from app.billing.refund_workflow import review
 from app.models.billing import BillingLedgerTransaction, TenantSubscription
+from app.models.finance import PaymentDifference
 from sqlalchemy import func, select
 from test_alipay_checkout import merchant as alipay_fixture
 from test_alipay_wire import keys
@@ -127,6 +128,12 @@ def test_signed_merchant_statement_matches_ledger_and_preserves_every_run(
         db, tenant, order.id, amount_minor=123, idempotency_key="partial"
     )
     review(db, order, refund, "approve", actor)
+    confirmed = REFUND
+    if channel == "wechat_native":
+        refund.accepted_at = REFUND
+        confirmed += timedelta(
+            days=1
+        )  # WeChat bills an accepted refund before its final settlement.
     ref = "503000000012345" if channel == "wechat_native" else refund.id.hex
     payments._apply_event(
         db,
@@ -138,7 +145,7 @@ def test_signed_merchant_statement_matches_ledger_and_preserves_every_run(
                 refund_id=refund.id,
                 provider_reference=ref,
                 amount_minor=123,
-                occurred_at=REFUND,
+                occurred_at=confirmed,
             )
         ),
         provider,
@@ -245,11 +252,20 @@ def test_signed_merchant_statement_matches_ledger_and_preserves_every_run(
             (pay_row[0], other, "OTHER-2", "3.31", None, None),
         ],
     )
-    diff = {d["reference_id"]: d for d in run(day)["differences"]}
+    with_differences = run(day)
+    diff = {d["reference_id"]: d for d in with_differences["differences"]}
     assert {"amount_minor_mismatch", "multiple_provider_entries"} <= set(
         diff[str(order.id)]["reasons"]
     )
     assert diff[str(waiting.id)]["order_id"] == str(waiting.id)
+    old = db.get(PaymentDifference, diff[str(waiting.id)]["id"])
+    old.evidence = {k: v for k, v in old.evidence.items() if k != "order_id"}
+    db.commit()
+    restored = finance.get_report(db, with_differences["id"])
+    assert next(d for d in restored["differences"] if d["id"] == old.id)["order_id"] == str(
+        waiting.id
+    )
+    assert "order_id" not in old.evidence
     assert diff[other]["order_id"] is None
     assert diff[other]["reasons"] == ["internal_entry_missing"]
     for case, status in [

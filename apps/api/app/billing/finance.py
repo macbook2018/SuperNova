@@ -434,22 +434,17 @@ def _totals():
     }
 
 
-def compare_statement(db, provider, merchant, start, end, external):
-    """Read orders and journals in the same snapshot. Never post balances or grant benefits."""
-    local = _local_statement(db, provider, merchant, start, end)
-    owners = defaultdict(set)
-    for key, entries in external.items():
-        for entry in entries:
-            owners[key[0], entry["provider_reference"]].add(key)
+def _known_orders(db, provider, merchant, candidates):
     # Even an unpaid or out-of-period local order can be opened from a channel-only difference.
     order_ids = set()
-    for entries in external.values():
-        for entry in entries:
-            try:
-                order_ids.add(UUID(entry["order_id"]))
-            except ValueError:
-                pass
-    known = {
+    for order_id in candidates:
+        try:
+            order_ids.add(UUID(order_id))
+        except (ValueError, TypeError):
+            pass
+    if not order_ids:
+        return set()
+    return {
         str(value)
         for value in db.scalars(
             select(PaymentOrder.id).where(
@@ -459,6 +454,18 @@ def compare_statement(db, provider, merchant, start, end, external):
             )
         )
     }
+
+
+def compare_statement(db, provider, merchant, start, end, external):
+    """Read orders and journals in the same snapshot. Never post balances or grant benefits."""
+    local = _local_statement(db, provider, merchant, start, end)
+    owners = defaultdict(set)
+    for key, entries in external.items():
+        for entry in entries:
+            owners[key[0], entry["provider_reference"]].add(key)
+    known = _known_orders(
+        db, provider, merchant, (e["order_id"] for entries in external.values() for e in entries)
+    )
     journals = _journals(db, local)
     totals = defaultdict(_totals)
     differences = []
@@ -670,7 +677,7 @@ def list_reports(db: Session, *, limit: int = 50) -> list[dict]:
     return [_summary(run) for run in runs]
 
 
-def _difference_view(row: PaymentDifference) -> dict:
+def _difference_view(row: PaymentDifference, known=()) -> dict:
     return {
         "id": row.id,
         "kind": row.kind,
@@ -682,6 +689,14 @@ def _difference_view(row: PaymentDifference) -> dict:
                 entry["order_id"]
                 for entry in row.evidence.get("local_rows", [])
                 if entry.get("order_id")
+            ),
+            None,
+        )
+        or next(
+            (
+                entry["order_id"]
+                for entry in row.evidence.get("provider_rows", [])
+                if entry.get("order_id") in known
             ),
             None,
         ),
@@ -700,10 +715,21 @@ def get_report(db: Session, run_id: UUID) -> dict:
         .where(PaymentDifference.run_id == run_id)
         .order_by(PaymentDifference.kind, PaymentDifference.reference_id)
     )
+    rows = list(rows)
+    missing_ids = (
+        entry["order_id"]
+        for row in rows
+        if not row.evidence.get("order_id")
+        for entry in row.evidence.get("provider_rows", [])
+        if entry.get("order_id")
+    )
+    known = _known_orders(
+        db, run.report_json["provider"], run.report_json["merchant_id"], missing_ids
+    )
     return {
         **_summary(run),
         "matched": run.report_json["matched"],
-        "differences": [_difference_view(row) for row in rows],
+        "differences": [_difference_view(row, known) for row in rows],
     }
 
 

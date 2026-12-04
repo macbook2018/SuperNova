@@ -51,6 +51,7 @@ const channels: Record<string,string> = {wechat_native:'微信支付', alipay_pa
 const statuses: Record<string,string> = {not_ready:'账单尚未生成', permission_denied:'账单权限不足',
   fetch_failed:'账单获取失败', invalid_statement:'账单校验失败', not_configured:'商户配置未就绪', merchant_unavailable:'商户凭据不匹配'}
 function resultLabel(row: Run) {
+  if (!row.statement_status && row.provider !== 'simulator') return '账单状态待核实'
   if (row.statement_status && row.statement_status !== 'verified') return statuses[row.statement_status] ?? '账单待核实'
   return row.status === 'completed' ? '无差异' : '存在差异，待核对'
 }
@@ -147,7 +148,7 @@ onMounted(() => withStatus(load))
   </section>
   <section v-if="selected" class="panel billing-panel">
     <div class="panel-title"><div><b>{{ selected.business_date }} 对账报告</b><small>{{ selected.id }}</small></div></div>
-    <p>{{ resultLabel(selected) }}<template v-if="!selected.statement_status || selected.statement_status === 'verified'"> · {{ selected.differences.length }} 条差异</template><small v-else>{{ selected.statement_message }}</small></p>
+    <p>{{ resultLabel(selected) }}<template v-if="(selected.provider === 'simulator' && !selected.statement_status) || selected.statement_status === 'verified'"> · {{ selected.differences.length }} 条差异</template><small v-else>{{ selected.statement_message }}</small></p>
     <div v-if="selected.differences.length" class="billing-actions">
       <button class="btn secondary small" :aria-pressed="!selectedGroup" @click="selectedGroup = ''">全部差异</button>
       <button v-for="g in groups" :key="g.label" class="btn secondary small" :aria-pressed="selectedGroup === g.label" @click="selectedGroup = g.label">{{ g.label }}（{{ selected.differences.filter(d => categories(d).includes(g.label)).length }}）</button>

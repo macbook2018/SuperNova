@@ -1,6 +1,7 @@
 """Read the public OpenAPI contract over TLS. Never invoke a money-moving endpoint."""
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -19,7 +20,7 @@ TRANSIENT_HTTP = {408, 425, 429, 500, 502, 503, 504}
 ATTEMPTS = 3
 
 
-def check_document(raw):
+def document_result(raw):
     def unique(pairs):
         obj = dict(pairs)
         if len(obj) != len(pairs):
@@ -44,8 +45,8 @@ def check_document(raw):
         validate(spec)
     except Exception as exc:
         print(f"public_check result=invalid_openapi error={type(exc).__name__}", flush=True)
-        return False
-    ok = True
+        return "invalid_openapi"
+    failures = []
     for path, method in ROUTES:
         operations = spec["paths"].get(path)
         if operations is None:
@@ -55,8 +56,16 @@ def check_document(raw):
         else:
             status = "ok"
         print(f"public_route method={method.upper()} path={path} result={status}", flush=True)
-        ok = ok and status == "ok"
-    return ok
+        if status != "ok" and status not in failures:
+            failures.append(status)
+    return "+".join(failures) if failures else "verified"
+
+
+def finish(status, attempts):
+    if destination := os.getenv("GITHUB_OUTPUT"):
+        with open(destination, "a", encoding="utf-8") as output:
+            print(f"result={status}", f"attempts={attempts}", sep="\n", file=output)
+    return status == "verified"
 
 
 def verify(origin, *, sleep=time.sleep):
@@ -84,16 +93,15 @@ def verify(origin, *, sleep=time.sleep):
                 retry = http.isdigit() and int(http) in TRANSIENT_HTTP
                 status = "transient_http" if retry else "http_failed"
             else:
-                valid = check_document(output.read_bytes())
-                status = "verified" if valid else "contract_failed"
+                status = document_result(output.read_bytes())
             print(f"public_check attempt={attempt}/{ATTEMPTS} result={status} "
                   f"curl={result.returncode} http={http}", flush=True)
             if not retry:
-                return status == "verified"
+                return finish(status, attempt)
             if attempt < ATTEMPTS:
                 sleep(attempt * 2)
         print("public_check result=retries_exhausted", flush=True)
-        return False
+        return finish("retries_exhausted", ATTEMPTS)
 
 
 if __name__ == "__main__":

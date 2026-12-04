@@ -129,7 +129,7 @@ def wechat_rows(raw: bytes, day: date, merchant: str):
                 row["微信退款单号"],
                 row["申请退款金额"],
                 original=row["微信订单号"],
-                state=row["退款状态"],
+                state=row["退款状态"] or "UNKNOWN",
             )
         else:
             raise StatementFormatError("微信交易账单含未支持的交易状态")
@@ -183,6 +183,8 @@ def alipay_rows(raw: bytes, day: date, merchant: str):
                 if len(values) > len(header):
                     raise StatementFormatError("支付宝账单明细列数无效")
                 row = dict(zip(header, values + [""] * (len(header) - len(values)), strict=True))
+                if row.get("币种", "CNY") not in {"CNY", "人民币"}:
+                    raise StatementFormatError("支付宝交易账单币种不符")
                 trade = row["支付宝交易号"]
                 kind = row["业务类型"]
                 if kind not in {"交易", "收款", "退款"}:
