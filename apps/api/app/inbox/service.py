@@ -1,16 +1,18 @@
 """Transactional conversation primitives. Callers own commit and external delivery."""
 
+import hashlib
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy import delete, exists, select, update
+from sqlalchemy import delete, exists, insert, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.billing import BillingReservation
-from app.models.inbox import Conversation, ConversationMessage, InboxSettings
+from app.models.inbox import Conversation, ConversationMessage, ErasedInboxEvent, InboxSettings
 
 
 def error(status, code, message):
@@ -146,7 +148,23 @@ def append_message(
     return message
 
 
-def receive(db: Session, source, external_id, kind, **values):
+def event_digest(source, external_id, role, event_id):
+    encoded = json.dumps(
+        [
+            str(source.tenant_id),
+            source.platform,
+            str(source.source_id),
+            external_id,
+            role,
+            event_id,
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def receive(db: Session, source, external_id, kind, *, ignore_erased=False, **values):
     policy = recording_policy(db, source.tenant_id)
     at = values.get("created_at")
     if (
@@ -156,7 +174,22 @@ def receive(db: Session, source, external_id, kind, **values):
     ):
         return None
     conv = open_conversation(db, source, external_id, kind)
-    return append_message(db, conv, **values)
+    # Check after locking the conversation, including when deletion raced its creation.
+    if source.platform != "wechat" and values.get("event_id"):
+        digest = event_digest(source, external_id, values["role"], values["event_id"])
+        if db.get(ErasedInboxEvent, (source.tenant_id, digest)):
+            if not ignore_erased:
+                raise error(410, "inbox_content_erased", "原消息已删除或过期")
+            if not conv.last_seq:
+                db.delete(conv)
+                db.flush()
+            return None
+    result = append_message(db, conv, **values)
+    if utc(result.created_at) < cutoff(policy):
+        if ignore_erased:
+            return None
+        raise error(410, "inbox_content_erased", "原消息已过期")
+    return result
 
 
 def live_message(db, source, message_id, *, lock=True):
@@ -247,6 +280,26 @@ def erase_replays(db, conv, boundary=None):
     )
     if boundary:
         events = events.where(ConversationMessage.created_at < boundary)
+    if conv.platform != "wechat":
+        source = Source(conv.tenant_id, conv.platform, conv.source_id, conv.source_name)
+        ids = select(ConversationMessage.role, ConversationMessage.event_id).where(
+            ConversationMessage.conversation_id == conv.id,
+            ConversationMessage.role.in_(("customer", "human")),
+            ConversationMessage.event_id.is_not(None),
+        )
+        if boundary:
+            ids = ids.where(ConversationMessage.created_at < boundary)
+        for batch in db.execute(ids).partitions(500):
+            db.execute(
+                insert(ErasedInboxEvent),
+                [
+                    {
+                        "tenant_id": conv.tenant_id,
+                        "event_hash": event_digest(source, conv.external_id, role, eid),
+                    }
+                    for role, eid in batch
+                ],
+            )
     db.execute(
         update(BillingReservation)
         .where(

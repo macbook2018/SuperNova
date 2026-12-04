@@ -45,6 +45,17 @@ class InboxSource(Base):
     token_hash: Mapped[str] = mapped_column(String(64), unique=True)
 
 
+class ErasedInboxEvent(Base):
+    """A content-free receipt prevents a durable adapter replay from restoring erased text."""
+
+    __tablename__ = "inbox_erased_events"
+
+    tenant_id: Mapped[UUID] = mapped_column(
+        ForeignKey("tenants.id", ondelete="CASCADE"), primary_key=True
+    )
+    event_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+
+
 class Conversation(Base):
     __tablename__ = "inbox_conversations"
     __table_args__ = (

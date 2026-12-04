@@ -32,6 +32,16 @@ def upgrade():
         sa.UniqueConstraint("token_hash"),
     )
     op.create_table(
+        "inbox_erased_events",
+        sa.Column(
+            "tenant_id",
+            sa.Uuid(),
+            sa.ForeignKey("tenants.id", ondelete="CASCADE"),
+            primary_key=True,
+        ),
+        sa.Column("event_hash", sa.String(64), primary_key=True),
+    )
+    op.create_table(
         "inbox_conversations",
         sa.Column("id", sa.Uuid(), nullable=False),
         sa.Column("tenant_id", sa.Uuid(), nullable=False),
@@ -104,4 +114,5 @@ def downgrade():
     op.drop_table("inbox_messages")
     op.drop_table("inbox_conversations")
     op.drop_table("inbox_sources")
+    op.drop_table("inbox_erased_events")
     op.drop_table("inbox_settings")

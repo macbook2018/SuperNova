@@ -257,6 +257,13 @@ def test_web_release_is_fenced_by_handoff_claim_and_close(client):
     rotated = token(site)
     assert client.post(path, headers=port, json=inbound).status_code == 401
     assert client.post(path, headers=rotated, json=inbound).status_code == 200
+    client.delete(url, headers=admin).raise_for_status()
+    assert client.post(path, headers=rotated, json=inbound).status_code == 410
+    assert client.post(path, headers=rotated, json=human).status_code == 410
+    assert client.get("/inbox/conversations", headers=admin).json()["total"] == 0
+    assert (
+        client.post(path, headers=rotated, json=inbound | {"event_id": "fresh"}).status_code == 200
+    )
 
 
 def test_postgres_two_agents_race_for_one_claim(pg_sessions):

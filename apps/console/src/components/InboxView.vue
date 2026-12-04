@@ -251,14 +251,17 @@ async function save() {
 }
 onMounted(async () => {
   try {
-    const [s, accounts, bots] = await Promise.all([
+    // Archive configuration is optional. A failure there must not hide local conversations.
+    const archive = apiRequest<Option[]>('/inbox/astrbot/instances').then(
+      (bots) => { instances.value = bots; return '' },
+      (e: Error) => e.message,
+    )
+    const [s, accounts] = await Promise.all([
       apiRequest<typeof policy.value>('/inbox/settings'),
       apiRequest<Option[]>('/inbox/sources'),
-      apiRequest<Option[]>('/inbox/astrbot/instances'),
     ])
     policy.value = s
     sources.value = accounts
-    instances.value = bots
     const prior = location.hash.split('/')[1]
     await list()
     if (prior && /^[\da-f-]{36}$/i.test(prior)) {
@@ -266,6 +269,8 @@ onMounted(async () => {
       if (result.items[0]) await open(result.items[0])
       else bookmark()
     }
+    const archiveError = await archive
+    if (archiveError && !problem.value) problem.value = archiveError
   } catch (e) {
     problem.value = (e as Error).message
   }

@@ -208,6 +208,7 @@ def _stage_page(db, account, records, now):
                     inbox.Source.channel(account),
                     customer,
                     "private",
+                    ignore_erased=True,
                     role="human",
                     sender_id=sender,
                     text=text,
@@ -217,7 +218,7 @@ def _stage_page(db, account, records, now):
                 )
                 if human:
                     conv = db.get(Conversation, human.conversation_id)
-                    if conv.state == "open":
+                    if conv.state == "open" and human.epoch == conv.epoch:
                         inbox.change_state(db, conv, "handoff")
             continue
         if msgid in seen or db.scalar(
@@ -251,6 +252,7 @@ def _stage_page(db, account, records, now):
                 inbox.Source.channel(account),
                 customer,
                 "private",
+                ignore_erased=True,
                 role="customer",
                 sender_id=customer,
                 text=text,
@@ -318,8 +320,11 @@ def sync_one(db, client):
             ):
                 raise ProviderError("wecom_invalid_sync_page")
             # All accepted messages and the cursor are committed together or replayed together.
-            with db.begin_nested():
-                _stage_page(db, account, records, now)
+            try:
+                with db.begin_nested():
+                    _stage_page(db, account, records, now)
+            except HTTPException as exc:
+                raise ProviderError("wecom_inbox_event_conflict") from exc
             binding.cursor = cursor
             if more:
                 wake.attempts = 0
