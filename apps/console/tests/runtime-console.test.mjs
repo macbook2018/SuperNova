@@ -82,6 +82,7 @@ test('tenant console manages an instance and retries the same chat delivery safe
   })
   await page.goto(server.resolvedUrls.local[0])
   const button = name => page.getByRole('button', { name, exact: true })
+  await button('绑定渠道').click()
   await button('微信账号').click()
   await page.getByText('还没有微信账号', { exact: true }).waitFor()
   await button('绑定账号').click()
