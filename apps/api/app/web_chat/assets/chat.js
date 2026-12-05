@@ -245,25 +245,26 @@ async function start() {
   starting = true
   try {
     const legacy = localStorage.getItem(storageKey)
-    let data, migrated = false
+    const saved = JSON.parse(sessionStorage.getItem(pendingKey) || 'null')
+    let data
     try {
-      data = await openSession('resume')
+      data = await openSession('resume', saved?.token)
     } catch (err) {
       if (err.code !== 'invalid_visitor') throw err
       if (legacy) {
         try {
           data = await openSession('migrate', legacy)
-          migrated = true
         } catch (migrationError) {
           if (migrationError.code !== 'invalid_visitor') throw migrationError
         }
       }
       data ??= await openSession('start')
       try {
-        const verified = await openSession('resume')
+        const verified = await openSession('resume', saved?.token)
         if (verified.conversation_id !== data.conversation_id) {
           throw new Error('访客会话已变更，请刷新后重新连接')
         }
+        data = verified
       } catch (err) {
         if (err.code === 'invalid_visitor') {
           throw new Error('浏览器未保存续聊凭证，请允许站点 Cookie 或在独立窗口咨询。')
@@ -273,8 +274,8 @@ async function start() {
     }
     token = data.token
     conversationId = data.conversation_id
-    const saved = JSON.parse(sessionStorage.getItem(pendingKey) || 'null')
-    if (saved?.conversationId === conversationId || (migrated && saved?.token === legacy)) {
+    const sameVisitor = saved?.token ? data.legacy_pending_matches : saved?.conversationId === conversationId
+    if (sameVisitor) {
       pending = saved.message
       sessionStorage.setItem(pendingKey, JSON.stringify({ conversationId, message: pending }))
     } else if (saved || pending) {

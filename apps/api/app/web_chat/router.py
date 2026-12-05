@@ -12,6 +12,8 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, R
 from fastapi.responses import FileResponse
 from pydantic import Field, field_validator
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.api import inbox
 from app.api.api_keys import _create_record
@@ -32,7 +34,7 @@ from app.inbox.service import (
 from app.models.catalog import Persona
 from app.models.identity import Tenant
 from app.models.inbox import Conversation, ConversationMessage, InboxSource
-from app.models.web_site import WebSite
+from app.models.web_site import WebSite, WebVisitorMigration
 from app.web_chat.limits import limit
 
 router = APIRouter(tags=["网页客服"])
@@ -204,6 +206,26 @@ def signed_visitor(site, visitor_id, conversation_id, audience, expires):
     )
 
 
+def migration_deadline(db, site_id, vid, cid, expiry, now):
+    # Concurrent tabs and later API processes must see the first deadline.
+    identity_hash = hash_secret(f"{vid}:{cid}")
+    insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
+    db.execute(
+        insert(WebVisitorMigration)
+        .values(
+            site_id=site_id,
+            identity_hash=identity_hash,
+            resume_until=min(expiry, int((now + RESUME_TTL).timestamp())),
+        )
+        .on_conflict_do_nothing(index_elements=["site_id", "identity_hash"])
+    )
+    deadline = db.get(WebVisitorMigration, (site_id, identity_hash)).resume_until
+    db.commit()
+    if now.timestamp() >= deadline:
+        raise error(401, "invalid_visitor", "旧版会话续接期已结束")
+    return datetime.fromtimestamp(min(expiry, deadline), UTC)
+
+
 @router.post("/web-chat/{sid}/session")
 def session(site: Site, db: DatabaseSession, request: Request, response: Response):
     limit(site.id, "session")
@@ -214,16 +236,25 @@ def session(site: Site, db: DatabaseSession, request: Request, response: Respons
     mode = request.headers.get("x-web-session")
     now = datetime.now(UTC)
     resume_expires = now + RESUME_TTL
+    legacy = request.headers.get("authorization", "").removeprefix("Bearer ")
+    pending_matches = False
     if mode == "resume":
         vid, cid, expiry = visitor_claims(
             request.cookies.get(RESUME_COOKIE, ""), "web-resume", site
         )
         resume_expires = datetime.fromtimestamp(expiry, UTC)
+        if legacy:
+            # A second tab can still have the old pending format after the first
+            # tab removed the shared legacy token from localStorage.
+            try:
+                old_vid, old_cid, _ = visitor_claims(legacy, "web-visitor", site)
+                pending_matches = (old_vid, old_cid) == (vid, cid)
+            except HTTPException:
+                pending_matches = False
     elif mode == "migrate":
         # Accept the pre-split credential only at this exchange endpoint.
-        legacy = request.headers.get("authorization", "").removeprefix("Bearer ")
         vid, cid, expiry = visitor_claims(legacy, "web-visitor", site)
-        resume_expires = min(resume_expires, datetime.fromtimestamp(expiry, UTC))
+        resume_expires = migration_deadline(db, site.id, vid, cid, expiry, now)
     elif mode in (None, "start"):
         vid, cid = str(uuid4()), str(uuid4())
     else:
@@ -241,7 +272,7 @@ def session(site: Site, db: DatabaseSession, request: Request, response: Respons
         )
     response.headers["Cache-Control"] = "no-store"
     access = signed_visitor(site, vid, cid, "web-access", min(now + ACCESS_TTL, resume_expires))
-    return {"token": access, "conversation_id": cid}
+    return {"token": access, "conversation_id": cid, "legacy_pending_matches": pending_matches}
 
 
 @dataclass(frozen=True)

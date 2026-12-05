@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from sqlalchemy import JSON, ForeignKey, ForeignKeyConstraint, String, Text, Uuid
+from sqlalchemy import JSON, BigInteger, ForeignKey, ForeignKeyConstraint, String, Text, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -25,3 +25,13 @@ class WebSite(Base):
     origins: Mapped[list[str]] = mapped_column(JSON)
     source_secret: Mapped[str] = mapped_column(Text)
     gateway_secret: Mapped[str] = mapped_column(Text)
+
+
+class WebVisitorMigration(Base):
+    __tablename__ = "web_visitor_migrations"
+
+    site_id: Mapped[UUID] = mapped_column(
+        ForeignKey("web_sites.id", ondelete="CASCADE"), primary_key=True
+    )
+    identity_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    resume_until: Mapped[int] = mapped_column(BigInteger)

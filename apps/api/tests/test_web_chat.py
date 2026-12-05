@@ -1,5 +1,6 @@
 import os
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from uuid import uuid4
 
 import jwt
@@ -271,3 +272,75 @@ def test_legacy_credential_preserves_identity_on_exchange(client, setup_site):
         audience="web-access",
     )
     assert payload["sub"] == vid and payload["cid"] == cid
+
+
+def test_legacy_deadline_and_pending_ownership(client, setup_site, upstream, monkeypatch):
+    _, _, path = setup_site
+    client.base_url = "https://testserver"
+    start = datetime.now(UTC)
+    now = start
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(now.timestamp(), tz)
+
+    sid = path.split("/")[2]
+    vid, cid = str(uuid4()), str(uuid4())
+
+    def legacy_auth(visitor_id, conversation_id, site_id=sid):
+        legacy = router.signed_visitor(
+            SimpleNamespace(id=site_id),
+            visitor_id,
+            conversation_id,
+            "web-visitor",
+            start + timedelta(days=365),
+        )
+        return {"Authorization": "Bearer " + legacy}
+
+    legacy = legacy_auth(vid, cid)
+    others = [
+        legacy_auth(str(uuid4()), cid),
+        legacy_auth(vid, str(uuid4())),
+        legacy_auth(vid, cid, str(uuid4())),
+    ]
+    migrate = legacy | {"X-Web-Session": "migrate"}
+    resumed = {"X-Web-Session": "resume"}
+    monkeypatch.setattr(router, "datetime", Clock)
+    first = client.post(path + "session", headers=migrate)
+    first.raise_for_status()
+    cookie = client.cookies.get(router.RESUME_COOKIE)
+    initial = jwt.decode(
+        cookie, router.get_settings().jwt_secret, algorithms=["HS256"], audience="web-resume"
+    )
+    assert initial["exp"] == int((start + timedelta(days=7)).timestamp())
+    # First tab loses confirmation. The second tab recovers its old-format
+    # pending event against the first tab's cookie without a new identity.
+    pending = message(BUDGET)
+    for headers in (legacy, *others):
+        check = client.post(path + "session", headers=resumed | headers)
+        check.raise_for_status()
+        assert check.json()["legacy_pending_matches"] is (headers == legacy)
+    for result in (first, client.post(path + "session", headers=resumed | legacy)):
+        auth = {"Authorization": "Bearer " + result.json()["token"]}
+        client.post(path + "messages", headers=auth, json=pending).raise_for_status()
+    assert client.get(path + "history", headers=auth).json()["total"] == 2
+    assert len(upstream) == 1
+    with app.state.test_session_factory() as db:
+        assert db.scalar(select(func.count()).select_from(UsageRecord)) == 1
+        events = (
+            select(func.count())
+            .select_from(BillingUsageEvent)
+            .where(BillingUsageEvent.resource_code == "api_requests")
+        )
+        assert db.scalar(events) == 1
+
+    monkeypatch.setattr(jwt.api_jwt, "datetime", Clock)
+    now = start + timedelta(days=6)
+    client.post(path + "session", headers=migrate).raise_for_status()
+    assert client.cookies.get(router.RESUME_COOKIE) == cookie
+    client.post(path + "session", headers=resumed).raise_for_status()
+    now = start + timedelta(days=7, seconds=2)
+    assert client.post(path + "session", headers=resumed).status_code == 401
+    denied = client.post(path + "session", headers=migrate)
+    assert denied.status_code == 401 and "set-cookie" not in denied.headers
