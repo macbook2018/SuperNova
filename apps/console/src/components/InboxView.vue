@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   Bot,
   ChevronLeft,
@@ -11,15 +11,20 @@ import {
   UserRound,
   UsersRound,
 } from 'lucide-vue-next'
-import { apiRequest } from '../lib/api'
+import { ApiError, apiRequest } from '../lib/api'
+import { inboxHash, inboxLocation, inboxNames, type InboxPlatform } from '../lib/inbox'
 import AstrbotHistory from './AstrbotHistory.vue'
 
-const props = defineProps<{ owner: boolean; userId: string }>()
+const props = defineProps<{ platform: InboxPlatform; owner: boolean; userId: string }>()
+const emit = defineEmits<{
+  openInPlatform: [platform: InboxPlatform, id: string]
+  notify: [message: string]
+}>()
 type Row = {
   id: string
   title: string
   external_id: string
-  platform: string
+  platform: InboxPlatform
   source_name: string
   kind: string
   state: string
@@ -62,7 +67,11 @@ const tab = ref(''),
   busy = ref(false),
   loading = ref(false),
   detailLoading = ref(false)
-const confirmDelete = ref(false)
+const checkedIds = ref<string[]>([])
+const allChecked = computed(() => rows.value.length > 0 && checkedIds.value.length === rows.value.length)
+const deleteDialog = ref<HTMLDialogElement | null>(null)
+const pendingIds = ref<string[]>([])
+const deleteProblem = ref('')
 const tabs = [
   ['', '全部'],
   ['unread', '未读'],
@@ -70,6 +79,7 @@ const tabs = [
   ['human', '接待中'],
   ['closed', '已结束'],
 ]
+const visibleTabs = computed(() => props.platform === 'web' ? tabs : tabs.slice(0, 2))
 const states: Record<string, string> = {
   open: 'AI 接待',
   waiting: '待人工',
@@ -112,12 +122,14 @@ const date = (value: string, full = false) =>
   )
 let listVersion = 0,
   threadVersion = 0
+let active = true
+onBeforeUnmount(() => {
+  active = false
+  ++listVersion
+  ++threadVersion
+})
 function bookmark(id = '') {
-  history.replaceState(
-    null,
-    '',
-    location.pathname + location.search + '#inbox' + (id ? '/' + id : ''),
-  )
+  if (active) history.replaceState(null, '', inboxHash(props.platform, id))
 }
 function editSettings() {
   draft.value = { ...policy.value }
@@ -129,19 +141,22 @@ function chooseTab(key: string) {
 }
 function changePage(step: number) {
   page.value += step
+  checkedIds.value = []
   void list()
 }
 async function list(reset = false) {
+  if (!active) return
   if (reset) {
     page.value = 1
     selected.value = null
+    checkedIds.value = []
     ++threadVersion
     bookmark()
   }
   const version = ++listVersion
   loading.value = true
   problem.value = ''
-  const q = new URLSearchParams({ page: String(page.value), page_size: String(size) })
+  const q = new URLSearchParams({ platform: props.platform, page: String(page.value), page_size: String(size) })
   for (const [k, v] of Object.entries(filters.value))
     if (v) {
       q.set(
@@ -156,8 +171,16 @@ async function list(reset = false) {
   try {
     const data = await apiRequest<Result<Row>>('/inbox/conversations?' + q)
     if (version !== listVersion) return
+    const lastPage = Math.max(1, Math.ceil(data.total / size))
+    if (page.value > lastPage) {
+      page.value = lastPage
+      checkedIds.value = []
+      await list()
+      return
+    }
     rows.value = data.items
     total.value = data.total
+    checkedIds.value = checkedIds.value.filter((id) => data.items.some((row) => row.id === id))
     if (selected.value) {
       const updated = data.items.find((r) => r.id === selected.value?.id)
       if (updated) selected.value = updated
@@ -166,19 +189,21 @@ async function list(reset = false) {
     if (version === listVersion) {
       problem.value = (e as Error).message
       rows.value = []
+      total.value = 0
+      checkedIds.value = []
     }
   } finally {
     if (version === listVersion) loading.value = false
   }
 }
 async function open(row: Row, p = 1) {
+  if (!active || row.platform !== props.platform) return
   const version = ++threadVersion
   if (selected.value?.id !== row.id) replyText.value = ''
   selected.value = row
   messagePage.value = p
   messages.value = []
   detailProblem.value = ''
-  confirmDelete.value = false
   detailLoading.value = true
   bookmark(row.id)
   try {
@@ -226,24 +251,16 @@ async function reply() {
   } catch(e) { if (selected.value?.id === row.id) detailProblem.value = (e as Error).message }
   finally { busy.value = false }
 }
-async function action(command: string) {
+async function action(command: 'handoff' | 'claim' | 'close') {
   const row = selected.value
-  if (!row || busy.value) return
+  if (row?.platform !== 'web' || busy.value) return
   busy.value = true
   detailProblem.value = ''
   try {
-    await apiRequest(
-      '/inbox/conversations/' + row.id + (command === 'delete' ? '' : '/' + command),
-      { method: command === 'delete' ? 'DELETE' : 'POST' },
-    )
-    if (command === 'delete') {
-      selected.value = null
-      ++threadVersion
-      bookmark()
-    }
+    await apiRequest('/inbox/conversations/' + row.id + '/' + command, { method: 'POST' })
     await list()
-    if (command !== 'delete') {
-      const item = await apiRequest<Result<Row>>('/inbox/conversations?conversation_id=' + row.id)
+    if (active && selected.value?.id === row.id) {
+      const item = await apiRequest<Result<Row>>('/inbox/conversations?platform=web&conversation_id=' + row.id)
       if (item.items[0] && selected.value?.id === row.id) await open(item.items[0])
     }
   } catch (e) {
@@ -251,7 +268,53 @@ async function action(command: string) {
     await list()
   } finally {
     busy.value = false
-    confirmDelete.value = false
+  }
+}
+function togglePage() {
+  checkedIds.value = allChecked.value ? [] : rows.value.map((row) => row.id)
+}
+function askDelete(ids: string[]) {
+  if (!props.owner || !ids.length || busy.value) return
+  pendingIds.value = [...ids]
+  deleteProblem.value = ''
+  deleteDialog.value?.showModal()
+}
+function clearDeletedThread(ids: string[]) {
+  if (selected.value && ids.includes(selected.value.id)) {
+    ++threadVersion
+    selected.value = null
+    messages.value = []
+    replyText.value = ''
+    bookmark()
+  }
+}
+async function deleteConversations() {
+  if (!props.owner || busy.value || !pendingIds.value.length) return
+  const ids = pendingIds.value
+  busy.value = true
+  deleteProblem.value = ''
+  try {
+    const result = await apiRequest<{ deleted_count: number }>('/inbox/conversations/bulk-delete', {
+      method: 'POST', body: JSON.stringify({ platform: props.platform, conversation_ids: ids }),
+    })
+    if (!active) return
+    clearDeletedThread(ids)
+    checkedIds.value = checkedIds.value.filter((id) => !ids.includes(id))
+    deleteDialog.value?.close()
+    emit('notify', '已删除 ' + result.deleted_count + ' 个会话')
+    await list()
+  } catch (e) {
+    if (!active) return
+    if (e instanceof ApiError && e.code === 'conversation_not_found') {
+      clearDeletedThread(ids)
+      deleteDialog.value?.close()
+      await list()
+      if (!problem.value) problem.value = e.message + '，请重新核对后删除。'
+    } else {
+      deleteProblem.value = (e as Error).message
+    }
+  } finally {
+    busy.value = false
   }
 }
 async function save() {
@@ -273,6 +336,8 @@ async function save() {
   }
 }
 onMounted(async () => {
+  const initialHash = location.hash
+  const route = inboxLocation(initialHash)
   try {
     // Archive configuration is optional. A failure there must not hide local conversations.
     const archive = apiRequest<Option[]>('/inbox/astrbot/instances').then(
@@ -281,17 +346,26 @@ onMounted(async () => {
     )
     const [s, accounts] = await Promise.all([
       apiRequest<typeof policy.value>('/inbox/settings'),
-      apiRequest<Option[]>('/inbox/sources'),
+      apiRequest<Option[]>('/inbox/sources?platform=' + props.platform),
     ])
+    if (!active) return
     policy.value = s
     sources.value = accounts
-    const prior = location.hash.split('/')[1]
     await list()
-    if (prior && /^[\da-f-]{36}$/i.test(prior)) {
-      const result = await apiRequest<Result<Row>>('/inbox/conversations?conversation_id=' + prior)
-      if (result.items[0]) await open(result.items[0])
+    if (!active || location.hash !== initialHash) return
+    if (route?.conversationId) {
+      const query = new URLSearchParams({ conversation_id: route.conversationId })
+      if (route.platform) query.set('platform', route.platform)
+      const result = await apiRequest<Result<Row>>('/inbox/conversations?' + query)
+      if (!active || location.hash !== initialHash) return
+      const row = result.items[0]
+      if (!route.platform && row && row.platform !== props.platform) {
+        emit('openInPlatform', row.platform, row.id)
+        return
+      }
+      if (row?.platform === props.platform) await open(row)
       else bookmark()
-    }
+    } else bookmark()
     const archiveError = await archive
     if (archiveError && !problem.value) problem.value = archiveError
   } catch (e) {
@@ -338,8 +412,8 @@ onMounted(async () => {
             placeholder="搜索会话、发言人或消息"
             aria-label="关键词"
         /></label>
-        <select v-model="filters.source_id" aria-label="渠道账号">
-          <option value="">全部渠道账号</option>
+        <select v-model="filters.source_id" :aria-label="platform === 'web' ? '网页站点' : '微信账号'">
+          <option value="">{{ platform === 'web' ? '全部网页站点' : '全部微信账号' }}</option>
           <option v-for="s in sources" :key="s.id" :value="s.id">{{ s.name }}</option>
         </select>
         <select v-model="filters.kind" aria-label="会话类型">
@@ -367,7 +441,7 @@ onMounted(async () => {
           </header>
           <div class="queue-tabs">
             <button
-              v-for="[key, title] in tabs"
+              v-for="[key, title] in visibleTabs"
               :key="key"
               :class="{ chosen: tab === key }"
               @click="chooseTab(key)"
@@ -375,26 +449,31 @@ onMounted(async () => {
               {{ title }}
             </button>
           </div>
+          <div v-if="owner && rows.length" class="bulk-tools">
+            <label><input type="checkbox" :checked="allChecked"
+              :indeterminate="checkedIds.length > 0 && !allChecked" :disabled="loading || busy"
+              @change="togglePage" />全选本页</label>
+            <span v-if="checkedIds.length">已选 {{ checkedIds.length }} 个</span>
+            <button class="erase" :disabled="!checkedIds.length || loading || busy"
+              @click="askDelete(checkedIds)">批量删除</button>
+          </div>
           <div class="queue-body">
-            <button
-              v-for="r in rows"
-              :key="r.id"
-              class="conversation-row"
-              :class="{ active: selected?.id === r.id }"
-              @click="open(r)"
-            >
-              <span class="avatar" :class="r.platform"
-                ><component :is="r.kind === 'group' ? UsersRound : MessageCircle" :size="17"
-              /></span>
-              <span class="row-text"
-                ><span class="row-title"
-                  ><strong>{{ r.title }}</strong
-                  ><strong v-if="r.unread" class="count">{{ r.unread }}</strong></span
-                >
-                <span class="preview">{{ r.preview }}</span
-                ><small>{{ r.source_name }} · {{ states[r.state] }}</small></span
-              >
-            </button>
+            <div v-for="r in rows" :key="r.id" class="queue-entry" :class="{ active: selected?.id === r.id }">
+              <input v-if="owner" type="checkbox" v-model="checkedIds" :value="r.id"
+                :aria-label="'选择会话 ' + r.title" :disabled="loading || busy" />
+              <button class="conversation-row" @click="open(r)">
+                <span class="avatar" :class="r.platform">
+                  <component :is="r.kind === 'group' ? UsersRound : MessageCircle" :size="17" />
+                </span>
+                <span class="row-text">
+                  <span class="row-title">
+                    <strong>{{ r.title }}</strong><strong v-if="r.unread" class="count">{{ r.unread }}</strong>
+                  </span>
+                  <span class="preview">{{ r.preview }}</span>
+                  <small>{{ r.source_name }} · {{ states[r.state] }}</small>
+                </span>
+              </button>
+            </div>
             <p v-if="!rows.length" class="placeholder">
               {{
                 loading
@@ -408,14 +487,14 @@ onMounted(async () => {
           <footer>
             <button
               aria-label="上一页会话"
-              :disabled="page <= 1"
+              :disabled="loading || page <= 1"
               @click="changePage(-1)"
             >
               <ChevronLeft :size="15" /></button
             >{{ page }} / {{ Math.max(1, Math.ceil(total / size))
             }}<button
               aria-label="下一页会话"
-              :disabled="page * size >= total"
+              :disabled="loading || page * size >= total"
               @click="changePage(1)"
             >
               <ChevronRight :size="15" />
@@ -485,43 +564,34 @@ onMounted(async () => {
               <textarea v-model="replyText" aria-label="人工回复" maxlength="4000" rows="2" placeholder="回复这位访客…" required></textarea>
               <button class="btn primary small" :disabled="busy || !replyText.trim()">发送回复</button>
             </form>
-            <div class="actions" v-if="!confirmDelete">
-              <button
-                v-if="selected.state === 'open'"
-                class="btn secondary small"
-                :disabled="busy"
-                @click="action('handoff')"
-              >
-                转人工
-              </button>
-              <button
-                v-if="['open', 'waiting'].includes(selected.state)"
-                class="btn primary small"
-                :disabled="busy"
-                @click="action('claim')"
-              >
-                接手会话
-              </button>
-              <button
-                v-if="canClose"
-                class="btn secondary small"
-                :disabled="busy"
-                @click="action('close')"
-              >
-                结束接待
-              </button>
-              <button v-if="owner" class="erase" @click="confirmDelete = true">删除会话</button>
-            </div>
-            <div v-else class="actions confirm">
-              <b>永久删除这段会话和消息？</b
-              ><button class="erase" :disabled="busy" @click="action('delete')">确认删除</button
-              ><button class="btn secondary small" @click="confirmDelete = false">取消</button>
+            <div v-if="selected.platform === 'web' || owner" class="actions">
+              <template v-if="selected.platform === 'web'">
+                <button v-if="selected.state === 'open'" class="btn secondary small"
+                  :disabled="busy" @click="action('handoff')">转人工</button>
+                <button v-if="['open', 'waiting'].includes(selected.state)" class="btn primary small"
+                  :disabled="busy" @click="action('claim')">接手会话</button>
+                <button v-if="canClose" class="btn secondary small"
+                  :disabled="busy" @click="action('close')">结束接待</button>
+              </template>
+              <button v-if="owner" class="erase" :disabled="busy" @click="askDelete([selected.id])">删除会话</button>
             </div>
           </template>
           <div v-else class="unselected"><Inbox :size="32" /><b>选择会话查看逐轮问答</b></div>
         </section>
       </div>
     </template>
+    <dialog ref="deleteDialog" class="inbox-delete-dialog" aria-labelledby="inbox-delete-title"
+      aria-describedby="inbox-delete-description" @cancel="busy && $event.preventDefault()">
+      <h2 id="inbox-delete-title">删除{{ inboxNames[platform] }}中的 {{ pendingIds.length }} 个会话？</h2>
+      <p id="inbox-delete-description">所选会话及其中的全部消息将被永久删除。</p>
+      <p v-if="deleteProblem" role="alert" class="error-text">{{ deleteProblem }}</p>
+      <div class="dialog-actions">
+        <button type="button" class="btn secondary small" autofocus :disabled="busy" @click="deleteDialog?.close()">取消</button>
+        <button type="button" class="btn small delete-submit" :disabled="busy" @click="deleteConversations">
+          {{ busy ? '正在删除…' : '确认删除' }}
+        </button>
+      </div>
+    </dialog>
   </section>
 </template>
 <style scoped>
@@ -673,20 +743,45 @@ onMounted(async () => {
 .queue-body {
   flex: 1;
 }
+.bulk-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 12px;
+  border-bottom: 1px solid #e8edf4;
+  color: #5e7089;
+  font-size: 12px;
+}
+.bulk-tools label, .queue-entry {
+  display: flex;
+  align-items: center;
+}
+.bulk-tools input, .queue-entry input {
+  margin: 0 6px 0 0;
+  accent-color: #3477ee;
+}
+.queue-entry {
+  border-bottom: 1px solid #edf1f6;
+  border-left: 3px solid transparent;
+}
+.queue-entry > input {
+  margin: 0 0 0 9px;
+  flex: none;
+}
 .conversation-row {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: flex-start;
   gap: 9px;
   padding: 14px 15px;
   color: inherit;
   text-align: left;
-  background: white;
+  background: transparent;
   border: 0;
-  border-bottom: 1px solid #edf1f6;
-  border-left: 3px solid transparent;
 }
-.conversation-row.active {
+.queue-entry.active {
   background: #f0f5ff;
   border-left-color: #407be3;
 }
@@ -865,9 +960,18 @@ onMounted(async () => {
   margin-left: auto;
   color: #ab4343;
 }
-.confirm b {
-  font-size: 13px;
+.inbox-delete-dialog {
+  width: min(390px, calc(100% - 32px));
+  border: 1px solid #dce3ed;
+  border-radius: 12px;
+  padding: 22px;
+  color: #263750;
 }
+.inbox-delete-dialog::backdrop { background: #17243b57; }
+.inbox-delete-dialog h2 { font-size: 17px; margin: 0 0 10px; }
+.inbox-delete-dialog p { font-size: 13px; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+.delete-submit { background: #ae3939; color: white; }
 .placeholder,
 .unselected {
   padding: 25px;
