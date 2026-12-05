@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { resourceNames } from './lib/billing'
-import { computed, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, onMounted, ref, shallowRef, watch, type Component } from 'vue'
 import PersonaRerank from './components/PersonaRerank.vue'
 import PersonaKnowledgeSearch from './components/PersonaKnowledgeSearch.vue'
 import KnowledgeLexicalIndex from './components/KnowledgeLexicalIndex.vue'
@@ -21,7 +21,7 @@ import PlatformAccessView from './components/PlatformAccessView.vue'
 import {
   Activity, AlertCircle, ArrowRight, Bell, Bot, Check, CheckCircle2,
   ChevronDown, ChevronRight, CircleHelp, Copy, Cpu, Database, Download, FileText,
-  Filter, Gauge, KeyRound, LayoutDashboard, LifeBuoy, LogOut, Menu, MessageSquare,
+  Filter, Gauge, KeyRound, LayoutDashboard, LifeBuoy, Link2, LogOut, Menu, MessageSquare,
   MoreHorizontal, Pencil, Plus, Search, Server, Settings2, ShieldCheck, Sparkles,
   Trash2, Upload, Users, Wallet, X, Zap,
 } from 'lucide-vue-next'
@@ -57,12 +57,20 @@ import {
 type Page = 'overview' | 'personas' | 'bots' | 'providers' | 'knowledge' | 'knowledgeDetail' | 'chatImports' | 'channels' | 'inbox' | 'webSites' | 'api' | 'billing' | 'usage' | 'settings' | 'planAdmin' | 'platformUsers' | 'platformOrders' | 'platformAdmin' | 'platformAccess'
 type PersonaView = Persona & { color: string }
 type KnowledgeBaseView = KnowledgeBase & { color: string; docs: KnowledgeDocument[] }
+type NavItem = { key: Page; icon: Component; label?: string; children?: Readonly<Record<InboxPlatform, string>> }
 
 const botInstancesVisible = import.meta.env.VITE_BOT_INSTANCES_UI === 'true'
+const bindingChannels = {
+  wechat: { page: 'channels', hash: '#channels/wechat' },
+  web: { page: 'webSites', hash: '#channels/web' },
+} as const
+const bindingRoutes = Object.values(bindingChannels)
+const initialBinding = bindingRoutes.find(route => route.hash === location.hash)
+let lastBinding = initialBinding ?? bindingChannels.wechat
 const initialInbox = inboxLocation(location.hash)
-const page = ref<Page>(initialInbox ? 'inbox' : 'overview')
+const page = ref<Page>(initialInbox ? 'inbox' : initialBinding?.page ?? 'overview')
 const inboxPlatform = ref<InboxPlatform>(initialInbox?.platform ?? 'wechat')
-const inboxExpanded = ref(!!initialInbox)
+const submenuExpanded = ref(true)
 const mobileOpen = ref(false)
 const query = ref('')
 const membershipNotice = '当前工作空间没有有效套餐，请开通套餐或联系客服。'
@@ -119,7 +127,7 @@ const descriptions: Record<Page, string> = {
   platformAdmin: '管理平台统一对话模型、Embedding 模型、供应商凭据引用和模型价格。',
   platformAccess: '管理平台角色授权、权限有效期和平台操作审计。',
 }
-const nav = [
+const nav: { label: string; items: NavItem[] }[] = [
   {
     label: '工作空间',
     items: [
@@ -127,9 +135,8 @@ const nav = [
       { key: 'personas' as Page, icon: Bot },
       ...(botInstancesVisible ? [{ key: 'bots' as Page, icon: Cpu }] : []),
       { key: 'knowledge' as Page, icon: Database },
-      { key: 'channels' as Page, icon: MessageSquare },
-      { key: 'webSites' as Page, icon: LifeBuoy },
-      { key: 'inbox' as Page, icon: Users },
+      { key: 'channels', label: '绑定渠道', icon: Link2, children: { wechat: titles.channels, web: titles.webSites } },
+      { key: 'inbox', icon: Users, children: inboxNames },
       { key: 'chatImports' as Page, icon: MessageSquare },
     ],
   },
@@ -156,7 +163,10 @@ const nav = [
     ],
   },
 ]
-const activeNav = computed(() => page.value === 'knowledgeDetail' ? 'knowledge' : page.value)
+const activeNav = computed(() => {
+  if (page.value === 'webSites') return 'channels'
+  return page.value === 'knowledgeDetail' ? 'knowledge' : page.value
+})
 const pageTitle = computed(() => page.value === 'inbox' ? inboxNames[inboxPlatform.value] : titles[page.value])
 const platformBillingRead = ref(false)
 const platformBillingManage = ref(false)
@@ -572,16 +582,21 @@ async function logout() {
   providers.value = []
   kbs.value = []
   apiKeys.value = []
-  page.value = 'overview'
+  lastBinding = bindingChannels.wechat
+  go('overview')
   notify('已退出登录')
 }
 function go(next: Page) {
-  if (next === 'inbox' && !inboxLocation(location.hash)) {
-    history.replaceState(null, '', inboxHash(inboxPlatform.value))
-  } else if (next !== 'inbox' && inboxLocation(location.hash)) {
+  const binding = bindingRoutes.find(route => route.page === next)
+  if (binding) {
+    lastBinding = binding
+    history.replaceState(null, '', binding.hash)
+  } else if (next === 'inbox') {
+    if (!inboxLocation(location.hash)) history.replaceState(null, '', inboxHash(inboxPlatform.value))
+  } else if (inboxLocation(location.hash) || bindingRoutes.some(route => route.hash === location.hash)) {
     history.replaceState(null, '', location.pathname + location.search)
   }
-  inboxExpanded.value = next === 'inbox'
+  submenuExpanded.value = true
   page.value = next
   mobileOpen.value = false
   query.value = ''
@@ -590,14 +605,15 @@ function go(next: Page) {
   if (next === 'planAdmin' && platformBillingManage.value) void loadPlanCatalog()
 }
 
-function toggleInboxMenu() {
-  if (page.value === 'inbox') {
-    inboxExpanded.value = !inboxExpanded.value
-  } else {
-    const drawerOpen = mobileOpen.value
-    go('inbox')
-    mobileOpen.value = drawerOpen
+function selectNav(item: NavItem) {
+  if (!item.children) return go(item.key)
+  if (activeNav.value === item.key) {
+    submenuExpanded.value = !submenuExpanded.value
+    return
   }
+  const drawerOpen = mobileOpen.value
+  go(item.key === 'channels' ? lastBinding.page : item.key)
+  mobileOpen.value = drawerOpen
 }
 
 function openInbox(platform: InboxPlatform, id = '') {
@@ -1170,16 +1186,19 @@ async function revokeKey(key: ApiKey) {
     <div v-for="g in visibleNav" :key="g.label" class="nav-group">
       <small>{{ g.label }}</small>
       <template v-for="n in g.items" :key="n.key">
-        <button :aria-label="titles[n.key]" :class="{active:activeNav===n.key}"
-          :aria-expanded="n.key === 'inbox' ? inboxExpanded : undefined"
-          @click="n.key === 'inbox' ? toggleInboxMenu() : go(n.key)">
-          <component :is="n.icon" :size="18"/>{{ titles[n.key] }}
+        <button :id="n.children ? 'nav-' + n.key : undefined" :class="{active:activeNav===n.key}"
+          :aria-label="n.label ?? titles[n.key]"
+          :aria-expanded="n.children ? activeNav === n.key && submenuExpanded : undefined"
+          @click="selectNav(n)">
+          <component :is="n.icon" :size="18"/>{{ n.label ?? titles[n.key] }}
           <em v-if="n.key === 'personas'">{{ personas.length }}</em>
-          <component v-if="n.key === 'inbox'" :is="inboxExpanded ? ChevronDown : ChevronRight" class="inbox-chevron" :size="14"/>
+          <ChevronRight v-if="n.children" class="nav-chevron" :size="14"/>
         </button>
-        <div v-if="n.key === 'inbox' && inboxExpanded" role="group" aria-label="对话记录渠道" class="inbox-submenu">
-          <button v-for="(label, platform) in inboxNames" :key="platform"
-            :aria-current="inboxPlatform === platform ? 'page' : undefined" @click="openInbox(platform)">{{ label }}</button>
+        <div v-if="n.children && activeNav === n.key && submenuExpanded" role="group"
+          :aria-labelledby="'nav-' + n.key" class="nav-submenu">
+          <button v-for="(label, platform) in n.children" :key="platform"
+            :aria-current="(n.key === 'inbox' ? inboxPlatform === platform : page === bindingChannels[platform].page) ? 'page' : undefined"
+            @click="n.key === 'inbox' ? openInbox(platform) : go(bindingChannels[platform].page)">{{ label }}</button>
         </div>
       </template>
     </div>
@@ -1547,15 +1566,16 @@ async function revokeKey(key: ApiKey) {
   flex-shrink: 0;
   color: #f6d38d;
 }
-.inbox-chevron { margin-left: auto; }
-.inbox-submenu {
+.nav-chevron { margin-left: auto; }
+[aria-expanded='true'] > .nav-chevron { transform: rotate(90deg); }
+.nav-submenu {
   display: grid;
   gap: 2px;
   margin: 0 0 6px 20px;
   padding-left: 9px;
   border-left: 1px solid #dce4f0;
 }
-.inbox-submenu button {
+.nav-submenu button {
   border: 0;
   border-radius: 6px;
   background: transparent;
@@ -1564,7 +1584,7 @@ async function revokeKey(key: ApiKey) {
   text-align: left;
   font-size: 12px;
 }
-.inbox-submenu button:hover, .inbox-submenu [aria-current='page'] {
+.nav-submenu button:hover, .nav-submenu [aria-current='page'] {
   color: #255ab2;
   background: #edf4ff;
 }
