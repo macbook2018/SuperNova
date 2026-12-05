@@ -1,11 +1,15 @@
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.billing.money import currency_minor_unit_exponent
+
 ResourceCode = Literal[
+    "ai_points",
+    "persona_slots",
     "api_requests",
     "platform_model_requests",
     "platform_input_tokens",
@@ -19,7 +23,7 @@ class BillingPlanEntitlementCreate(BaseModel):
     included_units: int = Field(ge=0)
     hard_limit_units: int | None = Field(default=None, ge=0)
     overage_rate_minor_per_unit: Decimal = Field(ge=0, max_digits=24, decimal_places=10)
-    overage_behavior: Literal["block"] = "block"
+    overage_behavior: Literal["block", "prepaid"] = "block"
 
     @field_validator("unit")
     @classmethod
@@ -42,6 +46,9 @@ class BillingPlanCreate(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     billing_interval: Literal["month", "year"]
     currency: str = Field(min_length=3, max_length=3, pattern=r"^[A-Z]{3}$")
+    effective_from: datetime | None = None
+    effective_until: datetime | None = None
+    currency_exponent: int | None = Field(default=None, ge=0, le=4)
     subscription_price_minor: int = Field(ge=0)
     status: Literal["draft", "active"] = "draft"
     entitlements: list[BillingPlanEntitlementCreate] = Field(min_length=1)
@@ -56,9 +63,25 @@ class BillingPlanCreate(BaseModel):
 
     @model_validator(mode="after")
     def unique_resources(self):
+        if self.effective_from is not None and self.effective_from.tzinfo is None:
+            raise ValueError("套餐生效时间必须包含时区")
+        if self.effective_until is not None and (
+            self.effective_until.tzinfo is None
+            or self.effective_until <= (self.effective_from or datetime.now(UTC))
+        ):
+            raise ValueError("套餐结束销售时间必须含时区且晚于生效时间")
+        if self.currency_exponent not in (None, currency_minor_unit_exponent(self.currency)):
+            raise ValueError("套餐精度与该币种的钱包最小单位不一致")
         codes = [item.resource_code for item in self.entitlements]
         if len(codes) != len(set(codes)):
             raise ValueError("同一套餐内资源权益不能重复")
+        if {"ai_points", "persona_slots"}.intersection(codes):
+            if set(codes) != {"ai_points", "persona_slots"} or self.currency != "CNY":
+                raise ValueError("AI 套餐须使用人民币并同时配置助手数和每月点数")
+            points = next(item for item in self.entitlements if item.resource_code == "ai_points")
+            if (points.overage_behavior != "prepaid" or points.hard_limit_units is not None
+                    or points.overage_rate_minor_per_unit != Decimal("0.0008")):
+                raise ValueError("AI 超额使用预付余额，每百万点 8 元")
         return self
 
 
@@ -81,6 +104,9 @@ class BillingPlanRead(BaseModel):
     name: str
     billing_interval: str
     currency: str
+    effective_from: datetime | None = None
+    effective_until: datetime | None = None
+    currency_exponent: int
     subscription_price_minor: int
     status: str
     entitlements: list[BillingPlanEntitlementRead]

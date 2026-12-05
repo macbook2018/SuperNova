@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
-    "preview": "vite preview --host 0.0.0.0"
+    "preview": "vite preview --host 0.0.0.0",
+    "test:runtime": "node --test --test-concurrency=1 tests/*.test.mjs"
   },
   "dependencies": {
     "lucide-vue-next": "0.468.0",
@@ -14,6 +15,7 @@
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "5.2.1",
+    "playwright-core": "1.56.1",
     "typescript": "5.7.2",
     "vite": "6.0.7",
     "vue-tsc": "2.2.0"

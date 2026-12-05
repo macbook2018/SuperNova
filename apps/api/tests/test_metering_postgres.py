@@ -37,12 +37,13 @@ def postgres_session_factory():
 
     engine = create_engine(
         database_url,
-        connect_args={"options": f"-c search_path={schema}"},
+        connect_args={"options": f"-c search_path={schema},public"},
         pool_size=8,
         max_overflow=0,
         pool_pre_ping=True,
     )
-    Base.metadata.create_all(engine)
+    # This schema is fresh. A same-named table in public must not satisfy the check.
+    Base.metadata.create_all(engine, checkfirst=False)
     factory = sessionmaker(
         bind=engine,
         autoflush=False,
@@ -58,8 +59,9 @@ def postgres_session_factory():
         admin_engine.dispose()
 
 
+@pytest.mark.parametrize("resource", ["api_requests", "trial_tokens"])
 def test_postgres_row_lock_prevents_concurrent_quota_overbooking(
-    postgres_session_factory,
+    postgres_session_factory, resource,
 ) -> None:
     tenant_id = uuid4()
     plan_id = uuid4()
@@ -98,7 +100,7 @@ def test_postgres_row_lock_prevents_concurrent_quota_overbooking(
             BillingPlanEntitlement(
                 id=uuid4(),
                 plan_id=plan_id,
-                resource_code="api_requests",
+                resource_code=resource,
                 unit="requests",
                 included_units=1,
                 hard_limit_units=1,
@@ -131,7 +133,7 @@ def test_postgres_row_lock_prevents_concurrent_quota_overbooking(
                     request_hash=(key.encode().hex() + "0" * 64)[:64],
                     model_source="byok",
                     input_token_reservation=0,
-                    output_token_reservation=0,
+                    output_token_reservation=1,
                     price_version_id=None,
                 )
                 return "reserved"

@@ -4,10 +4,14 @@ on:
   push:
     branches: [main, "feat/**", "fix/**"]
   pull_request:
-    branches: [main]
+    branches: [main, "feat/phase-6-knowledge-base-rag"]
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  VITE_BOT_INSTANCES_UI: "false"
 
 jobs:
   console:
@@ -24,6 +28,8 @@ jobs:
         run: npm install --prefix apps/console --no-audit --no-fund
       - name: Typecheck and build console
         run: npm run build --prefix apps/console
+      - name: Verify tenant runtime controls in Chrome
+        run: CHROME_BIN="$(command -v google-chrome)" npm run test:runtime --prefix apps/console
 
   api:
     name: API lint, tests and migrations
@@ -86,8 +92,62 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install public contract verifier
+        run: |
+          python3 -m venv "$RUNNER_TEMP/public-contract"
+          "$RUNNER_TEMP/public-contract/bin/pip" install openapi-spec-validator==0.7.2
+          echo "$RUNNER_TEMP/public-contract/bin" >> "$GITHUB_PATH"
+
       - name: Validate Compose
         run: docker compose -f deploy/docker/compose.yaml config --quiet
+
+      - name: Validate staging Compose and deployment scripts
+        env:
+          POSTGRES_PASSWORD: ci-postgres-password
+          REDIS_PASSWORD: ci-redis-password
+          SUPERNOVA_JWT_SECRET: ci-supernova-jwt-secret-at-least-32-characters
+          SUPERNOVA_RUNTIME_JWT_SECRET: ci-runtime-jwt-secret-at-least-32-characters
+          SUPERNOVA_ENCRYPTION_KEY: MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=
+          SUPERNOVA_PLATFORM_ADMIN_EMAILS: ci@example.com
+          SUPERNOVA_CORS_ORIGINS: https://bot.siyubot.com
+          SUPERNOVA_S3_ACCESS_KEY: ci-supernova
+          SUPERNOVA_S3_SECRET_KEY: ci-supernova-secret-key-123456
+        run: |
+          bash -n deploy/scripts/bootstrap-staging.sh
+          bash -n deploy/scripts/deploy-staging.sh
+          bash -n deploy/scripts/rollback-staging.sh
+          python3 -m unittest discover -s deploy/tests -v
+          docker compose --project-name supernova-staging -f deploy/docker/compose.staging.yaml config --quiet
+
+      - name: Test bootstrap with punctuation in MinIO secret
+        run: |
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          cp deploy/scripts/bootstrap-staging.sh "$tmpdir/bootstrap-staging.sh"
+          python3 - "$tmpdir/bootstrap-staging.sh" <<'PY'
+          import subprocess
+          import sys
+
+          values = [
+              "",
+              "ci@example.com",
+              "",
+              "ci_access_key",
+              "Abc123!@#_-45",  # 13 characters: existing MinIO password length
+              "",
+          ]
+          subprocess.run(
+              ["bash", sys.argv[1]],
+              input="\n".join(values),
+              text=True,
+              stdout=subprocess.DEVNULL,
+              check=True,
+          )
+          PY
+          test "$(stat -c '%a' "$tmpdir/.env")" = "600"
+          docker compose --project-name supernova-staging \
+            --env-file "$tmpdir/.env" \
+            -f deploy/docker/compose.staging.yaml config --quiet
 
       - name: Start stack
         run: docker compose -f deploy/docker/compose.yaml up --build -d
@@ -106,10 +166,31 @@ jobs:
           curl -fsS http://127.0.0.1:8001/health/live
           curl -fsS http://127.0.0.1:8001/health/ready
 
+      - name: Verify dedicated Runtime Manager health
+        run: |
+          for attempt in $(seq 1 30); do
+            container_id="$(docker compose -f deploy/docker/compose.yaml ps -q runtime-manager)"
+            if [ -n "$container_id" ] && [ "$(docker inspect --format "{{.State.Health.Status}}" "$container_id" 2>/dev/null || true)" = "healthy" ]; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose -f deploy/docker/compose.yaml logs runtime-manager
+          exit 1
+
       - name: Verify non-root API and S3 storage readiness
         run: |
           test "$(docker compose -f deploy/docker/compose.yaml exec -T api id -u)" != "0"
           docker compose -f deploy/docker/compose.yaml exec -T minio silo healthcheck ready
+
+      - name: Verify knowledge version publishing and rollback through HTTP
+        run: |
+          compose=(docker compose -f deploy/docker/compose.yaml)
+          for service in api worker; do
+            "${compose[@]}" cp apps/api/tests/compose_index_versions.py "$service:/tmp/index_smoke.py"
+            "${compose[@]}" exec -d -T "$service" python /tmp/index_smoke.py --serve
+          done
+          "${compose[@]}" exec -T api python /tmp/index_smoke.py --parser-version structured_v1
 
       - name: Verify Chinese console
         run: |
@@ -123,3 +204,279 @@ jobs:
       - name: Stop stack
         if: always()
         run: docker compose -f deploy/docker/compose.yaml down -v
+
+  astrbot-smoke:
+    if: github.ref != 'refs/heads/feat/phase-6-knowledge-base-rag' || vars.STAGING_DEPLOY_ENABLED != 'true'
+    uses: ./.github/workflows/astrbot-runtime.yml
+
+  astrbot-release:
+    if: github.ref == 'refs/heads/feat/phase-6-knowledge-base-rag' && vars.STAGING_DEPLOY_ENABLED == 'true'
+    needs: [console, api, compose-smoke]
+    uses: ./.github/workflows/astrbot-runtime.yml
+    with:
+      publish: true
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  staging-images:
+    name: Publish staging images
+    if: github.ref == 'refs/heads/feat/phase-6-knowledge-base-rag' && vars.STAGING_DEPLOY_ENABLED == 'true'
+    needs: [console, api, compose-smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      api_origin: ${{ steps.origin.outputs.api_origin }}
+      api_digest: ${{ steps.api.outputs.digest }}
+      console_digest: ${{ steps.console.outputs.digest }}
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read the Console API origin for this revision
+        id: origin
+        run: |
+          origin="$(sed -n 's/^ARG VITE_API_BASE_URL=//p' apps/console/Dockerfile)"
+          [[ "$origin" =~ ^https://[a-z0-9.-]+$ ]]
+          echo "api_origin=$origin" >> "$GITHUB_OUTPUT"
+
+      - name: Validate image publisher
+        run: |
+          test "$DOCKERHUB_USERNAME" = "macbook201808"
+          test -n "$DOCKERHUB_TOKEN"
+
+      - name: Log in to Docker Hub for image publishing
+        uses: docker/login-action@v3
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push API image
+        id: api
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/api/Dockerfile
+          push: true
+          tags: macbook201808/supernova:api-${{ github.sha }}
+          cache-from: type=gha,scope=supernova-api
+          cache-to: type=gha,mode=max,scope=supernova-api
+
+      - name: Build and push Console image
+        id: console
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/console/Dockerfile
+          build-args: VITE_BOT_INSTANCES_UI=${{ env.VITE_BOT_INSTANCES_UI }}
+          push: true
+          tags: macbook201808/supernova:console-${{ github.sha }}
+          cache-from: type=gha,scope=supernova-console
+          cache-to: type=gha,mode=max,scope=supernova-console
+
+  staging-deploy:
+    name: Transfer and deploy staging images
+    environment: aliyun-staging
+    needs: [staging-images, astrbot-release]
+    # A previous host may still be configured while the new release is being staged.
+    if: vars.STAGING_API_BASE_URL == needs.staging-images.outputs.api_origin
+    concurrency:
+      group: supernova-staging-deploy
+      cancel-in-progress: false
+    timeout-minutes: 90
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      STAGING_DEPLOY_PATH: ${{ vars.STAGING_DEPLOY_PATH || '/opt/supernova-staging' }}
+      STAGING_API_BASE_URL: ${{ needs.staging-images.outputs.api_origin }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare browser driver before loading deployment credentials
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install browser driver
+        run: |
+          npm install --prefix apps/console --ignore-scripts --no-audit --no-fund
+          command -v google-chrome
+
+      - name: Install public contract verifier
+        run: |
+          python3 -m venv "$RUNNER_TEMP/public-contract"
+          "$RUNNER_TEMP/public-contract/bin/pip" install openapi-spec-validator==0.7.2
+          echo "$RUNNER_TEMP/public-contract/bin" >> "$GITHUB_PATH"
+
+      - name: Verify deployment target before opening SSH
+        id: target_check
+        env:
+          STAGING_HOST: ${{ secrets.ALIYUN_STAGING_HOST }}
+        run: |
+          test -n "$STAGING_HOST"
+          python3 - <<'PY'
+          import os
+          import socket
+          from urllib.parse import urlsplit
+
+          def addresses(host):
+              return {entry[4][0] for entry in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)}
+
+          destination = addresses(os.environ["STAGING_HOST"])
+          approved = addresses(urlsplit(os.environ["STAGING_API_BASE_URL"]).hostname)
+          if not destination or not destination <= approved:
+              raise SystemExit("SSH target does not match the staging API DNS records.")
+          PY
+
+      - name: Configure SSH
+        id: ssh_setup
+        env:
+          STAGING_HOST: ${{ secrets.ALIYUN_STAGING_HOST }}
+          STAGING_USER: ${{ secrets.ALIYUN_STAGING_USER }}
+          STAGING_SSH_PORT: ${{ secrets.ALIYUN_STAGING_SSH_PORT || '22' }}
+          STAGING_SSH_PRIVATE_KEY: ${{ secrets.ALIYUN_STAGING_SSH_PRIVATE_KEY }}
+          STAGING_SSH_KNOWN_HOSTS: ${{ secrets.ALIYUN_STAGING_SSH_KNOWN_HOSTS }}
+        run: |
+          test -n "$STAGING_USER" && test -n "$STAGING_SSH_PRIVATE_KEY" && test -n "$STAGING_SSH_KNOWN_HOSTS"
+          printf 'STAGING_HOST=%s\nSTAGING_USER=%s\nSTAGING_SSH_PORT=%s\n' "$STAGING_HOST" "$STAGING_USER" "$STAGING_SSH_PORT" >> "$GITHUB_ENV"
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$STAGING_SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$STAGING_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+          host_entry="$STAGING_HOST"
+          if [ "$STAGING_SSH_PORT" != "22" ]; then
+            host_entry="[$STAGING_HOST]:$STAGING_SSH_PORT"
+          fi
+          ssh-keygen -F "$host_entry" -f ~/.ssh/known_hosts >/dev/null
+          printf '%s\n' 'Host *' '  BatchMode yes' '  StrictHostKeyChecking yes' '  IdentitiesOnly yes' > ~/.ssh/config
+          chmod 600 ~/.ssh/config
+
+      - name: Check server bootstrap state
+        id: bootstrap
+        run: |
+          if ssh -p "$STAGING_SSH_PORT" "$STAGING_USER@$STAGING_HOST" \
+            "test -s '$STAGING_DEPLOY_PATH/.env'"; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify commit is still the latest Staging branch revision
+        id: latest
+        run: |
+          latest_sha="$(git ls-remote origin refs/heads/feat/phase-6-knowledge-base-rag | awk '{print $1}')"
+          if [ -z "$latest_sha" ]; then
+            echo "Unable to resolve the latest Staging branch revision."
+            exit 1
+          fi
+          if [ "$latest_sha" != "$GITHUB_SHA" ]; then
+            echo "Skipping stale deployment $GITHUB_SHA; branch now points to $latest_sha."
+            echo "is_current=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_current=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload staging deployment files
+        id: transfer_files
+        if: steps.latest.outputs.is_current == 'true'
+        env:
+          API_DIGEST: ${{ needs.staging-images.outputs.api_digest }}
+          CONSOLE_DIGEST: ${{ needs.staging-images.outputs.console_digest }}
+          ASTRBOT_DIGEST: ${{ needs.astrbot-release.outputs.digest }}
+        run: |
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          for digest in "$API_DIGEST" "$CONSOLE_DIGEST" "$ASTRBOT_DIGEST"; do
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid CI image digest"; exit 1; }
+          done
+          manifest="$RUNNER_TEMP/phase7-images-$GITHUB_SHA.txt"
+          printf 'SHA=%s\nAPI_DIGEST=%s\nCONSOLE_DIGEST=%s\nASTRBOT_DIGEST=%s\n' \
+            "$GITHUB_SHA" "$API_DIGEST" "$CONSOLE_DIGEST" "$ASTRBOT_DIGEST" > "$manifest"
+          ssh -p "$STAGING_SSH_PORT" "$STAGING_USER@$STAGING_HOST" \
+            "mkdir -p '$STAGING_DEPLOY_PATH'"
+          scp -P "$STAGING_SSH_PORT" \
+            "$manifest" \
+            deploy/docker/compose.staging.yaml \
+            deploy/scripts/accept-phase7.py \
+            deploy/scripts/bootstrap-staging.sh \
+            deploy/scripts/deploy-staging.sh \
+            deploy/scripts/rollback-staging.sh \
+            "$STAGING_USER@$STAGING_HOST:$STAGING_DEPLOY_PATH/"
+          ssh -p "$STAGING_SSH_PORT" "$STAGING_USER@$STAGING_HOST" \
+            "chmod 700 '$STAGING_DEPLOY_PATH/'*.sh"
+
+      - name: Deploy immutable images
+        id: host_deploy
+        if: steps.bootstrap.outputs.ready == 'true' && steps.latest.outputs.is_current == 'true'
+        run: |
+          ssh -p "$STAGING_SSH_PORT" "$STAGING_USER@$STAGING_HOST" \
+            "set -eu
+             cd '$STAGING_DEPLOY_PATH'
+             ./deploy-staging.sh '$GITHUB_SHA'"
+
+      - name: Verify deployed billing routes
+        id: public_verification
+        if: steps.host_deploy.outcome == 'success'
+        run: python3 deploy/scripts/verify-public-billing.py "$STAGING_API_BASE_URL"
+
+      - name: Summarize Staging release
+        if: always()
+        env:
+          HOST_RESULT: ${{ steps.host_deploy.outcome }}
+          PUBLIC_RESULT: ${{ steps.public_verification.outcome }}
+          PUBLIC_REASON: ${{ steps.public_verification.outputs.result }}
+          PUBLIC_ATTEMPTS: ${{ steps.public_verification.outputs.attempts }}
+          PRIOR_STATUS: ${{ job.status }}
+          FAILED_PREREQUISITE: ${{ steps.target_check.outcome == 'failure' && '部署目标核对' || steps.ssh_setup.outcome == 'failure' && 'SSH 配置' || steps.bootstrap.outcome == 'failure' && '主机初始化核对' || steps.latest.outcome == 'failure' && '最新提交核对' || steps.transfer_files.outcome == 'failure' && '文件传输' || '' }}
+          BOOTSTRAP_READY: ${{ steps.bootstrap.outputs.ready }}
+          LATEST_REVISION: ${{ steps.latest.outputs.is_current }}
+        run: |
+          host="${HOST_RESULT:-skipped}"
+          if [ "$host" = "skipped" ]; then
+            if [ -n "$FAILED_PREREQUISITE" ]; then host="未执行，上游失败于 $FAILED_PREREQUISITE"
+            elif [ "$PRIOR_STATUS" = "failure" ]; then host="未执行，部署准备失败"
+            elif [ "$LATEST_REVISION" = "false" ]; then host="跳过，分支已有新提交"
+            elif [ "$BOOTSTRAP_READY" = "false" ]; then host="跳过，主机待初始化"
+            fi
+          fi
+          public="${PUBLIC_RESULT:-skipped}"
+          if [ -n "$PUBLIC_REASON" ]; then public="$public · $PUBLIC_REASON · ${PUBLIC_ATTEMPTS} 次尝试"; fi
+          {
+            echo "### Staging 发布结果"
+            echo "| 项目 | 结果 |"
+            echo "| --- | --- |"
+            echo "| 部署 SHA | \`$GITHUB_SHA\` |"
+            echo "| 主机部署 | $host |"
+            echo "| 公网接口验证 | $public |"
+            echo "| 主机已初始化 / 提交为最新 | ${BOOTSTRAP_READY:-unknown} / ${LATEST_REVISION:-unknown} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run two-tenant acceptance through the deployed robot instance UI
+        if: env.VITE_BOT_INSTANCES_UI == 'true' && steps.bootstrap.outputs.ready == 'true' && steps.latest.outputs.is_current == 'true'
+        shell: bash
+        run: |
+          CHROME_BIN="$(command -v google-chrome)" node apps/console/scripts/accept-runtime-staging.mjs \
+            ssh -T -p "$STAGING_SSH_PORT" "$STAGING_USER@$STAGING_HOST" \
+              "set -eu
+               cd '$STAGING_DEPLOY_PATH'
+               python3 ./accept-phase7.py '$GITHUB_SHA' --browser" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Report first-time server bootstrap
+        if: steps.bootstrap.outputs.ready != 'true'
+        run: |
+          echo "Deployment files were uploaded, but the server .env is not initialized yet."
+          echo "SSH to the server, create the MinIO bucket-only account, then run:"
+          echo "cd '$STAGING_DEPLOY_PATH' && ./bootstrap-staging.sh"
+          {
+            echo "## Server bootstrap required"
+            echo "Initialize the server-only .env and MinIO bucket credentials, then run this workflow again to build and transfer the images."
+          } >> "$GITHUB_STEP_SUMMARY"
+

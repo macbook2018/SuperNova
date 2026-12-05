@@ -2,12 +2,13 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Header, HTTPException, Query, status
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import CurrentPrincipal, DatabaseSession
-from app.api.platform_admin import require_platform_admin
+from app.api.platform_admin import record_platform_audit, require_platform_permission
+from app.billing.commercial import current_subscription_statuses
 from app.billing.entitlements import (
     _subscription_read,
     build_entitlement_snapshot,
@@ -20,6 +21,7 @@ from app.billing.metering import (
     settle_unknown_reservation_with_usage,
 )
 from app.billing.money import currency_minor_unit_exponent
+from app.billing.pricing import plan_is_effective
 from app.models.billing import (
     BillingLedgerAccount,
     BillingLedgerPosting,
@@ -67,6 +69,9 @@ def _plan_read(db, plan: BillingPlan) -> BillingPlanRead:
         name=plan.name,
         billing_interval=plan.billing_interval,
         currency=plan.currency,
+        effective_from=plan.effective_from,
+        effective_until=plan.effective_until,
+        currency_exponent=plan.currency_exponent,
         subscription_price_minor=plan.subscription_price_minor,
         status=plan.status,
         entitlements=[BillingPlanEntitlementRead.model_validate(item) for item in entitlements],
@@ -79,12 +84,26 @@ def list_billing_plans(
     principal: CurrentPrincipal,
     db: DatabaseSession,
 ) -> list[BillingPlanRead]:
-    plans = db.scalars(
+    return _effective_plans(db, include_private=False)
+
+
+@router.get("/admin/billing/plans", response_model=list[BillingPlanRead])
+def list_grant_plans(principal: CurrentPrincipal, db: DatabaseSession):
+    require_platform_permission(principal, "platform.billing.manage")
+    return _effective_plans(db, include_private=True)
+
+
+def _effective_plans(db, *, include_private):
+    query = (
         select(BillingPlan)
         .where(BillingPlan.status == "active")
         .order_by(BillingPlan.subscription_price_minor.asc(), BillingPlan.code.asc())
-    ).all()
-    return [_plan_read(db, plan) for plan in plans]
+    )
+    if not include_private:
+        query = query.where(BillingPlan.admin_only.is_(False))
+    plans = db.scalars(query).all()
+    now = datetime.now(UTC)
+    return [_plan_read(db, plan) for plan in plans if plan_is_effective(plan, now)]
 
 
 @router.get("/billing/subscription", response_model=TenantSubscriptionRead | None)
@@ -115,8 +134,9 @@ def create_billing_plan(
     payload: BillingPlanCreate,
     principal: CurrentPrincipal,
     db: DatabaseSession,
+    request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ) -> BillingPlanRead:
-    require_platform_admin(principal)
+    require_platform_permission(principal, "platform.billing.manage")
     plan = BillingPlan(
         id=uuid4(),
         code=payload.code,
@@ -124,10 +144,24 @@ def create_billing_plan(
         name=payload.name,
         billing_interval=payload.billing_interval,
         currency=payload.currency,
+        effective_from=payload.effective_from or datetime.now(UTC),
+        effective_until=payload.effective_until,
+        minor_unit_exponent=currency_minor_unit_exponent(payload.currency),
         subscription_price_minor=payload.subscription_price_minor,
         status=payload.status,
     )
     db.add(plan)
+    record_platform_audit(
+        db, actor_user_id=principal.user.id, target_user_id=None,
+        action="platform.billing.plan.create", resource_type="billing_plan",
+        resource_id=f"{plan.code}:{plan.revision}",
+        reason="创建套餐版本",
+        request_id=request_id,
+        details={
+            "currency": plan.currency,
+            "subscription_price_minor": plan.subscription_price_minor,
+        },
+    )
     try:
         db.flush()
         db.add_all(
@@ -169,15 +203,18 @@ def assign_tenant_subscription(
     payload: TenantSubscriptionCreate,
     principal: CurrentPrincipal,
     db: DatabaseSession,
+    request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ) -> TenantSubscriptionRead:
-    require_platform_admin(principal)
-    tenant = db.get(Tenant, tenant_id)
+    require_platform_permission(principal, "platform.billing.manage")
+    tenant = db.scalar(select(Tenant).where(Tenant.id == tenant_id).with_for_update())
     if tenant is None:
         raise HTTPException(
             status_code=404,
             detail={"code": "tenant_not_found", "message": "工作空间不存在"},
         )
     plan = db.get(BillingPlan, payload.plan_id)
+    if plan and plan.admin_only:
+        raise HTTPException(409, detail="请在用户管理中开通试用套餐")
     if plan is None or plan.status != "active":
         raise HTTPException(
             status_code=409,
@@ -188,7 +225,7 @@ def assign_tenant_subscription(
     existing = db.scalar(
         select(TenantSubscription).where(
             TenantSubscription.tenant_id == tenant_id,
-            TenantSubscription.status.in_(("active", "trialing")),
+            TenantSubscription.status.in_(current_subscription_statuses()),
             TenantSubscription.current_period_end > now,
         )
     )
@@ -204,7 +241,7 @@ def assign_tenant_subscription(
     expired = db.scalars(
         select(TenantSubscription).where(
             TenantSubscription.tenant_id == tenant_id,
-            TenantSubscription.status.in_(("active", "trialing")),
+            TenantSubscription.status.in_(current_subscription_statuses()),
             TenantSubscription.current_period_end <= now,
         )
     ).all()
@@ -220,11 +257,19 @@ def assign_tenant_subscription(
         current_period_end=payload.current_period_end,
     )
     db.add(subscription)
+    record_platform_audit(
+        db, actor_user_id=principal.user.id, target_user_id=None,
+        action="platform.billing.subscription.assign", resource_type="tenant_subscription",
+        resource_id=str(subscription.id), reason="分配租户订阅",
+        request_id=request_id,
+        details={"tenant_id": str(tenant_id), "plan_id": str(plan.id), "status": payload.status},
+    )
     policy = db.get(TenantBillingPolicy, tenant_id)
     if policy is None:
         policy = TenantBillingPolicy(tenant_id=tenant_id)
         db.add(policy)
     policy.currency = plan.currency
+    policy.legacy_byok_compatible = False
     try:
         db.commit()
     except IntegrityError:
@@ -363,21 +408,16 @@ def billing_ledger(
     db: DatabaseSession,
     limit: int = Query(default=50, ge=1, le=100),
 ) -> list[BillingLedgerTransactionRead]:
+    tenant_transaction_ids = select(BillingLedgerPosting.transaction_id).join(
+        BillingLedgerAccount,
+        BillingLedgerAccount.id == BillingLedgerPosting.account_id,
+    ).where(BillingLedgerAccount.tenant_id == principal.tenant.id)
     transactions = db.scalars(
         select(BillingLedgerTransaction)
-        .join(
-            BillingLedgerPosting,
-            BillingLedgerPosting.transaction_id == BillingLedgerTransaction.id,
-        )
-        .join(
-            BillingLedgerAccount,
-            BillingLedgerAccount.id == BillingLedgerPosting.account_id,
-        )
         .where(
-            BillingLedgerAccount.tenant_id == principal.tenant.id,
             BillingLedgerTransaction.mode == "shadow",
+            BillingLedgerTransaction.id.in_(tenant_transaction_ids),
         )
-        .distinct()
         .order_by(BillingLedgerTransaction.created_at.desc())
         .limit(limit)
     ).all()
@@ -421,14 +461,26 @@ def create_billing_reconciliation(
     payload: BillingReconciliationRunCreate,
     principal: CurrentPrincipal,
     db: DatabaseSession,
+    request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ) -> BillingReconciliationRunRead:
-    require_platform_admin(principal)
+    require_platform_permission(principal, "platform.billing.manage")
     run = run_billing_reconciliation(
         db,
         actor_user_id=principal.user.id,
         period_start=payload.period_start,
         period_end=payload.period_end,
     )
+    record_platform_audit(
+        db, actor_user_id=principal.user.id, target_user_id=None,
+        action="platform.billing.reconciliation.run", resource_type="billing_reconciliation",
+        resource_id=str(run.id), reason="执行账务对账", request_id=request_id,
+        details={
+            "period_start": payload.period_start.isoformat(),
+            "period_end": payload.period_end.isoformat(),
+            "status": run.status,
+        },
+    )
+    db.commit()
     return BillingReconciliationRunRead.model_validate(run)
 
 
@@ -441,9 +493,10 @@ def list_billing_reconciliation_runs(
     db: DatabaseSession,
     limit: int = Query(default=20, ge=1, le=100),
 ) -> list[BillingReconciliationRunRead]:
-    require_platform_admin(principal)
+    require_platform_permission(principal, "platform.billing.read")
     rows = db.scalars(
         select(BillingReconciliationRun)
+        .where(BillingReconciliationRun.report_json["source"].as_string().is_(None))
         .order_by(BillingReconciliationRun.created_at.desc())
         .limit(limit)
     ).all()
@@ -455,7 +508,7 @@ def mark_expired_billing_reservations(
     principal: CurrentPrincipal,
     db: DatabaseSession,
 ) -> dict[str, int]:
-    require_platform_admin(principal)
+    require_platform_permission(principal, "platform.billing.manage")
     count = mark_stale_reservations_unknown(
         db,
         actor_user_id=principal.user.id,
@@ -469,7 +522,7 @@ def list_unknown_billing_reservations(
     db: DatabaseSession,
     limit: int = Query(default=50, ge=1, le=200),
 ) -> list[dict]:
-    require_platform_admin(principal)
+    require_platform_permission(principal, "platform.billing.read")
     reservations = db.scalars(
         select(BillingReservation)
         .where(BillingReservation.state == "unknown")
@@ -512,7 +565,7 @@ def settle_unknown_billing_reservation(
     principal: CurrentPrincipal,
     db: DatabaseSession,
 ) -> dict[str, str]:
-    require_platform_admin(principal)
+    require_platform_permission(principal, "platform.billing.manage")
     settle_unknown_reservation_with_usage(
         db,
         reservation_id=reservation_id,
@@ -531,7 +584,7 @@ def release_unknown_billing_reservation(
     principal: CurrentPrincipal,
     db: DatabaseSession,
 ) -> dict[str, str]:
-    require_platform_admin(principal)
+    require_platform_permission(principal, "platform.billing.manage")
     release_unknown_reservation(
         db,
         reservation_id=reservation_id,

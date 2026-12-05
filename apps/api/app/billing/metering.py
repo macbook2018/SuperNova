@@ -1,8 +1,4 @@
-"""Idempotent quota reservation, usage rating and shadow-ledger services.
-
-This module deliberately writes shadow accounting only. It never debits a wallet,
-changes a cash balance, or enables real overage collection.
-"""
+"""Idempotent quota metering, shadow ratings and authorized sandbox overage settlement."""
 
 from __future__ import annotations
 
@@ -18,18 +14,19 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.billing.commercial import ai_points, allowance_window, current_subscription_statuses
 from app.billing.entitlements import (
     _effective_limit,
     _entitlement_map,
     _period_usage,
 )
+from app.billing.overage import reserve_money, reserve_resource, settle_money
 from app.models.billing import (
     BillingAuditEvent,
     BillingLedgerAccount,
     BillingLedgerPosting,
     BillingLedgerTransaction,
     BillingPlan,
-    BillingPlanEntitlement,
     BillingRatedItem,
     BillingReconciliationRun,
     BillingReservation,
@@ -48,6 +45,7 @@ class ReservationDecision:
     reservation_id: UUID
     replay_response: dict | None = None
     replay_status: int | None = None
+    output_limit: int | None = None
 
 
 def estimate_input_token_upper_bound(messages: list[dict]) -> int:
@@ -60,14 +58,14 @@ def fingerprint_gateway_request(
     upstream_payload: dict,
     *,
     api_key_id: UUID,
-    persona_id: UUID,
+    persona_id: UUID | None,
     model_source: str,
     price_version_id: UUID | None,
 ) -> str:
     canonical = {
         "payload": upstream_payload,
         "api_key_id": str(api_key_id),
-        "persona_id": str(persona_id),
+        "persona_id": str(persona_id) if persona_id is not None else None,
         "model_source": model_source,
         "price_version_id": str(price_version_id) if price_version_id else None,
     }
@@ -90,12 +88,13 @@ def _current_subscription_for_update(
         .join(BillingPlan, BillingPlan.id == TenantSubscription.plan_id)
         .where(
             TenantSubscription.tenant_id == tenant_id,
-            TenantSubscription.status.in_(("active", "trialing")),
+            TenantSubscription.status.in_(current_subscription_statuses()),
             TenantSubscription.current_period_start <= now,
             TenantSubscription.current_period_end > now,
         )
         .order_by(TenantSubscription.created_at.desc())
         .with_for_update(of=TenantSubscription)
+        .execution_options(populate_existing=True)
     ).first()
     return (row[0], row[1]) if row else None
 
@@ -185,6 +184,24 @@ def _existing_decision(
     raise HTTPException(status_code=409, detail={"code": code, "message": message})
 
 
+def find_existing_gateway_request(
+    db: Session,
+    *,
+    tenant_id: UUID,
+    idempotency_key: str,
+    request_hash: str,
+) -> ReservationDecision | None:
+    reservation = db.scalar(
+        select(BillingReservation).where(
+            BillingReservation.tenant_id == tenant_id,
+            BillingReservation.event_key == idempotency_key,
+        )
+    )
+    if reservation is None:
+        return None
+    return _existing_decision(reservation, request_hash)
+
+
 def reserve_gateway_request(
     db: Session,
     *,
@@ -195,6 +212,8 @@ def reserve_gateway_request(
     input_token_reservation: int,
     output_token_reservation: int,
     price_version_id: UUID | None,
+    reserve_platform_tokens: bool = True,
+    chat_request: bool = True,
 ) -> ReservationDecision:
     """Atomically reserve request/token quotas and claim an idempotency key.
 
@@ -202,13 +221,11 @@ def reserve_gateway_request(
     Unique constraints remain the final race guard. SQLite ignores FOR UPDATE,
     so concurrency guarantees are verified against PostgreSQL in integration CI.
     """
-    now = datetime.now(UTC)
     tenant = db.scalar(
-        select(Tenant).where(Tenant.id == tenant_id).with_for_update()
+        select(Tenant).where(Tenant.id == tenant_id).with_for_update(key_share=True)
     )
     if tenant is None:
         raise HTTPException(status_code=404, detail="工作空间不存在")
-
     existing = db.scalar(
         select(BillingReservation)
         .where(
@@ -224,10 +241,11 @@ def reserve_gateway_request(
         select(TenantBillingPolicy)
         .where(TenantBillingPolicy.tenant_id == tenant_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
+    now = datetime.now(UTC)
     current = _current_subscription_for_update(db, tenant_id, now)
-    legacy_byok = policy is None and model_source == "byok"
-    if current is None and not legacy_byok:
+    if current is None:
         raise HTTPException(
             status_code=403,
             detail={
@@ -236,86 +254,103 @@ def reserve_gateway_request(
             },
         )
 
-    subscription = None
-    plan = None
-    entitlements: dict[str, BillingPlanEntitlement] = {}
-    if current is not None:
-        subscription, plan = current
-        if plan.status != "active":
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "code": "subscription_plan_unavailable",
-                    "message": "当前订阅套餐不可用，请联系平台管理员",
-                },
-            )
-        entitlements = _entitlement_map(db, plan.id)
+    subscription, plan = current
+    if plan.status != "active":
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "subscription_plan_unavailable",
+                "message": "当前订阅套餐不可用，请联系平台管理员",
+            },
+        )
+    entitlements = _entitlement_map(db, plan.id)
 
     requested: dict[str, int] = {"api_requests": 1}
     if model_source == "platform":
-        requested.update(
-            {
-                "platform_model_requests": 1,
-                "platform_input_tokens": max(1, input_token_reservation),
-                "platform_output_tokens": max(1, output_token_reservation),
-            }
-        )
+        requested["platform_model_requests"] = 1
+        if reserve_platform_tokens:
+            requested.update(
+                {
+                    "platform_input_tokens": max(1, input_token_reservation),
+                    "platform_output_tokens": max(1, output_token_reservation),
+                }
+            )
 
-    if subscription is not None and plan is not None:
-        for resource_code, units in requested.items():
-            entitlement = entitlements.get(resource_code)
-            if entitlement is None:
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "code": "entitlement_not_configured",
-                        "message": f"当前套餐未配置所需资源权益：{resource_code}",
-                    },
-                )
-            used = _period_usage(
-                db,
-                tenant_id,
-                subscription.current_period_start,
-                subscription.current_period_end,
-                resource_code,
-            )
-            held = _held_units(
-                db,
-                tenant_id=tenant_id,
-                subscription_id=subscription.id,
-                period_start=subscription.current_period_start,
-                period_end=subscription.current_period_end,
-                resource_code=resource_code,
-            )
-            limit = _effective_limit(entitlement)
-            if used + held + units > limit:
-                raise HTTPException(
-                    status_code=429,
-                    detail={
-                        "code": "quota_exceeded",
-                        "message": (
-                            f"套餐资源额度不足：{resource_code}。"
-                            "请求尚未发送到模型供应商，未产生模型 Token 费用"
-                        ),
-                    },
-                )
+    monthly_points = "ai_points" in entitlements
+    if monthly_points:
+        requested = {}
+        if model_source == "platform" and reserve_platform_tokens:
+            requested["ai_points"] = ai_points(input_token_reservation, output_token_reservation)
+
+    output_limit = None
+    if "trial_tokens" in entitlements:
+        token_budget = input_token_reservation + output_token_reservation
+        requested = {"trial_tokens": token_budget} if chat_request else {}
 
     _, price = _currency_and_price(
         db,
         policy=policy,
         price_version_id=price_version_id,
     )
+    overage_resources = {}
+    start, end = allowance_window(subscription, monthly_points, now)
+    for resource_code, units in requested.items():
+        entitlement = entitlements.get(resource_code)
+        if entitlement is None:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "entitlement_not_configured",
+                    "message": f"当前套餐未配置所需资源权益：{resource_code}",
+                },
+            )
+        used = _period_usage(
+            db,
+            tenant_id,
+            start,
+            end,
+            resource_code,
+            sandbox_term=(
+                subscription.id if monthly_points or resource_code == "trial_tokens"
+                or subscription.status == "sandbox" else None
+            ),
+        )
+        held = _held_units(
+            db,
+            tenant_id=tenant_id,
+            subscription_id=subscription.id,
+            period_start=start,
+            period_end=end,
+            resource_code=resource_code,
+        )
+        limit = _effective_limit(entitlement)
+        if resource_code == "trial_tokens":
+            available_output = limit - used - held - input_token_reservation
+            if available_output <= 0:
+                raise HTTPException(429, {
+                    "code": "quota_exceeded",
+                    "message": "剩余试用 Token 不足以处理本次对话，请缩短上下文或开通套餐。",
+                })
+            output_limit = min(output_token_reservation, available_output)
+            requested[resource_code] = input_token_reservation + output_limit
+            continue
+        if used + held + units > limit:
+            overage_resources[resource_code] = reserve_resource(
+                policy=policy, subscription=subscription, entitlement=entitlement,
+                price=price, used=used, held=held, units=units,
+            )
+
     reservation = BillingReservation(
         id=uuid4(),
         tenant_id=tenant_id,
         event_key=idempotency_key,
         request_hash=request_hash,
         model_source=model_source,
-        subscription_id=subscription.id if subscription else None,
-        plan_id=plan.id if plan else None,
+        subscription_id=subscription.id,
+        plan_id=plan.id,
         price_version_id=price.id if price else None,
-        period_start=subscription.current_period_start if subscription else None,
-        period_end=subscription.current_period_end if subscription else None,
+        period_start=start,
+        period_end=end,
         max_amount_minor=_estimate_max_amount_minor(
             price,
             input_token_reservation,
@@ -324,6 +359,7 @@ def reserve_gateway_request(
         state="held",
         expires_at=now + timedelta(minutes=5),
     )
+    reserve_money(db, reservation, subscription, policy, overage_resources)
     db.add(reservation)
     db.flush()
     db.add_all(
@@ -337,7 +373,6 @@ def reserve_gateway_request(
                 state="held",
             )
             for resource_code, units in requested.items()
-            if subscription is not None
         ]
     )
     try:
@@ -353,7 +388,7 @@ def reserve_gateway_request(
         if existing is not None:
             return _existing_decision(existing, request_hash)
         raise
-    return ReservationDecision(reservation_id=reservation.id)
+    return ReservationDecision(reservation_id=reservation.id, output_limit=output_limit)
 
 
 def _record_event(
@@ -578,12 +613,13 @@ def finalize_gateway_request(
     db.scalar(
         select(Tenant)
         .where(Tenant.id == reservation_ref.tenant_id)
-        .with_for_update()
+        .with_for_update(key_share=True)
     )
     reservation = db.scalar(
         select(BillingReservation)
         .where(BillingReservation.id == reservation_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if reservation is None:
         raise RuntimeError("billing reservation not found")
@@ -592,6 +628,8 @@ def finalize_gateway_request(
     was_unknown = reservation.state == "unknown"
     was_released = reservation.state == "released"
 
+    # Acquire the tenant lock before inserting the usage row and its foreign keys.
+    db.add(usage_record)
     db.flush()
     policy = db.get(TenantBillingPolicy, reservation.tenant_id)
     currency, price = _currency_and_price(
@@ -621,8 +659,8 @@ def finalize_gateway_request(
             quantity=1,
             currency=currency,
             plan_id=plan_id,
-            state="included",
-            included_units=1,
+            state="included" if plan_id else "unmetered",
+            included_units=1 if plan_id else 0,
         )
 
     item_by_code = {
@@ -644,6 +682,8 @@ def finalize_gateway_request(
             ]:
                 reserved_item = item_by_code.get(resource_code)
                 reserved_units = reserved_item.reserved_units if reserved_item else 0
+                if {"ai_points", "trial_tokens", "chat_rounds"}.intersection(item_by_code):
+                    reserved_units = quantity  # Raw tokens are observed separately from points.
                 included = min(quantity, reserved_units)
                 overage = max(0, quantity - included)
                 if price is None:
@@ -673,7 +713,7 @@ def finalize_gateway_request(
                     overage_units=overage,
                     amount_minor=amount,
                 )
-                if overage:
+                if overage and "ai_points" not in item_by_code:
                     db.add(
                         BillingAuditEvent(
                             id=uuid4(),
@@ -707,6 +747,11 @@ def finalize_gateway_request(
 
     unknown_items = []
     for resource_code, item in item_by_code.items():
+        if resource_code == "chat_rounds":
+            item.consumed_units = int(usage_record.status in {"succeeded", "cancelled"}
+                                      and not was_released)
+            item.state = "settled" if item.consumed_units else "released"
+            continue
         if resource_code == "api_requests":
             item.consumed_units = min(1, item.reserved_units)
             item.state = "settled"
@@ -721,6 +766,14 @@ def finalize_gateway_request(
                 if resource_code == "platform_input_tokens"
                 else trusted_usage["completion_tokens"]
             )
+            if resource_code == "trial_tokens":
+                actual = trusted_usage["prompt_tokens"] + trusted_usage["completion_tokens"]
+            if resource_code == "ai_points":
+                actual = ai_points(
+                    trusted_usage["prompt_tokens"], trusted_usage["completion_tokens"]
+                )
+                if usage_record.status != "succeeded" or was_released:
+                    actual = 0
             item.consumed_units = min(actual, item.reserved_units)
             item.state = "settled"
         elif usage_unknown and not was_released:
@@ -743,6 +796,7 @@ def finalize_gateway_request(
         if was_released and trusted_usage is None
         else "settled"
     )
+    settle_money(db, reservation, usage_record, trusted_usage, was_released=was_released)
     reservation.settled_at = None if unknown_items else datetime.now(UTC)
     if was_released and trusted_usage is not None:
         db.add(
@@ -1059,7 +1113,7 @@ def settle_unknown_reservation_with_usage(
             detail={"code": "reservation_not_found", "message": "预留记录不存在"},
         )
     db.scalar(
-        select(Tenant).where(Tenant.id == reference.tenant_id).with_for_update()
+        select(Tenant).where(Tenant.id == reference.tenant_id).with_for_update(key_share=True)
     )
     reservation = db.scalar(
         select(BillingReservation)
@@ -1079,12 +1133,17 @@ def settle_unknown_reservation_with_usage(
                 "message": "只有 usage 未知的预留记录可以人工补录结算",
             },
         )
-    if reservation.model_source != "platform":
+    if reservation.model_source != "platform" and not db.scalar(
+        select(BillingReservationItem.id).where(
+            BillingReservationItem.reservation_id == reservation.id,
+            BillingReservationItem.resource_code == "trial_tokens",
+        )
+    ):
         raise HTTPException(
             status_code=409,
             detail={
                 "code": "manual_token_settlement_not_applicable",
-                "message": "只有平台模型的未知 Token 用量需要人工补录结算",
+                "message": "该预留没有需要补录的 Token 用量",
             },
         )
     if reservation.usage_record_id is None:
@@ -1182,6 +1241,7 @@ def release_unknown_reservation(
         item.state = "released"
         item.consumed_units = 0
     reservation.state = "released"
+    reservation.overage_hold_minor = 0
     reservation.settled_at = datetime.now(UTC)
     db.add(
         BillingAuditEvent(

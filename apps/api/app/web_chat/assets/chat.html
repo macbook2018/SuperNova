@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <title>在线客服</title>
+    <link rel="stylesheet" href="/web-assets/chat.css" />
+    <script type="module" src="/web-assets/chat.js"></script>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div class="avatar" aria-hidden="true">聊</div>
+        <div>
+          <h1>在线客服</h1>
+          <p id="state" role="status">正在连接…</p>
+        </div>
+        <button id="handoff" disabled>转人工</button>
+      </header>
+      <section class="history" aria-label="聊天记录">
+        <p class="notice">
+          为了让助手和人工客服接续处理您的咨询，本次对话将被记录。请勿发送密码或付款信息。
+        </p>
+        <button id="earlier" hidden>查看更早消息</button
+        ><button id="latest" hidden>返回最新消息</button>
+        <div id="messages" role="log" aria-live="polite"></div>
+      </section>
+      <div id="feedback" role="status"></div>
+      <a id="standalone" hidden href="./" target="_blank" rel="noopener">在独立窗口咨询</a>
+      <form>
+        <label for="text" class="sr">咨询内容</label
+        ><textarea
+          id="text"
+          maxlength="4000"
+          rows="2"
+          placeholder="请输入您的问题…"
+          required
+        ></textarea
+        ><button id="send" disabled>发送</button>
+      </form>
+    </main>
+  </body>
+</html>

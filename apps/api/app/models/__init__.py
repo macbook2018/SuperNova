@@ -15,12 +15,76 @@ from app.models.billing import (
     TenantBillingPolicy,
     TenantSubscription,
 )
+from app.models.bot_runtime import (
+    BotInstance,
+    BotRuntimeCommand,
+    BotRuntimeCredential,
+    BotRuntimeEvent,
+)
 from app.models.catalog import KnowledgeBase, ModelProvider, Persona, PersonaKnowledgeBase
+from app.models.channel import ChannelAccount
+from app.models.chat_analysis import (
+    ChatAnalysisJob,
+    ChatAnalysisReviewEvent,
+    FaqCandidate,
+    PersonaDraft,
+)
+from app.models.chat_import import (
+    ChatImportFile,
+    ChatImportJob,
+    ChatImportSenderSummary,
+    ChatSource,
+)
+from app.models.chunk_drafts import ChunkDraft, ChunkDraftChange, DraftChunk
+from app.models.finance import InvoiceRequest, PaymentDifference
 from app.models.identity import ApiKey, RefreshSession, Tenant, TenantMembership, User
+from app.models.inbox import (
+    Conversation,
+    ConversationMessage,
+    ErasedInboxEvent,
+    InboxSettings,
+    InboxSource,
+)
+from app.models.knowledge import (
+    KnowledgeChunk,
+    KnowledgeDocument,
+    KnowledgeDocumentIndexRevision,
+    KnowledgeIndexBuildJob,
+    KnowledgeIndexChunk,
+    KnowledgeIndexMember,
+    KnowledgeIndexObservation,
+    KnowledgeIndexRelease,
+    KnowledgeIndexState,
+    KnowledgeIngestionJob,
+    KnowledgeUsageRecord,
+    PlatformEmbeddingModel,
+)
+from app.models.lexical import (
+    KnowledgeLexicalConfig,
+    KnowledgeLexicalPart,
+    KnowledgeLexicalPosting,
+    KnowledgeLexicalTerm,
+)
+from app.models.payments import PaymentEvent, PaymentOrder, PaymentRefund, SimulatorRecord
+from app.models.platform_rbac import (
+    PlatformAdminAuditLog,
+    PlatformPermission,
+    PlatformRole,
+    PlatformRolePermission,
+    PlatformUserRole,
+)
+from app.models.rerank import PersonaRerankConfig, PersonaRerankGrant, RerankAttempt
 from app.models.usage import UsageRecord
+from app.models.web_site import WebSite
+from app.models.wecom_kf import WeComBinding, WeComMessage, WeComWake
 
 __all__ = [
+    "WebSite",
     "ApiKey",
+    "BotInstance",
+    "BotRuntimeCommand",
+    "BotRuntimeCredential",
+    "BotRuntimeEvent",
     "BillingLedgerAccount",
     "BillingLedgerPosting",
     "BillingLedgerTransaction",
@@ -32,10 +96,57 @@ __all__ = [
     "BillingReservation",
     "BillingReservationItem",
     "BillingUsageEvent",
+    "ChannelAccount",
+    "Conversation",
+    "ConversationMessage",
+    "ErasedInboxEvent",
+    "InboxSettings",
+    "InboxSource",
+    "ChatAnalysisJob",
+    "ChatAnalysisReviewEvent",
+    "FaqCandidate",
+    "PersonaDraft",
+    "ChatImportFile",
+    "ChatImportJob",
+    "ChatImportSenderSummary",
+    "ChatSource",
+    "ChunkDraft",
+    "ChunkDraftChange",
+    "DraftChunk",
+    "InvoiceRequest",
+    "PaymentDifference",
+    "PaymentEvent",
+    "PaymentOrder",
+    "PaymentRefund",
+    "SimulatorRecord",
     "KnowledgeBase",
+    "KnowledgeChunk",
+    "KnowledgeDocument",
+    "KnowledgeDocumentIndexRevision",
+    "KnowledgeIndexBuildJob",
+    "KnowledgeIndexChunk",
+    "KnowledgeIndexMember",
+    "KnowledgeIndexObservation",
+    "KnowledgeIndexRelease",
+    "KnowledgeIndexState",
+    "KnowledgeIngestionJob",
+    "KnowledgeLexicalConfig",
+    "KnowledgeLexicalPart",
+    "KnowledgeLexicalPosting",
+    "KnowledgeLexicalTerm",
+    "KnowledgeUsageRecord",
+    "PlatformEmbeddingModel",
+    "PlatformAdminAuditLog",
+    "PlatformPermission",
+    "PlatformRole",
+    "PlatformRolePermission",
+    "PlatformUserRole",
     "ModelProvider",
     "Persona",
     "PersonaKnowledgeBase",
+    "PersonaRerankConfig",
+    "PersonaRerankGrant",
+    "RerankAttempt",
     "PlatformModel",
     "PlatformModelPrice",
     "RefreshSession",
@@ -44,5 +155,8 @@ __all__ = [
     "TenantBillingPolicy",
     "TenantSubscription",
     "UsageRecord",
+    "WeComBinding",
+    "WeComMessage",
+    "WeComWake",
     "User",
 ]
