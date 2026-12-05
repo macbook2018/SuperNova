@@ -75,9 +75,11 @@ from app.models.platform_rbac import (
 )
 from app.models.rerank import PersonaRerankConfig, PersonaRerankGrant, RerankAttempt
 from app.models.usage import UsageRecord
+from app.models.web_site import WebSite
 from app.models.wecom_kf import WeComBinding, WeComMessage, WeComWake
 
 __all__ = [
+    "WebSite",
     "ApiKey",
     "BotInstance",
     "BotRuntimeCommand",
