@@ -1,7 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from app.api import gateway
@@ -266,6 +266,90 @@ def test_web_release_is_fenced_by_handoff_claim_and_close(client):
     assert (
         client.post(path, headers=rotated, json=inbound | {"event_id": "fresh"}).status_code == 200
     )
+
+
+def test_platform_lists_and_atomic_owner_bulk_delete(client, upstream):
+    owner, _, key = account(client, "bulk-owner@example.com", "wxid_login")
+    other, _, other_key = account(client, "bulk-other@example.com", "wxid_other")
+    admin, outsider = enable(client, owner), enable(client, other)
+    url = "/inbox/conversations"
+
+    def listing(headers, **params):
+        response = client.get(url, headers=headers, params=params)
+        response.raise_for_status()
+        return response.json()
+
+    def bulk(headers, platform, ids):
+        return client.post(
+            url + "/bulk-delete",
+            headers=headers,
+            json={"platform": platform, "conversation_ids": ids},
+        )
+
+    first = message("wxid_login", text=BUDGET, message_id="original")
+    send(client, key, first)
+    send(client, key, message("wxid_login", "wxid_second", "wxid_second", BUDGET))
+    send(client, other_key, message("wxid_other", text=BUDGET))
+    wx = listing(admin, platform="wechat")["items"]
+    wx_ids = [row["id"] for row in wx]
+    other_id = listing(outsider)["items"][0]["id"]
+
+    # The platform still separates two sources with the same UUID and matching text.
+    source = {"platform": "web", "source_id": wx[0]["source_id"], "name": "官网"}
+    secret = client.post("/inbox/sources", headers=admin, json=source).json()["secret"]
+    adapter = {"Authorization": "Bearer " + secret}
+    event = {
+        "kind": "private",
+        "role": "customer",
+        "sender_id": "访客",
+        "text": BUDGET,
+        "event_id": "e1",
+    }
+    web_ids = []
+    for external_id in ("v1", "v2", "keep"):
+        response = client.post(
+            "/inbox/channel/messages", headers=adapter, json=event | {"external_id": external_id}
+        )
+        response.raise_for_status()
+        web_ids.append(response.json()["conversation_id"])
+    assert listing(admin)["total"] == 5
+    for platform, expected, source_name in [
+        ("wechat", 2, wx[0]["source_name"]),
+        ("web", 3, "官网"),
+    ]:
+        page = listing(admin, platform=platform, keyword=BUDGET, unread=True, page=2, page_size=1)
+        assert page["total"] == expected and [r["platform"] for r in page["items"]] == [platform]
+        assert client.get(
+            "/inbox/sources", headers=admin, params={"platform": platform}
+        ).json() == [{"id": source["source_id"], "name": source_name}]
+    assert listing(admin, platform="wechat", conversation_id=web_ids[0])["total"] == 0
+    assert bulk(admin, "web", []).status_code == 422
+    assert bulk(admin, "web", [web_ids[0]] * 101).status_code == 422
+    for invalid in (wx_ids[0], other_id, str(uuid4())):
+        assert bulk(admin, "web", [web_ids[0], invalid]).status_code == 404
+        assert listing(admin)["total"] == 5
+    assert bulk(admin, "wechat", [wx_ids[0], other_id]).status_code == 404
+    assert listing(outsider)["total"] == 1
+    with app.state.test_session_factory() as db:
+        db.execute(
+            update(TenantMembership)
+            .where(TenantMembership.tenant_id == UUID(other["tenant"]["id"]))
+            .values(role="member")
+        )
+        db.commit()
+    assert bulk(outsider, "wechat", [other_id]).status_code == 403
+    assert bulk(admin, "web", [*web_ids[:2], web_ids[0]]).json() == {"deleted_count": 2}
+    assert [r["id"] for r in listing(admin, platform="web")["items"]] == web_ids[2:]
+    assert listing(admin, platform="wechat")["total"] == 2
+    retry = client.post(
+        "/inbox/channel/messages", headers=adapter, json=event | {"external_id": "v1"}
+    )
+    assert retry.status_code == 410
+    assert bulk(admin, "wechat", wx_ids).json() == {"deleted_count": 2}
+    assert client.post("/v1/chat/completions", headers=key, json=first).status_code == 410
+    for cid in [*web_ids[:2], *wx_ids]:
+        assert client.get(f"{url}/{cid}/messages", headers=admin).status_code == 404
+    assert listing(admin)["total"] == listing(outsider)["total"] == 1
 
 
 def test_postgres_two_agents_race_for_one_claim(pg_sessions):

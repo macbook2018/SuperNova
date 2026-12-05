@@ -32,6 +32,7 @@ from app.models.inbox import Conversation, ConversationMessage, InboxSettings, I
 router = APIRouter(prefix="/inbox", tags=["对话记录"])
 Page = Annotated[int, Query(ge=1)]
 Size = Annotated[int, Query(ge=1, le=100)]
+InboxPlatform = Literal["wechat", "web"]
 
 
 class Input(BaseModel):
@@ -62,6 +63,11 @@ class MessageInput(Input):
 
 class DeliveryInput(Input):
     delivery: Literal["accepted", "failed"]
+
+
+class BulkDeleteInput(Input):
+    platform: InboxPlatform
+    conversation_ids: list[UUID] = Field(min_length=1, max_length=100)
 
 
 def owner(principal):
@@ -310,6 +316,7 @@ def conversations(
     page: Page = 1,
     page_size: Size = 20,
     keyword: Annotated[str, Query(max_length=200)] = "",
+    platform: InboxPlatform | None = None,
     source_id: UUID | None = None,
     conversation_id: UUID | None = None,
     kind: Literal["private", "group"] | None = None,
@@ -366,6 +373,8 @@ def conversations(
         )
     if conversation_id:
         query = query.where(conv.id == conversation_id)
+    if platform:
+        query = query.where(conv.platform == platform)
     if source_id:
         query = query.where(conv.source_id == source_id)
     if kind:
@@ -408,14 +417,15 @@ def conversations(
 
 
 @router.get("/sources")
-def list_sources(principal: CurrentPrincipal, db: DatabaseSession):
-    tid = principal.tenant.id
-    rows = db.execute(
-        select(Conversation.source_id, Conversation.source_name)
-        .where(Conversation.tenant_id == tid)
-        .distinct()
-        .order_by(Conversation.source_name)
-    ).all()
+def list_sources(
+    principal: CurrentPrincipal, db: DatabaseSession, platform: InboxPlatform | None = None
+):
+    query = select(Conversation.source_id, Conversation.source_name).where(
+        Conversation.tenant_id == principal.tenant.id
+    )
+    if platform:
+        query = query.where(Conversation.platform == platform)
+    rows = db.execute(query.distinct().order_by(Conversation.source_name)).all()
     return [{"id": sid, "name": name} for sid, name in dict(rows).items()]
 
 
@@ -479,11 +489,37 @@ def action(
     return {"state": conv.state, "assignee_id": conv.assignee_id}
 
 
+def erase_conversation(db, conv):
+    erase_replays(db, conv)
+    db.delete(conv)
+
+
+@router.post("/conversations/bulk-delete")
+def bulk_erase(body: BulkDeleteInput, principal: CurrentPrincipal, db: DatabaseSession):
+    owner(principal)
+    ids = set(body.conversation_ids)
+    conversations = db.scalars(
+        select(Conversation)
+        .where(
+            Conversation.tenant_id == principal.tenant.id,
+            Conversation.platform == body.platform,
+            Conversation.id.in_(ids),
+        )
+        .order_by(Conversation.id)
+        .with_for_update()
+    ).all()
+    if len(conversations) != len(ids):
+        raise error(404, "conversation_not_found", "部分会话已不存在或不属于当前渠道")
+    for conv in conversations:
+        erase_conversation(db, conv)
+    db.commit()
+    return {"deleted_count": len(conversations)}
+
+
 @router.delete("/conversations/{cid}", status_code=204)
 def erase(cid: UUID, principal: CurrentPrincipal, db: DatabaseSession):
     owner(principal)
     conv = find_conversation(db, principal.tenant.id, cid, lock=True)
-    erase_replays(db, conv)
-    db.delete(conv)
+    erase_conversation(db, conv)
     db.commit()
     return Response(status_code=204)

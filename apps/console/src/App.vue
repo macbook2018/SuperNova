@@ -7,6 +7,7 @@ import KnowledgeLexicalIndex from './components/KnowledgeLexicalIndex.vue'
 import KnowledgeChunkPreview from './components/KnowledgeChunkPreview.vue'
 import WebSites from './components/WebSites.vue'
 import InboxView from './components/InboxView.vue'
+import { inboxHash, inboxLocation, inboxNames, type InboxPlatform } from './lib/inbox'
 import ChannelAccountsView from './components/ChannelAccountsView.vue'
 import ChatImportsView from './components/ChatImportsView.vue'
 import BillingOrders from './components/BillingOrders.vue'
@@ -58,7 +59,10 @@ type PersonaView = Persona & { color: string }
 type KnowledgeBaseView = KnowledgeBase & { color: string; docs: KnowledgeDocument[] }
 
 const botInstancesVisible = import.meta.env.VITE_BOT_INSTANCES_UI === 'true'
-const page = ref<Page>(/^#inbox(?:\/|$)/.test(location.hash) ? 'inbox' : 'overview')
+const initialInbox = inboxLocation(location.hash)
+const page = ref<Page>(initialInbox ? 'inbox' : 'overview')
+const inboxPlatform = ref<InboxPlatform>(initialInbox?.platform ?? 'wechat')
+const inboxExpanded = ref(!!initialInbox)
 const mobileOpen = ref(false)
 const query = ref('')
 const membershipNotice = '当前工作空间没有有效套餐，请开通套餐或联系客服。'
@@ -102,7 +106,7 @@ const descriptions: Record<Page, string> = {
   knowledge: '集中管理知识库资料空间，并关联到一个或多个 AI 助手。',
   knowledgeDetail: '管理文档导入、索引状态、混合检索与 RAG 来源。',
   webSites: '管理客服站点、独立链接和网站悬浮按钮。',
-  inbox: '查找客户会话、回看逐轮问答并处理人工接待。',
+  inbox: '查找客户会话，查看往来消息。',
   channels: '绑定接收消息的账号，查看回复状态和失败原因。',
   chatImports: '导入历史聊天文本，提炼助手表达风格与业务知识；不保存聊天记录。',
   api: '使用一个用户级 API Key，通过 OpenAI 兼容接口调用多个独立助手。',
@@ -153,6 +157,7 @@ const nav = [
   },
 ]
 const activeNav = computed(() => page.value === 'knowledgeDetail' ? 'knowledge' : page.value)
+const pageTitle = computed(() => page.value === 'inbox' ? inboxNames[inboxPlatform.value] : titles[page.value])
 const platformBillingRead = ref(false)
 const platformBillingManage = ref(false)
 const platformRbacAccess = ref(false)
@@ -571,15 +576,36 @@ async function logout() {
   notify('已退出登录')
 }
 function go(next: Page) {
-  if (next === 'inbox' || location.hash.startsWith('#inbox')) {
-    history.replaceState(null, '', location.pathname + location.search + (next === 'inbox' ? '#inbox' : ''))
+  if (next === 'inbox' && !inboxLocation(location.hash)) {
+    history.replaceState(null, '', inboxHash(inboxPlatform.value))
+  } else if (next !== 'inbox' && inboxLocation(location.hash)) {
+    history.replaceState(null, '', location.pathname + location.search)
   }
+  inboxExpanded.value = next === 'inbox'
   page.value = next
   mobileOpen.value = false
   query.value = ''
   if (next === 'usage' || next === 'overview') loadUsage()
   if (next === 'billing') void loadBilling()
   if (next === 'planAdmin' && platformBillingManage.value) void loadPlanCatalog()
+}
+
+function toggleInboxMenu() {
+  if (page.value === 'inbox') {
+    inboxExpanded.value = !inboxExpanded.value
+  } else {
+    const drawerOpen = mobileOpen.value
+    go('inbox')
+    mobileOpen.value = drawerOpen
+  }
+}
+
+function openInbox(platform: InboxPlatform, id = '') {
+  if (inboxPlatform.value !== platform || id) {
+    inboxPlatform.value = platform
+    history.replaceState(null, '', inboxHash(platform, id))
+  }
+  go('inbox')
 }
 
 const personaModal = ref(false)
@@ -1140,13 +1166,30 @@ async function revokeKey(key: ApiKey) {
  <aside class="sidebar" :class="{'sidebar-open':mobileOpen}">
   <div class="brand"><img src="/logo-rounded.svg" alt="SuperNova"><div><b>SuperNova</b><small>智能体平台</small></div><i>BETA</i></div>
   <button class="workspace" @click="notify('当前账户使用单一默认工作空间')"><span>{{(currentTenant?.name||'S').slice(0,1).toUpperCase()}}</span><div><b>{{currentTenant?.name||'我的工作空间'}}</b><small>{{currentTenant?.role==='owner'?'工作空间所有者':'工作空间成员'}}</small></div><ChevronDown :size="15"/></button>
-  <nav><div v-for="g in visibleNav" :key="g.label" class="nav-group"><small>{{g.label}}</small><button v-for="n in g.items" :key="n.key" :aria-label="titles[n.key]" :class="{active:activeNav===n.key}" @click="go(n.key)"><component :is="n.icon" :size="18"/>{{titles[n.key]}}<em v-if="n.key==='personas'">{{personas.length}}</em></button></div></nav>
+  <nav>
+    <div v-for="g in visibleNav" :key="g.label" class="nav-group">
+      <small>{{ g.label }}</small>
+      <template v-for="n in g.items" :key="n.key">
+        <button :aria-label="titles[n.key]" :class="{active:activeNav===n.key}"
+          :aria-expanded="n.key === 'inbox' ? inboxExpanded : undefined"
+          @click="n.key === 'inbox' ? toggleInboxMenu() : go(n.key)">
+          <component :is="n.icon" :size="18"/>{{ titles[n.key] }}
+          <em v-if="n.key === 'personas'">{{ personas.length }}</em>
+          <component v-if="n.key === 'inbox'" :is="inboxExpanded ? ChevronDown : ChevronRight" class="inbox-chevron" :size="14"/>
+        </button>
+        <div v-if="n.key === 'inbox' && inboxExpanded" role="group" aria-label="对话记录渠道" class="inbox-submenu">
+          <button v-for="(label, platform) in inboxNames" :key="platform"
+            :aria-current="inboxPlatform === platform ? 'page' : undefined" @click="openInbox(platform)">{{ label }}</button>
+        </div>
+      </template>
+    </div>
+  </nav>
   <div class="sidebar-bottom"><div class="help"><LifeBuoy :size="17"/><div><b>需要帮助？</b><small>查看使用指南与接口文档</small></div></div><button class="side-setting" @click="go('settings')"><Settings2 :size="17"/>账户设置</button><div class="profile"><span>{{(currentUser?.display_name||'U').slice(0,1).toUpperCase()}}</span><div><b>{{currentUser?.display_name||'用户'}}</b><small>{{currentUser?.email}}</small></div><button @click="logout" aria-label="退出登录"><LogOut :size="16"/></button></div></div>
  </aside>
  <main class="main">
   <header><div class="crumb"><button class="menu-btn" @click="mobileOpen=true"><Menu :size="20"/></button><span>SuperNova</span><ChevronRight :size="14"/><b>{{titles[page]}}</b></div><div class="top-actions"><span class="demo"><i></i>API 已连接</span><button @click="notify('帮助中心将在后续版本接入')"><CircleHelp :size="18"/></button><button @click="notify('暂时没有新通知')"><Bell :size="18"/></button><span class="top-avatar">{{(currentUser?.display_name||'U').slice(0,1).toUpperCase()}}</span></div></header>
   <div class="content">
-   <div class="heading"><div><small>SUPERNOVA CONSOLE</small><h1>{{titles[page]}}</h1><p>{{descriptions[page]}}</p></div><div class="heading-actions">
+   <div class="heading"><div><small>SUPERNOVA CONSOLE</small><h1>{{pageTitle}}</h1><p>{{descriptions[page]}}</p></div><div class="heading-actions">
     <button v-if="page==='overview'||page==='personas'" class="btn primary" @click="editPersona()"><Plus :size="16"/>新建助手</button>
     <button v-else-if="page==='providers'" class="btn primary" @click="editProvider()"><Plus :size="16"/>添加供应商</button>
     <button v-else-if="page==='knowledge'" class="btn primary" @click="kbModal=true"><Plus :size="16"/>新建知识库</button>
@@ -1296,8 +1339,9 @@ async function revokeKey(key: ApiKey) {
 
 
    <WebSites v-else-if="page==='webSites' && currentTenant" :key="currentTenant.id" :owner="currentTenant.role==='owner'" :personas="personas" />
-   <InboxView v-else-if="page==='inbox' && currentTenant && currentUser" :key="currentTenant.id"
-    :owner="currentTenant.role==='owner'" :user-id="currentUser.id" />
+   <InboxView v-else-if="page==='inbox' && currentTenant && currentUser" :key="currentTenant.id + '/' + inboxPlatform"
+    :platform="inboxPlatform" :owner="currentTenant.role==='owner'" :user-id="currentUser.id"
+    @open-in-platform="openInbox" @notify="notify" />
    <ChannelAccountsView v-else-if="page==='channels' && currentTenant"
     :key="currentTenant.id" :can-manage="currentTenant.role === 'owner'" :personas="personas"
     :api-keys="apiKeys" :base-url="baseUrl" @notify="notify" @copy="copy"
@@ -1502,5 +1546,26 @@ async function revokeKey(key: ApiKey) {
 .membership-notice svg {
   flex-shrink: 0;
   color: #f6d38d;
+}
+.inbox-chevron { margin-left: auto; }
+.inbox-submenu {
+  display: grid;
+  gap: 2px;
+  margin: 0 0 6px 20px;
+  padding-left: 9px;
+  border-left: 1px solid #dce4f0;
+}
+.inbox-submenu button {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #64758d;
+  padding: 8px 12px;
+  text-align: left;
+  font-size: 12px;
+}
+.inbox-submenu button:hover, .inbox-submenu [aria-current='page'] {
+  color: #255ab2;
+  background: #edf4ff;
 }
 </style>

@@ -40,13 +40,17 @@ curl -sS -X POST "$API/inbox/channel/messages/$OUTBOUND/release" \
 
 | 请求 | 用途 |
 | --- | --- |
-| GET /inbox/conversations?keyword=预算&kind=private&page=1&page_size=20 | 按会话标识、发言人或正文搜索。可同时传 source_id、updated_from、updated_to、state、unread |
+| GET /inbox/conversations?platform=wechat&keyword=预算&kind=private&page=1&page_size=20 | 按渠道查询会话，支持搜索和分页。platform 可选 wechat 或 web，省略时返回全部渠道。可同时传 source_id、updated_from、updated_to、state、unread |
+| GET /inbox/sources?platform=web | 获取对应渠道的来源账号或站点，供列表筛选 |
 | GET /inbox/conversations/{id}/messages?page=1&page_size=50 | 第 1 页为最近一页，每页内按发言顺序，含角色、发言人、时间、文本及实际投递状态 |
 | POST /inbox/conversations/{id}/read | 标记已读 |
 | POST /inbox/conversations/{id}/handoff | 转待人工，立即阻止待发 AI 回复 |
 | POST /inbox/conversations/{id}/claim | 当前登录成员接手，另一人同时或随后接手得到 409 |
 | POST /inbox/conversations/{id}/close | 负责人或所有者结束接待。下次客户主动发言重新打开 |
 | DELETE /inbox/conversations/{id} | 所有者删除原文和会话。之后的新发言另起记录 |
+| POST /inbox/conversations/bulk-delete | 所有者按渠道批量删除会话及消息，沿用单条删除的重放缓存清理逻辑 |
+
+批量删除请求示例为 `{"platform":"web","conversation_ids":["11111111-1111-4111-8111-111111111111","22222222-2222-4222-8222-222222222222"]}`。每次提交 1 至 100 个 ID，重复 ID 只计一次。服务端先核对全部 ID 均属于当前租户和指定渠道，再在一个事务内删除。任一 ID 无法匹配时整批返回 404。成功响应为 `{"deleted_count":2}`。
 
 渠道端也可用来源令牌调用 `POST /inbox/channel/conversations/{id}/handoff`。外部站点的访问者不能自行指定其他会话。记录未启用时，适配器写入返回 409，个人微信仍正常调用。越租户、越来源查询返回 404。抢单和最终发送使用数据库会话行锁串行化。过期、已删除、未发出或失败的回复不能成为后续模型的上下文。
 
