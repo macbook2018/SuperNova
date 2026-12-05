@@ -13,6 +13,7 @@ interface OrderRecord {
   provider: string; provider_reference: string | null; state: string
   amount_minor: number; refunded_minor: number; currency: string; currency_exponent: number
   created_at: string; paid_at: string | null
+  benefit_status: string; subscription_id: string | null
   refunds: Refund[]
 }
 const channels: Record<string, string> = { wechat_native: '微信支付', alipay_page: '支付宝', simulator: '测试支付' }
@@ -22,11 +23,17 @@ const search = ref('')
 const provider = ref('')
 const state = ref('')
 const refundState = ref('')
+const benefit = ref('')
+const benefitLabels: Record<string, string> = {
+  granted: '已发放权益', revoked: '权益已撤销', conflict_pending: '已收款、权益待处理',
+  conflict_partial: '权益待处理 · 已部分退款', conflict_refunded: '冲突款已全额退回',
+  unconfirmed: '已收款、权益记录待核实',
+}
 const rows = ref<OrderRecord[]>([])
 const total = ref(0)
 const page = ref(0)
 const size = 30
-const filters = ref({ q: '', provider: '', state: '', refund_state: '' })
+const filters = ref({ q: '', provider: '', state: '', refund_state: '', benefit: '' })
 type RefundAction = 'direct' | 'approve' | 'reject' | 'retry'
 const labels = { direct: '发起退款', approve: '同意退款', reject: '拒绝申请', retry: '重试原路退款' }
 const draft = ref<{row: OrderRecord; item?: Refund; action: RefundAction} | null>(null)
@@ -62,8 +69,14 @@ async function load(next: number) {
 }
 function searchOrders() {
   draft.value = null
-  filters.value = { q: search.value.trim(), provider: provider.value, state: state.value, refund_state: refundState.value }
+  filters.value = { q: search.value.trim(), provider: provider.value, state: state.value, refund_state: refundState.value, benefit: benefit.value }
   void load(0)
+}
+function openOrder(id: string) {
+  view.value = 'orders'
+  search.value = id
+  provider.value = state.value = benefit.value = refundState.value = ''
+  searchOrders()
 }
 async function edit(row: OrderRecord, action: RefundAction, item?: Refund) {
   draft.value = { row, action, item }
@@ -108,13 +121,14 @@ onMounted(() => load(0))
     <button :aria-pressed="view === 'orders'" @click="view = 'orders'">全部订单</button>
     <button :aria-pressed="view === 'reconciliation'" @click="view = 'reconciliation'">日终对账</button>
   </div>
-  <PaymentReconciliation v-if="view === 'reconciliation'" :can-manage="canManage" />
+  <PaymentReconciliation v-if="view === 'reconciliation'" :can-manage="canManage" @open-order="openOrder" />
   <section v-else class="panel billing-panel" aria-label="平台订单列表">
     <div class="panel-title"><b>订单管理</b><button class="btn secondary small" :disabled="loading || working" @click="load(page)">刷新</button></div>
     <form class="billing-form" @submit.prevent="searchOrders">
       <label>搜索订单<input v-model="search" maxlength="160" placeholder="订单号、渠道流水号或工作空间 ID"></label>
       <label>支付渠道<select v-model="provider"><option value="">全部渠道</option><option v-for="(label, code) in channels" :key="code" :value="code">{{ label }}</option></select></label>
       <label>订单状态<select v-model="state"><option value="">全部状态</option><option v-for="item in states" :key="item" :value="item">{{ stateLabel(item) }}</option></select></label>
+      <label>会员权益<select v-model="benefit"><option value="">全部权益状态</option><option value="pending">已收款、权益待处理</option><option value="conflict_partial">冲突款已部分退款</option><option value="conflict_refunded">冲突款已全额退回</option><option value="granted">已发放权益</option><option value="revoked">权益已撤销</option></select></label>
       <label>退款状态<select v-model="refundState"><option value="">全部退款状态</option><option v-for="(label, code) in refundLabels" :key="code" :value="code">{{ label }}</option></select></label>
       <button class="btn primary">查询</button>
     </form>
@@ -138,7 +152,7 @@ onMounted(() => load(0))
           <td v-if="canReadUsers">{{ row.buyer?.name ?? '未记录' }}<small>{{ row.buyer?.email }}</small></td>
           <td>{{ channels[row.provider] ?? row.provider }}<small>{{ row.provider_reference }}</small></td>
           <td>{{ amountLabel(row.amount_minor, row.currency, row.currency_exponent) }}<small v-if="row.refunded_minor">已退 {{ amountLabel(row.refunded_minor, row.currency, row.currency_exponent) }}</small></td>
-          <td>{{ stateLabel(row.state) }}</td>
+          <td>{{ stateLabel(row.state) }}<small v-if="benefitLabels[row.benefit_status]"><b>{{ benefitLabels[row.benefit_status] }}</b></small><small v-if="row.subscription_id">权益周期 {{ row.subscription_id }}</small></td>
           <td>
             <div v-for="item in row.refunds" :key="item.id" class="refund-record">
               <b>{{ refundLabels[item.state] }} · {{ amountLabel(item.amount_minor, row.currency, row.currency_exponent) }}</b>
@@ -162,7 +176,7 @@ onMounted(() => load(0))
         <button class="btn secondary small" :disabled="(page + 1) * size >= total" @click="load(page + 1)">下一页</button>
       </div>
     </template>
-    <p v-else>{{ filters.q || filters.provider || filters.state || filters.refund_state ? '没有符合条件的订单。' : '暂无订单。' }}</p>
+    <p v-else>{{ filters.q || filters.provider || filters.state || filters.refund_state || filters.benefit ? '没有符合条件的订单。' : '暂无订单。' }}</p>
   </section>
 </template>
 

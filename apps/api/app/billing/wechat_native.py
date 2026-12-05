@@ -45,8 +45,11 @@ class NativeProvider:
             if refund.provider_reference and refund.provider_reference != reference:
                 raise ValueError("refund reference mismatch")
             state = result["status"]
+            accepted = _event_time(result["create_time"]) if result.get("create_time") else None
             if state in {"PROCESSING", "ABNORMAL"}:
                 refund.provider_reference = reference
+                if accepted:
+                    refund.accepted_at = accepted
                 message = (
                     "微信已受理，等待退款结果" if state == "PROCESSING"
                     else "微信退款异常，请在商户平台核对"
@@ -55,14 +58,17 @@ class NativeProvider:
             if state not in {"SUCCESS", "CLOSED"}:
                 raise ValueError("unknown refund status")
             success = state == "SUCCESS"
-            return ProviderEvent(
+            event = ProviderEvent(
                 event_id=f"wx-refund:{refund.id.hex}:{state}",
                 kind="refund.succeeded" if success else "refund.failed",
                 merchant_id=self.merchant_id, order_id=order.id, refund_id=refund.id,
                 amount_minor=refund.amount_minor, currency=order.currency,
                 provider_reference=reference,
                 occurred_at=_event_time(result["success_time" if success else "create_time"]),
-            ), ""
+            )
+            if accepted:
+                refund.accepted_at = accepted
+            return event, ""
         except (ValueError, KeyError, TypeError, AttributeError):
             raise HTTPException(502, detail="微信退款结果与原订单不一致，请查询原退款单") from None
 

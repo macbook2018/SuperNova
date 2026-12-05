@@ -1,5 +1,6 @@
-"""Tenant billing statements, invoice requests and simulator settlement-day reconciliation."""
+"""Tenant billing statements, invoice requests and merchant settlement-day reconciliation."""
 
+import os
 from collections import defaultdict
 from datetime import UTC, date, datetime, time, timedelta
 from uuid import UUID
@@ -8,8 +9,10 @@ from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.billing.merchant_statements import StatementError, fetch_statement
 from app.billing.money import currency_minor_unit_exponent
-from app.billing.payment_provider import wallet_mode
+from app.billing.payment_provider import get_payment_provider, wallet_mode
+from app.billing.statement_csv import BEIJING
 from app.core.config import get_settings
 from app.models.billing import (
     BillingLedgerAccount,
@@ -22,6 +25,7 @@ from app.models.finance import InvoiceRequest, PaymentDifference
 from app.models.payments import PaymentOrder, PaymentRefund, SimulatorRecord
 
 SOURCE = "simulator_statement_v1"
+LIVE_SOURCE = "merchant_statement_v1"
 SETTLED_ORDERS = ("paid", "partially_refunded", "refunded")
 
 
@@ -308,14 +312,16 @@ def _local_row(order: PaymentOrder, refund: PaymentRefund | None = None) -> dict
         "journal_id": str(journal) if journal else None,
         "original_transaction_id": str(order.payment_tx_id) if order.payment_tx_id else None,
         "current_refunded_minor": order.refunded_minor,
+        "original_provider_reference": order.provider_reference,
+        "mode": "sandbox" if order.provider == "simulator" else "live",
         "benefit_conflict": bool(
             order.pricing_snapshot.get("benefit_status") == "conflict" and order.state != "refunded"
         ),
     }
 
 
-def _local_statement(db: Session, merchant_id: str, start: datetime, end: datetime) -> dict:
-    scope = (PaymentOrder.provider == "simulator", PaymentOrder.merchant_id == merchant_id)
+def _local_statement(db, provider, merchant_id, start, end):
+    scope = (PaymentOrder.provider == provider, PaymentOrder.merchant_id == merchant_id)
     rows = {}
     for order in db.scalars(
         select(PaymentOrder).where(
@@ -326,14 +332,16 @@ def _local_statement(db: Session, merchant_id: str, start: datetime, end: dateti
         )
     ):
         rows["payment", str(order.id)] = _local_row(order)
+    refund_time = (func.coalesce(PaymentRefund.accepted_at, PaymentRefund.refunded_at)
+                   if provider == "wechat_native" else PaymentRefund.refunded_at)
     for order, refund in db.execute(
         select(PaymentOrder, PaymentRefund)
         .join(PaymentRefund, PaymentRefund.order_id == PaymentOrder.id)
         .where(
             *scope,
             PaymentRefund.state == "refunded",
-            PaymentRefund.refunded_at >= start,
-            PaymentRefund.refunded_at < end,
+            refund_time >= start,
+            refund_time < end,
         )
     ):
         rows["refund", str(refund.id)] = _local_row(order, refund)
@@ -395,7 +403,7 @@ def _journal_errors(kind, reference_id, row, journal) -> list[str]:
         kind,
         reference_id,
         row["currency"],
-        "sandbox",
+        row["mode"],
     ):
         errors.append("journal_reference_mismatch")
     if journal["order_id"] != row["order_id"] or (
@@ -426,18 +434,38 @@ def _totals():
     }
 
 
-def reconcile_day(db: Session, actor_user_id: UUID, business_date: date) -> dict:
-    """Persist a new, immutable comparison for this UTC settlement day on every run."""
-    if business_date > datetime.now(UTC).date():
-        raise _error(422, "invalid_business_date", "对账日期不能晚于当前 UTC 日期")
-    start = datetime.combine(business_date, time.min, tzinfo=UTC)
-    end = start + timedelta(days=1)
-    merchant = get_settings().payment_simulator_merchant.strip()
-    if not merchant:
-        raise _error(409, "simulator_merchant_missing", "需要指定测试商户才能核对其渠道流水")
-    # The simulator's own settled operations are written before and independently of callbacks.
-    external = _provider_statement(db, merchant, start, end)
-    local = _local_statement(db, merchant, start, end)
+def _known_orders(db, provider, merchant, candidates):
+    # Even an unpaid or out-of-period local order can be opened from a channel-only difference.
+    order_ids = set()
+    for order_id in candidates:
+        try:
+            order_ids.add(UUID(order_id))
+        except (ValueError, TypeError):
+            pass
+    if not order_ids:
+        return set()
+    return {
+        str(value)
+        for value in db.scalars(
+            select(PaymentOrder.id).where(
+                PaymentOrder.id.in_(order_ids),
+                PaymentOrder.provider == provider,
+                PaymentOrder.merchant_id == merchant,
+            )
+        )
+    }
+
+
+def compare_statement(db, provider, merchant, start, end, external):
+    """Read orders and journals in the same snapshot. Never post balances or grant benefits."""
+    local = _local_statement(db, provider, merchant, start, end)
+    owners = defaultdict(set)
+    for key, entries in external.items():
+        for entry in entries:
+            owners[key[0], entry["provider_reference"]].add(key)
+    known = _known_orders(
+        db, provider, merchant, (e["order_id"] for entries in external.values() for e in entries)
+    )
     journals = _journals(db, local)
     totals = defaultdict(_totals)
     differences = []
@@ -451,8 +479,10 @@ def reconcile_day(db: Session, actor_user_id: UUID, business_date: date) -> dict
         errors = []
         if not rows:
             errors.append("provider_entry_missing")
-        elif len(rows) > 1:
+        elif len(rows) > 1 or any(len(owners[kind, e["provider_reference"]]) > 1 for e in rows):
             errors.append("multiple_provider_entries")
+        if any(e.get("channel_refund_state", "SUCCESS") != "SUCCESS" for e in rows):
+            errors.append("channel_refund_unconfirmed")
         if row is None:
             errors.append("internal_entry_missing")
         else:
@@ -460,12 +490,18 @@ def reconcile_day(db: Session, actor_user_id: UUID, business_date: date) -> dict
             for field in ("amount_minor", "currency", "provider_reference", "order_id"):
                 if any(item[field] != row[field] for item in rows):
                     errors.append(field + "_mismatch")
+            if any(
+                e.get("original_provider_reference", row["original_provider_reference"])
+                != row["original_provider_reference"]
+                for e in rows
+            ):
+                errors.append("original_trade_mismatch")
             journal = journals.get(row["journal_id"])
             errors.extend(_journal_errors(kind, reference_id, row, journal))
             row["journal"] = journal
             if row["current_refunded_minor"] != row["settled_refund_total_minor"]:
                 errors.append("order_refund_total_mismatch")
-            if row["benefit_conflict"]:
+            if row["benefit_conflict"] and provider == "simulator":
                 errors.append("subscription_benefit_conflict")
         if errors:
             differences.append(
@@ -476,6 +512,9 @@ def reconcile_day(db: Session, actor_user_id: UUID, business_date: date) -> dict
                         "reasons": errors,
                         "provider_rows": rows,
                         "local_rows": [row] if row else [],
+                        "order_id": row["order_id"]
+                        if row
+                        else next((e["order_id"] for e in rows if e["order_id"] in known), None),
                     },
                 )
             )
@@ -495,7 +534,7 @@ def reconcile_day(db: Session, actor_user_id: UUID, business_date: date) -> dict
     orphans = db.scalars(
         select(BillingLedgerTransaction).where(
             BillingLedgerTransaction.kind.in_(("payment", "refund")),
-            BillingLedgerTransaction.mode == "sandbox",
+            BillingLedgerTransaction.mode == ("sandbox" if provider == "simulator" else "live"),
             BillingLedgerTransaction.created_at >= start,
             BillingLedgerTransaction.created_at < end,
             ~select(PaymentOrder.id)
@@ -507,33 +546,108 @@ def reconcile_day(db: Session, actor_user_id: UUID, business_date: date) -> dict
         )
     )
     for tx in orphans:
+        evidence = tx.metadata_json
+        try:
+            owner = db.get(PaymentOrder, UUID(evidence.get("order_id") or ""))
+        except ValueError:
+            owner = None
+        if owner and (owner.provider != provider or owner.merchant_id != merchant):
+            continue
+        if (
+            not owner
+            and provider != "simulator"
+            and (evidence.get("provider"), evidence.get("merchant_id")) != (provider, merchant)
+        ):
+            continue
         differences.append(
             PaymentDifference(
                 kind=tx.kind,
                 reference_id=tx.reference_id or str(tx.id),
                 evidence={
                     "reasons": ["orphan_journal"],
+                    "order_id": str(owner.id) if owner else None,
                     "provider_rows": [],
                     "local_rows": [{"journal_id": str(tx.id), "currency": tx.currency}],
                 },
             )
         )
+    return {
+        "source_count": sum(map(len, external.values())),
+        "local_count": len(local),
+        "totals": dict(totals),
+        "matched": matched,
+        "difference_count": len(differences),
+    }, differences
+
+
+def reconcile_day(
+    db: Session,
+    actor_user_id: UUID,
+    business_date: date,
+    provider="simulator",
+    merchant_id: str | None = None,
+):
+    zone = UTC if provider == "simulator" else BEIJING
+    if business_date > datetime.now(zone).date():
+        raise _error(422, "invalid_business_date", "对账日期不能晚于渠道当地日期")
+    start = datetime.combine(business_date, time.min, tzinfo=zone).astimezone(UTC)
+    end = start + timedelta(days=1)
+    merchant = ""
+    statement_hash = None
+    status, message = "verified", ""
+    try:
+        if provider == "simulator":
+            merchant = get_settings().payment_simulator_merchant.strip()
+            if not merchant:
+                raise _error(
+                    409, "simulator_merchant_missing", "需要指定测试商户才能核对其渠道流水"
+                )
+            if merchant_id and merchant != merchant_id:
+                raise StatementError("merchant_unavailable", "当前测试商户与所选商户不符")
+            external = _provider_statement(db, merchant, start, end)
+        else:
+            merchant = os.getenv(
+                "SUPERNOVA_WECHAT_MCH_ID"
+                if provider == "wechat_native"
+                else "SUPERNOVA_ALIPAY_SELLER_ID",
+                "",
+            ).strip()
+            try:
+                client = get_payment_provider(provider)
+            except HTTPException as exc:
+                raise StatementError("not_configured", str(exc.detail)) from None
+            merchant = client.merchant_id
+            if merchant_id and merchant != merchant_id:
+                raise StatementError("merchant_unavailable", "当前渠道凭据未覆盖所选商户")
+            statement = fetch_statement(client, business_date)
+            external, statement_hash = statement.rows, statement.sha256
+        report, differences = compare_statement(db, provider, merchant, start, end, external)
+    except StatementError as exc:
+        status, message = exc.status, exc.message
+        report = {
+            "source_count": None,
+            "local_count": None,
+            "totals": {},
+            "difference_count": None,
+            "matched": [],
+        }
+        differences = []
     run = BillingReconciliationRun(
         period_start=start,
         period_end=end,
         created_by_user_id=actor_user_id,
         completed_at=datetime.now(UTC),
-        status="needs_review" if differences else "completed",
+        status="needs_review" if differences or status != "verified" else "completed",
         report_json={
-            "source": SOURCE,
+            **report,
+            "source": SOURCE if provider == "simulator" else LIVE_SOURCE,
             "business_date": business_date.isoformat(),
-            "provider": "simulator",
-            "merchant_id": merchant,
-            "source_count": sum(map(len, external.values())),
-            "local_count": len(local),
-            "totals": dict(totals),
-            "difference_count": len(differences),
-            "matched": matched,
+            "provider": provider,
+            "merchant_id": merchant_id or merchant,
+            "timezone": str(zone),
+            "statement_status": status,
+            "statement_message": message,
+            "statement_sha256": statement_hash,
         },
     )
     db.add(run)
@@ -554,19 +668,38 @@ def _summary(run: BillingReconciliationRun) -> dict:
 def list_reports(db: Session, *, limit: int = 50) -> list[dict]:
     runs = db.scalars(
         select(BillingReconciliationRun)
-        .where(BillingReconciliationRun.report_json["source"].as_string() == SOURCE)
+        .where(
+            BillingReconciliationRun.report_json["source"].as_string().in_((SOURCE, LIVE_SOURCE))
+        )
         .order_by(BillingReconciliationRun.created_at.desc(), BillingReconciliationRun.id.desc())
         .limit(limit)
     )
     return [_summary(run) for run in runs]
 
 
-def _difference_view(row: PaymentDifference) -> dict:
+def _difference_view(row: PaymentDifference, known=()) -> dict:
     return {
         "id": row.id,
         "kind": row.kind,
         "reference_id": row.reference_id,
         **row.evidence,
+        "order_id": row.evidence.get("order_id")
+        or next(
+            (
+                entry["order_id"]
+                for entry in row.evidence.get("local_rows", [])
+                if entry.get("order_id")
+            ),
+            None,
+        )
+        or next(
+            (
+                entry["order_id"]
+                for entry in row.evidence.get("provider_rows", [])
+                if entry.get("order_id") in known
+            ),
+            None,
+        ),
         "reviewed_at": row.reviewed_at,
         "reviewed_by_user_id": row.reviewed_by_user_id,
         "review_note": row.review_note,
@@ -575,17 +708,28 @@ def _difference_view(row: PaymentDifference) -> dict:
 
 def get_report(db: Session, run_id: UUID) -> dict:
     run = db.get(BillingReconciliationRun, run_id)
-    if run is None or run.report_json.get("source") != SOURCE:
+    if run is None or run.report_json.get("source") not in (SOURCE, LIVE_SOURCE):
         raise _error(404, "payment_reconciliation_not_found", "此支付对账记录不存在")
     rows = db.scalars(
         select(PaymentDifference)
         .where(PaymentDifference.run_id == run_id)
         .order_by(PaymentDifference.kind, PaymentDifference.reference_id)
     )
+    rows = list(rows)
+    missing_ids = (
+        entry["order_id"]
+        for row in rows
+        if not row.evidence.get("order_id")
+        for entry in row.evidence.get("provider_rows", [])
+        if entry.get("order_id")
+    )
+    known = _known_orders(
+        db, run.report_json["provider"], run.report_json["merchant_id"], missing_ids
+    )
     return {
         **_summary(run),
         "matched": run.report_json["matched"],
-        "differences": [_difference_view(row) for row in rows],
+        "differences": [_difference_view(row, known) for row in rows],
     }
 
 
