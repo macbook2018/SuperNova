@@ -8,10 +8,12 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import jwt
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import Field, field_validator
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.api import inbox
 from app.api.api_keys import _create_record
@@ -32,7 +34,7 @@ from app.inbox.service import (
 from app.models.catalog import Persona
 from app.models.identity import Tenant
 from app.models.inbox import Conversation, ConversationMessage, InboxSource
-from app.models.web_site import WebSite
+from app.models.web_site import WebSite, WebVisitorMigration
 from app.web_chat.limits import limit
 
 router = APIRouter(tags=["网页客服"])
@@ -167,21 +169,110 @@ def asset(filename: str):
     return FileResponse(ASSETS / filename)
 
 
+ACCESS_TTL = timedelta(minutes=15)
+RESUME_TTL = timedelta(days=7)
+RESUME_COOKIE = "sn_web_resume"
+
+
+def visitor_claims(token: str, audience: str, site: WebSite):
+    try:
+        claims = jwt.decode(
+            token,
+            get_settings().jwt_secret,
+            algorithms=["HS256"],
+            audience=audience,
+            issuer="supernova",
+            options={"require": ["exp", "sid", "sub", "cid"]},
+        )
+        if UUID(claims["sid"]) != site.id:
+            raise ValueError
+        return str(UUID(claims["sub"])), str(UUID(claims["cid"])), claims["exp"]
+    except (jwt.InvalidTokenError, ValueError, KeyError, TypeError):
+        raise error(401, "invalid_visitor", "访客凭证已失效") from None
+
+
+def signed_visitor(site, visitor_id, conversation_id, audience, expires):
+    return jwt.encode(
+        {
+            "iss": "supernova",
+            "aud": audience,
+            "sid": str(site.id),
+            "sub": visitor_id,
+            "cid": conversation_id,
+            "exp": expires,
+        },
+        get_settings().jwt_secret,
+        algorithm="HS256",
+    )
+
+
+def migration_deadline(db, site_id, vid, cid, expiry, now):
+    # Concurrent tabs and later API processes must see the first deadline.
+    identity_hash = hash_secret(f"{vid}:{cid}")
+    insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
+    db.execute(
+        insert(WebVisitorMigration)
+        .values(
+            site_id=site_id,
+            identity_hash=identity_hash,
+            resume_until=min(expiry, int((now + RESUME_TTL).timestamp())),
+        )
+        .on_conflict_do_nothing(index_elements=["site_id", "identity_hash"])
+    )
+    deadline = db.get(WebVisitorMigration, (site_id, identity_hash)).resume_until
+    db.commit()
+    if now.timestamp() >= deadline:
+        raise error(401, "invalid_visitor", "旧版会话续接期已结束")
+    return datetime.fromtimestamp(min(expiry, deadline), UTC)
+
+
 @router.post("/web-chat/{sid}/session")
-def session(site: Site, db: DatabaseSession):
+def session(site: Site, db: DatabaseSession, request: Request, response: Response):
     limit(site.id, "session")
     policy = recording_policy(db, site.tenant_id)
     if not policy or not policy.enabled:
         raise error(409, "recording_disabled", "此站点尚未开放咨询")
-    claims = {
-        "iss": "supernova",
-        "aud": "web-visitor",
-        "sid": str(site.id),
-        "sub": str(uuid4()),
-        "cid": str(uuid4()),
-        "exp": datetime.now(UTC) + timedelta(days=policy.retention_days),
-    }
-    return {"token": jwt.encode(claims, get_settings().jwt_secret, algorithm="HS256")}
+
+    mode = request.headers.get("x-web-session")
+    now = datetime.now(UTC)
+    resume_expires = now + RESUME_TTL
+    legacy = request.headers.get("authorization", "").removeprefix("Bearer ")
+    pending_matches = False
+    if mode == "resume":
+        vid, cid, expiry = visitor_claims(
+            request.cookies.get(RESUME_COOKIE, ""), "web-resume", site
+        )
+        resume_expires = datetime.fromtimestamp(expiry, UTC)
+        if legacy:
+            # A second tab can still have the old pending format after the first
+            # tab removed the shared legacy token from localStorage.
+            try:
+                old_vid, old_cid, _ = visitor_claims(legacy, "web-visitor", site)
+                pending_matches = (old_vid, old_cid) == (vid, cid)
+            except HTTPException:
+                pending_matches = False
+    elif mode == "migrate":
+        # Accept the pre-split credential only at this exchange endpoint.
+        vid, cid, expiry = visitor_claims(legacy, "web-visitor", site)
+        resume_expires = migration_deadline(db, site.id, vid, cid, expiry, now)
+    elif mode in (None, "start"):
+        vid, cid = str(uuid4()), str(uuid4())
+    else:
+        raise error(400, "invalid_web_session", "未知的访客会话操作")
+
+    # A custom header requires a preflight on cross-origin browser requests.
+    if mode in ("start", "migrate"):
+        resume = signed_visitor(site, vid, cid, "web-resume", resume_expires)
+        max_age = int((resume_expires - now).total_seconds())
+        # Python 3.12 SimpleCookie does not support the Partitioned attribute.
+        response.headers.append(
+            "Set-Cookie",
+            f"{RESUME_COOKIE}={resume}; Path=/web-chat/{site.id}/session; Max-Age={max_age}; "
+            "Secure; HttpOnly; SameSite=None; Partitioned",
+        )
+    response.headers["Cache-Control"] = "no-store"
+    access = signed_visitor(site, vid, cid, "web-access", min(now + ACCESS_TTL, resume_expires))
+    return {"token": access, "conversation_id": cid, "legacy_pending_matches": pending_matches}
 
 
 @dataclass(frozen=True)
@@ -193,23 +284,10 @@ class Visitor:
 
 
 def visitor(site: Site, db: DatabaseSession, authorization: Annotated[str, Header()] = ""):
-    try:
-        scheme, _, token = authorization.partition(" ")
-        if scheme.lower() != "bearer":
-            raise ValueError
-        claims = jwt.decode(
-            token,
-            get_settings().jwt_secret,
-            algorithms=["HS256"],
-            audience="web-visitor",
-            issuer="supernova",
-            options={"require": ["exp"]},
-        )
-        if UUID(claims["sid"]) != site.id:
-            raise ValueError
-        vid, cid = str(UUID(claims["sub"])), str(UUID(claims["cid"]))
-    except (jwt.InvalidTokenError, ValueError, KeyError, TypeError):
-        raise error(401, "invalid_visitor", "访客凭证已失效") from None
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer":
+        raise error(401, "invalid_visitor", "访客凭证已失效")
+    vid, cid, _ = visitor_claims(token, "web-access", site)
     source = inbox.get_source(db, "Bearer " + decrypt_provider_api_key(site.source_secret))
     if (source.tenant_id, source.source_id) != (site.tenant_id, site.id):
         raise error(403, "invalid_site_source", "站点来源不可用")
