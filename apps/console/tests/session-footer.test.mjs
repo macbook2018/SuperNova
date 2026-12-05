@@ -227,9 +227,13 @@ test('parallel tabs do not reuse a one-time refresh token', async t => {
       await bothRejected.promise
       return { json: rotated }
     }
-    if (deny && path === '/usage/summary' && req.headers().authorization === 'Bearer ' + session.access_token) {
-      if (++rejects === 2) bothRejected.open()
-      return unauthorized
+    if (deny && path === '/usage/summary') {
+      if (req.headers().authorization === 'Bearer ' + session.access_token) {
+        if (++rejects === 2) bothRejected.open()
+        return unauthorized
+      }
+      assert.equal(req.headers().authorization, 'Bearer ' + rotated.access_token)
+      return { json: { ...summary, current_month: { ...totals, total_tokens: 77 } } }
     }
   })
   const other = await page.context().newPage()
@@ -237,7 +241,7 @@ test('parallel tabs do not reuse a one-time refresh token', async t => {
   await Promise.all([page.waitForLoadState('networkidle'), other.waitForLoadState('networkidle')])
   deny = true
   await Promise.all([page, other].map(tab => tab.getByRole('navigation').getByRole('button', { name: '数据看板' }).click()))
-  await Promise.all([page, other].map(tab => tab.waitForLoadState('networkidle')))
+  await Promise.all([page, other].map(tab => tab.getByRole('article', { name: '本月 Token 消耗' }).getByText('77', { exact: true }).waitFor()))
   assert.equal(rotations, 1)
   for (const tab of [page, other]) {
     assert.equal(await tab.locator('.app-shell').isVisible(), true)
