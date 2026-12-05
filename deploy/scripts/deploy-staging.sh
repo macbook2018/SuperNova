@@ -216,6 +216,23 @@ wait_for_service_health wecom-worker
 wait_for_url "http://127.0.0.1:18082/health/ready" "API"
 wait_for_url "http://127.0.0.1:18083/healthz" "Console"
 
+python3 - <<'PY'
+import json
+from urllib.request import urlopen
+
+with urlopen("http://127.0.0.1:18082/openapi.json", timeout=10) as response:
+    paths = json.load(response)["paths"]
+for path, method in (
+    ("/inbox/settings", "put"),
+    ("/inbox/conversations", "get"),
+    ("/inbox/conversations/{cid}/messages", "get"),
+    ("/v1/chat/completions", "post"),
+):
+    if method not in paths.get(path, {}):
+        raise SystemExit(f"Missing deployed chat operation: {method.upper()} {path}")
+print("Verified deployed chat, recording settings, conversation list and message history.")
+PY
+
 printf '%s\n' "$TAG" > .last_successful_tag.tmp
 mv .last_successful_tag.tmp .last_successful_tag
 ln -sfn "$release" .current-images.env

@@ -137,9 +137,44 @@ def wechat_rows(raw: bytes, day: date, merchant: str):
     raise StatementFormatError("微信交易账单缺少汇总行")
 
 
+def _alipay_summary(rows, header, count_column):
+    """Sum store rows once. If the export includes a total row, cross-check it."""
+    refund_column = next(
+        (header.index(key) for key in ("退款笔数", "退款订单总笔数") if key in header), None
+    )
+    columns = [count_column] if refund_column is None else [count_column, refund_column]
+    summed = [0] * len(columns)
+    has_subtotal = False
+    total = None
+    for values in rows:
+        if values[0].startswith("#"):
+            continue
+        if any(i >= len(values) or not re.fullmatch(r"[0-9]{1,12}", values[i]) for i in columns):
+            raise StatementFormatError("支付宝汇总笔数格式无效")
+        counts = tuple(int(values[i]) for i in columns)
+        if any(value in {"合计", "总计"} for value in values):
+            if total is not None:
+                raise StatementFormatError("支付宝账单含重复汇总合计")
+            total = counts
+        else:
+            has_subtotal = True
+            for i, count in enumerate(counts):
+                summed[i] += count
+    if not has_subtotal and total is None:
+        raise StatementFormatError("支付宝账单汇总缺少笔数记录")
+    if has_subtotal:
+        if total is not None and total != tuple(summed):
+            raise StatementFormatError("支付宝账单汇总合计与分项笔数不符")
+        return tuple(summed)
+    return total
+
+
 def alipay_rows(raw: bytes, day: date, merchant: str):
     grouped = defaultdict(list)
     details = 0
+    summary = None
+    incomplete_detail = False
+    payments = refunds = 0
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         entries = [
             f
@@ -150,9 +185,27 @@ def alipay_rows(raw: bytes, day: date, merchant: str):
             raise StatementFormatError("支付宝账单超出读取上限")
         for entry in entries:
             header = None
-            for values in _rows(archive.read(entry)):
+            ended = False
+            before = {"交易": payments, "退款": refunds}
+            rows = _rows(archive.read(entry))
+            for values in rows:
                 first = values[0]
                 if first.startswith("#"):
+                    footer = re.match(
+                        r"^#\s*(交易|退款)(?:总笔数|合计[（(]笔[）)])\s*[:：]\s*"
+                        r"([0-9]{1,12})\s*笔?(?:$|[,，\s])",
+                        first,
+                    )
+                    if footer and header is not None:
+                        kind, count = footer.groups()
+                        observed = (payments if kind == "交易" else refunds) - before[kind]
+                        if int(count) != observed:
+                            raise StatementFormatError(
+                                f"支付宝明细尾部{kind}笔数不一致（汇总 {int(count)} 笔，"
+                                f"明细 {observed} 笔）"
+                            )
+                    if header is not None and "业务明细列表结束" in first:
+                        ended = True
                     if first.startswith(("#账号", "#商户号")):
                         ids = re.findall(r"(?<!\d)2088\d{12}(?!\d)", first)
                         if ids and merchant not in ids:
@@ -160,7 +213,20 @@ def alipay_rows(raw: bytes, day: date, merchant: str):
                     continue
                 if header is None:
                     if "支付宝交易号" not in values:
-                        continue  # The business summary CSV contains no transaction columns.
+                        count_column = next(
+                            (
+                                i
+                                for i, key in enumerate(values)
+                                if key in {"交易笔数", "交易总笔数", "交易订单总笔数"}
+                            ),
+                            None,
+                        )
+                        if count_column is not None:
+                            if summary is not None:
+                                raise StatementFormatError("支付宝账单含重复汇总表")
+                            summary = _alipay_summary(rows, values, count_column)
+                            break
+                        continue
                     header = [
                         v.replace("商家订单号", "商户订单号")
                         .replace("（元）", "")
@@ -180,6 +246,8 @@ def alipay_rows(raw: bytes, day: date, merchant: str):
                         raise StatementFormatError("支付宝业务明细表头无效")
                     details += 1
                     continue
+                if ended:
+                    raise StatementFormatError("支付宝明细结束标记后含交易记录")
                 if len(values) > len(header):
                     raise StatementFormatError("支付宝账单明细列数无效")
                 row = dict(zip(header, values + [""] * (len(header) - len(values)), strict=True))
@@ -189,6 +257,10 @@ def alipay_rows(raw: bytes, day: date, merchant: str):
                 kind = row["业务类型"]
                 if kind not in {"交易", "收款", "退款"}:
                     raise StatementFormatError("支付宝账单含未支持的业务类型")
+                if kind == "退款":
+                    refunds += 1
+                else:
+                    payments += 1
                 refund = row["退款批次号"] if kind == "退款" else ""
                 _append(
                     grouped,
@@ -201,6 +273,20 @@ def alipay_rows(raw: bytes, day: date, merchant: str):
                     row["订单金额"],
                     original=trade if kind == "退款" else None,
                 )
+            if header is not None and not ended:
+                incomplete_detail = True
     if not details:
         raise StatementFormatError("支付宝账单缺少交易明细文件")
+    if summary is None:
+        if incomplete_detail:
+            raise StatementFormatError("支付宝账单无法确认明细完整，缺少汇总笔数和结束标记")
+    else:
+        actual = (payments + refunds,) if len(summary) == 1 else (payments, refunds)
+        for label, expected, observed in zip(
+            ("",) if len(summary) == 1 else ("收款", "退款"), summary, actual, strict=True
+        ):
+            if expected != observed:
+                raise StatementFormatError(
+                    f"支付宝账单{label}笔数不一致（汇总 {expected} 笔，明细 {observed} 笔）"
+                )
     return grouped

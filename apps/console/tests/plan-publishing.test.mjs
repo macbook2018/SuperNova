@@ -508,7 +508,15 @@ test('finance reviews statement availability, four discrepancies and the linked 
   await button(page,'执行对账').click()
   await page.getByRole('status').filter({hasText:'账单获取失败'}).waitFor()
   assert.equal(await page.getByText('无差异',{exact:true}).count(),0)
-  report = {...base,statement_status:'verified',status:'completed'}
+  const mismatch = '支付宝账单笔数不一致（汇总 1 笔，明细 0 笔）'
+  report = {...base,statement_status:'invalid_statement',statement_message:mismatch}
+  await button(page,'执行对账').click()
+  await page.getByRole('status').filter({hasText:'账单校验失败'}).waitFor()
+  await page.getByRole('row').filter({hasText:mismatch}).waitFor()
+  await page.locator('section').filter({has:page.getByText(base.business_date+' 对账报告')})
+    .getByText(mismatch,{exact:true}).waitFor()
+  assert.equal(await page.getByText('无差异',{exact:true}).count(),0)
+  report = {...base,statement_status:'verified',status:'completed',source_count:0,local_count:0}
   await button(page,'执行对账').click()
   await page.getByRole('status').filter({hasText:'无差异'}).waitFor()
   report = {...base,statement_status:'verified',differences:diffs}

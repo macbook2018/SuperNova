@@ -20,6 +20,7 @@ from app.api.chat_import import router as chat_import_router
 from app.api.embedding_models import router as embedding_models_router
 from app.api.gateway import router as gateway_router
 from app.api.health import router as health_router
+from app.api.inbox import router as inbox_router
 from app.api.knowledge import router as knowledge_router
 from app.api.knowledge_rerank import router as knowledge_rerank_router
 from app.api.membership_grants import router as membership_grants_router
@@ -31,16 +32,18 @@ from app.api.platform_operations import router as platform_operations_router
 from app.api.runtime_internal import router as runtime_internal_router
 from app.api.usage import router as usage_router
 from app.api.wecom_kf import router as wecom_kf_router
-from app.billing.refund_workflow import refund_lifespan
 from app.core.config import get_settings
 from app.core.logging import configure_logging
+from app.inbox.astrbot import router as astrbot_inbox_router
+from app.inbox.retention import lifespan
+from app.web_chat.router import router as web_chat_router
 
 settings = get_settings()
 configure_logging(settings.log_level)
 logger = structlog.get_logger()
 
 app = FastAPI(
-    lifespan=refund_lifespan,
+    lifespan=lifespan,
     title=settings.app_name,
     version="0.4.0",
     description="SuperNova multi-tenant control plane and OpenAI-compatible gateway.",
@@ -53,6 +56,9 @@ app.include_router(runtime_internal_router)
 app.include_router(knowledge_router)
 app.include_router(knowledge_rerank_router)
 app.include_router(channel_accounts_router)
+app.include_router(inbox_router)
+app.include_router(web_chat_router)
+app.include_router(astrbot_inbox_router)
 app.include_router(chat_import_router)
 app.include_router(chat_analysis_router)
 app.include_router(auth_router)
@@ -144,6 +150,8 @@ async def request_id_middleware(request: Request, call_next):
     request.state.request_id = request_id
 
     response = await call_next(request)
+    if request.url.path.startswith("/web-chat/"):
+        response.headers["Cache-Control"] = "private, no-store"
     response.headers["X-Request-ID"] = request_id
     return response
 

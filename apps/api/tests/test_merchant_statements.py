@@ -34,7 +34,7 @@ PAID = datetime(2026, 1, 8, 15, 59, 58, tzinfo=UTC)
 REFUND = datetime(2026, 1, 8, 16, 0, 2, tzinfo=UTC)
 
 
-def bill(channel, merchant, rows):
+def bill(channel, merchant, rows, *, summary=None, detail=True, end_marker=True, footer=()):
     buf = io.StringIO(newline="")
     out = csv.writer(buf)
     if channel == "wechat_native":
@@ -91,11 +91,17 @@ def bill(channel, merchant, rows):
                 refund or "",
             ]
         )
-    out.writerow(["#业务明细列表结束"])
+    if end_marker:
+        out.writerow(["#业务明细列表结束"])
+    for line in footer:
+        out.writerow([line])
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, "w") as archive:
-        archive.writestr("汇总.csv", "交易笔数,交易总额\n0,0.00\n".encode("gb18030"))
-        archive.writestr("业务明细.csv", buf.getvalue().encode("gb18030"))
+        if summary is None:
+            summary = f"交易笔数,交易总额\n{len(rows)},0.00\n"
+        archive.writestr("汇总.csv", summary.encode("gb18030"))
+        if detail:
+            archive.writestr("业务明细.csv", buf.getvalue().encode("gb18030"))
     return stream.getvalue()
 
 
@@ -237,6 +243,40 @@ def test_signed_merchant_statement_matches_ledger_and_preserves_every_run(
         "provider_refunded_minor": 123,
         "local_refunded_minor": 123,
     }
+    if channel == "alipay_page":
+        empty_day = day - timedelta(days=1)
+        zero = bill(channel, provider.merchant_id, [])
+        files[str(empty_day)] = zero
+        clean = run(empty_day)
+        assert clean["status"] == "completed" and clean["statement_status"] == "verified"
+        assert clean["source_count"] == clean["local_count"] == clean["difference_count"] == 0
+
+        for options, reason in [
+            ({"summary": "交易笔数,交易总额\n1,0.00"}, "汇总 1 笔，明细 0 笔"),
+            ({"summary": "交易笔数,交易总额\n1,0.00", "end_marker": False}, "汇总 1 笔，明细 0 笔"),
+            ({"detail": False}, "缺少交易明细"),
+            ({"footer": ["#交易总笔数：1笔"]}, "尾部交易笔数不一致"),
+            ({"summary": "门店,交易笔数,退款笔数\nA,0,1\n合计,0,1"}, "退款笔数不一致"),
+            ({"summary": "交易笔数,交易总额\n"}, "汇总缺少"),
+            ({"summary": "", "end_marker": False}, "无法确认明细完整"),
+        ]:
+            files[str(empty_day)] = bill(channel, provider.merchant_id, [], **options)
+            invalid = run(empty_day)
+            saved = finance.get_report(db, invalid["id"])
+            assert saved["status"] == "needs_review"
+            assert saved["statement_status"] == "invalid_statement"
+            assert reason in saved["statement_message"]
+            assert saved["source_count"] is None and saved["difference_count"] is None
+        files[str(second)] = bill(
+            channel,
+            provider.merchant_id,
+            [refund_row],
+            summary="门店,交易笔数,退款笔数\nA,0,1\n合计,0,1",
+            footer=["#交易总笔数：0笔", "#退款总笔数：1笔"],
+        )
+        assert run(second)["status"] == "completed"
+        assert finance.get_report(db, clean["id"])["status"] == "completed"
+
     files[str(day)] = bill(channel, provider.merchant_id, [])
     local = run(day)["differences"][0]
     assert local["reasons"] == ["provider_entry_missing"] and local["order_id"] == str(order.id)

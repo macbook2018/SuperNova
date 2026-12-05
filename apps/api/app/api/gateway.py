@@ -61,6 +61,8 @@ from app.channels.gateway import (
 from app.core.config import get_settings
 from app.core.secret_encryption import decrypt_provider_api_key
 from app.core.security import hash_secret
+from app.inbox import context as inbox_context
+from app.inbox import service as inbox
 from app.knowledge.evidence import RAG_INTRO, answer_budget
 from app.knowledge.followup import MODE as FOLLOWUP_MODE
 from app.knowledge.followup import plan_followup
@@ -92,6 +94,8 @@ class GatewayPrincipal:
     channel: ChannelAccount | None = None
     channel_session_id: str | None = None
     direct_event_key: str | None = None
+    inbox_inbound_id: UUID | None = None
+    inbox_source: inbox.Source | None = None
 
 
 @dataclass(frozen=True)
@@ -1029,6 +1033,10 @@ def create_chat_completion(
     request_id = _request_id(request)
     channel = principal.channel
     raw_key = _validated_event_key(idempotency_key_header, request_id if channel is None else None)
+    if channel and payload.message_id:
+        raw_key = "native-" + hashlib.sha256(
+            json.dumps([payload.user, payload.message_id], ensure_ascii=False).encode()
+        ).hexdigest()
     if channel is None:
         if (
             payload.account_wxid
@@ -1063,6 +1071,14 @@ def create_chat_completion(
     if receipt.state == "succeeded":
         if silent:
             return Response(status_code=204, headers={"X-SuperNova-Channel-Result": "duplicate"})
+        if receipt.inbox_inbound_id:
+            try:
+                inbox.live_message(db, inbox.Source.channel(channel), receipt.inbox_inbound_id,
+                                   lock=False)
+            except HTTPException as exc:
+                if exc.status_code != 404:
+                    raise
+                raise channel_error("inbox_content_erased", "原回复已删除或过期", 410) from None
         cached = db.scalar(
             select(BillingReservation.response_json).where(
                 BillingReservation.tenant_id == channel.tenant_id,
@@ -1083,8 +1099,25 @@ def create_chat_completion(
         if silent:
             return Response(status_code=204, headers={"X-SuperNova-Channel-Result": reason})
         raise channel_error(reason, "此消息未满足渠道回复规则", 409)
-    actor = replace(principal, channel_session_id=session_id, direct_event_key=event_key)
     try:
+        source = inbox.Source.channel(channel)
+        group = payload.user.endswith("@chatroom")
+        speaker = payload.sender_profile
+        sender = speaker.wxid if speaker else payload.speaker
+        text = _message_text_content(payload.messages[-1])
+        inbound = inbox.receive(
+            db, source, payload.user, "group" if group else "private",
+            role="customer", text=text, sender_id=sender or ("unknown" if group else payload.user),
+            sender_name=(speaker.remark or speaker.nickname) if speaker else "",
+            event_id=event_key,
+        ) if text.strip() else None
+        inbound_id = inbound.id if inbound else None
+        if inbound:
+            inbound.billing_event_key = event_key
+            receipt.inbox_inbound_id = inbound_id
+        db.commit()
+        actor = replace(principal, channel_session_id=session_id, direct_event_key=event_key,
+                        inbox_inbound_id=inbound_id)
         return _gateway_chat(db, actor, payload, request_id, event_key)
     except HTTPException as exc:
         db.rollback()
@@ -1223,6 +1256,22 @@ def _gateway_chat(
         )
 
     check_trial_tokens(db, principal.tenant.id)
+    current = None
+    history = []
+    if principal.inbox_inbound_id:
+        conv, inbound = inbox.live_message(
+            db, principal.inbox_source or inbox.Source.channel(principal.channel),
+            principal.inbox_inbound_id, lock=False
+        )
+        if not inbox.turn_open(conv, inbound):
+            raise channel_error("human_service", "会话已进入人工接待", 409)
+        current = inbox_context.current_request(payload)
+        history = inbox_context.recent_turns(db, inbound, conv.kind == "group")
+        current_base = _upstream_payload(current, resolved)
+        available = (persona.model_context_window - current_base["max_tokens"]
+                     - _estimate_gateway_input_tokens(current_base["messages"]))
+        payload = inbox_context.with_history(current, history, available)
+        base_payload = _upstream_payload(payload, resolved)
     rag_context = ""
     citations: list[dict] = []
     latest_user_message = next(
@@ -1286,6 +1335,12 @@ def _gateway_chat(
             elapsed_ms=round(followup.spent_ms),
             **followup.summary(),
         )
+    if current is not None and rag_context:
+        # Retrieval can add more text than expected. Keep the question and output allowance.
+        current_base = _upstream_payload(current, resolved, rag_context)
+        available = (persona.model_context_window - current_base["max_tokens"]
+                     - _estimate_gateway_input_tokens(current_base["messages"]))
+        payload = inbox_context.with_history(current, history, available)
     upstream_payload = _upstream_payload(payload, resolved, rag_context)
     reservation = reserve_gateway_request(
         db,
@@ -1419,7 +1474,7 @@ def _gateway_chat(
                 502, "invalid_provider_response", "模型供应商返回了不兼容的对话响应"
             )
 
-        if principal.channel is not None:
+        if principal.channel is not None or principal.inbox_source:
             choices = result["choices"]
             choice = choices[0] if choices and isinstance(choices[0], dict) else {}
             message = choice.get("message")
@@ -1446,6 +1501,36 @@ def _gateway_chat(
         if usage is not None:
             result["usage"] = usage
         result["supernova"] = supernova
+        suppressed = False
+        if principal.inbox_inbound_id:
+            source = principal.inbox_source or inbox.Source.channel(principal.channel)
+            policy = inbox.recording_policy(db, source.tenant_id)
+            try:
+                conv, inbound = inbox.live_message(db, source, principal.inbox_inbound_id)
+            except HTTPException as exc:
+                if exc.status_code != 404:
+                    raise
+                suppressed = True
+            else:
+                if policy and policy.enabled and inbox.utc(inbound.created_at) >= inbox.utc(
+                    policy.enabled_at
+                ):
+                    suppressed = not inbox.turn_open(conv, inbound)
+                    if principal.direct_event_key or principal.inbox_source:
+                        reply = inbox.add_reply(
+                            db, conv, inbound, text=content, sender_id=persona.slug,
+                            sender_name=persona.name,
+                            event_id=idempotency_key,
+                            delivery=(
+                                "gateway_returned" if principal.direct_event_key else "pending"
+                            ),
+                        )
+                        reply.billing_event_key = idempotency_key
+                else:
+                    suppressed = True
+            if suppressed and principal.direct_event_key:
+                finish_channel_chat(db, principal.channel, principal.direct_event_key,
+                                    "filtered", "reply_suppressed")
         _record_usage(
             db,
             request_id=request_id,
@@ -1456,9 +1541,11 @@ def _gateway_chat(
             latency_ms=latency_ms,
             reservation_id=reservation_id,
             usage_unknown=usage is None,
-            response_status=200,
-            response_json=result,
+            response_status=409 if suppressed else 200,
+            response_json=None if suppressed else result,
         )
+        if suppressed:
+            raise channel_error("reply_suppressed", "此回复已拦截", 409)
         return JSONResponse(content=result)
 
     client = httpx.Client(

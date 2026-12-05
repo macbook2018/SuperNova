@@ -78,6 +78,7 @@ class ChannelChatReceipt(Base):
     channel_account_id: Mapped[UUID] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("channel_accounts.id", ondelete="CASCADE"), nullable=False
     )
+    inbox_inbound_id: Mapped[UUID | None] = mapped_column(Uuid)
     session_id: Mapped[str] = mapped_column(String(64), nullable=False)
     request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     state: Mapped[str] = mapped_column(String(16), nullable=False)

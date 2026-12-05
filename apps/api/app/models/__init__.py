@@ -38,6 +38,13 @@ from app.models.chat_import import (
 from app.models.chunk_drafts import ChunkDraft, ChunkDraftChange, DraftChunk
 from app.models.finance import InvoiceRequest, PaymentDifference
 from app.models.identity import ApiKey, RefreshSession, Tenant, TenantMembership, User
+from app.models.inbox import (
+    Conversation,
+    ConversationMessage,
+    ErasedInboxEvent,
+    InboxSettings,
+    InboxSource,
+)
 from app.models.knowledge import (
     KnowledgeChunk,
     KnowledgeDocument,
@@ -68,9 +75,11 @@ from app.models.platform_rbac import (
 )
 from app.models.rerank import PersonaRerankConfig, PersonaRerankGrant, RerankAttempt
 from app.models.usage import UsageRecord
+from app.models.web_site import WebSite
 from app.models.wecom_kf import WeComBinding, WeComMessage, WeComWake
 
 __all__ = [
+    "WebSite",
     "ApiKey",
     "BotInstance",
     "BotRuntimeCommand",
@@ -88,6 +97,11 @@ __all__ = [
     "BillingReservationItem",
     "BillingUsageEvent",
     "ChannelAccount",
+    "Conversation",
+    "ConversationMessage",
+    "ErasedInboxEvent",
+    "InboxSettings",
+    "InboxSource",
     "ChatAnalysisJob",
     "ChatAnalysisReviewEvent",
     "FaqCandidate",
