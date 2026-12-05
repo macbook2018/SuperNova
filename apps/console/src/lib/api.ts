@@ -457,7 +457,7 @@ export function storeSession(response: AuthResponse, previous?: AuthSession): Au
     tenant: response.tenant,
   }
   localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session))
-  sessionCheckFailed.value = false
+  if (!previous) sessionCheckFailed.value = false
   authSession.value = session
   return session
 }

@@ -9,7 +9,7 @@ import {
 
 type Identity = { user: User; tenant: Tenant }
 const identity = shallowRef<Identity | null>(null)
-const verifying = shallowRef<AuthSession | null>(null)
+const verifying = shallowRef<{ session: AuthSession } | null>(null)
 const suspended = ref(false)
 const locked = computed(() => suspended.value || !!verifying.value || sameLogin(refreshingSession.value, authSession.value))
 const authMode = ref<'login' | 'register'>('login')
@@ -28,21 +28,24 @@ function scheduleExpiry() {
 
 async function verifyIdentity() {
   const session = syncStoredSession()
-  if (!session || sameLogin(session, verifying.value)) return
-  verifying.value = session
+  if (!session) return
+  if (!navigator.onLine) return onOffline()
+  if (sameLogin(session, verifying.value?.session ?? null)) return
+  const attempt = { session }
+  verifying.value = attempt
   sessionCheckFailed.value = false
   try {
     const result = await apiRequest<Identity>('/auth/me', { signal: AbortSignal.timeout(sessionCheckTimeout) })
-    if (!sameLogin(session, syncStoredSession())) return
+    if (verifying.value !== attempt || !sameLogin(session, syncStoredSession())) return
     if (result?.user?.id !== session.user.id || result?.tenant?.id !== session.tenant.id) {
       clearStoredSession()
       return
     }
     identity.value = result
   } catch {
-    if (sameLogin(session, authSession.value)) sessionCheckFailed.value = true
+    if (verifying.value === attempt && sameLogin(session, authSession.value)) sessionCheckFailed.value = true
   } finally {
-    if (verifying.value === session) {
+    if (verifying.value === attempt) {
       verifying.value = null
       scheduleExpiry()
     }
@@ -78,6 +81,11 @@ watch(sessionCheckFailed, failed => {
 function onStorage(event: StorageEvent) {
   if (!event.key || event.key === SESSION_STORAGE_KEY) syncStoredSession()
 }
+function onOffline() {
+  window.clearTimeout(expiryTimer)
+  verifying.value = null
+  if (authSession.value) sessionCheckFailed.value = true
+}
 function onPageHide() {
   suspended.value = true
   window.clearTimeout(expiryTimer)
@@ -94,6 +102,8 @@ function onPageShow(event: PageTransitionEvent) {
   if (event.persisted) onReturn()
 }
 onMounted(() => {
+  window.addEventListener('offline', onOffline)
+  window.addEventListener('online', onReturn)
   window.addEventListener('storage', onStorage)
   window.addEventListener('pagehide', onPageHide)
   window.addEventListener('pageshow', onPageShow)
@@ -103,6 +113,8 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   window.clearTimeout(expiryTimer)
+  window.removeEventListener('offline', onOffline)
+  window.removeEventListener('online', onReturn)
   window.removeEventListener('storage', onStorage)
   window.removeEventListener('pagehide', onPageHide)
   window.removeEventListener('pageshow', onPageShow)

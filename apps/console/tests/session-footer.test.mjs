@@ -163,6 +163,30 @@ test('a restored page verifies before showing content and a temporary outage can
   await expectLogin(page)
 })
 
+test('a foreground tab hides its workspace offline and waits for the server after reconnecting', async t => {
+  const started = gate(), allow = gate()
+  let rechecking = false
+  const page = await setup(t, async path => {
+    if (path === '/auth/me' && rechecking) { started.open(); await allow.promise }
+  })
+  await page.goto(origin)
+  await page.getByRole('heading', { name: '数据看板' }).waitFor()
+  await page.context().setOffline(true)
+  await page.getByRole('button', { name: '重新验证' }).waitFor()
+  assert.equal(await page.locator('.app-shell, .page-footer').count(), 0)
+  assert.equal(await page.getByText(/API 已连接/).count(), 0)
+  await page.getByRole('button', { name: '重新验证' }).click()
+  assert.equal(await page.getByRole('button', { name: '重新验证' }).isVisible(), true)
+  rechecking = true
+  await page.context().setOffline(false)
+  await started.promise
+  await page.getByText('正在验证登录状态…').waitFor()
+  assert.equal(await page.locator('.app-shell, .page-footer').count(), 0)
+  allow.open()
+  await page.getByText(account.tenant.name, { exact: true }).waitFor()
+  await page.locator('.page-footer').getByText('● 控制平面 API 已连接').waitFor()
+})
+
 test('a legacy JWT expiring while the page is idle returns to login without a click', async t => {
   const now = new Date('2026-01-01T12:00:00Z')
   const payload = Buffer.from(JSON.stringify({ exp: now.getTime() / 1000 + 60 })).toString('base64url')
