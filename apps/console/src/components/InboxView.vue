@@ -173,6 +173,7 @@ async function list(reset = false) {
 }
 async function open(row: Row, p = 1) {
   const version = ++threadVersion
+  if (selected.value?.id !== row.id) replyText.value = ''
   selected.value = row
   messagePage.value = p
   messages.value = []
@@ -201,6 +202,29 @@ async function open(row: Row, p = 1) {
   } finally {
     if (version === threadVersion) detailLoading.value = false
   }
+}
+const replyText = ref('')
+let draftEvent: { cid:string, text:string, event_id:string } | null = null
+async function reply() {
+  const row = selected.value
+  const text = replyText.value.trim()
+  if (!row || !text || busy.value) return
+  if (!draftEvent || draftEvent.cid !== row.id || draftEvent.text !== text) {
+    draftEvent = { cid:row.id, text, event_id:crypto.randomUUID() }
+  }
+  busy.value = true
+  detailProblem.value = ''
+  try {
+    await apiRequest('/web-sites/conversations/' + row.id + '/reply', {
+      method:'POST', body:JSON.stringify({text, event_id:draftEvent.event_id}),
+    })
+    if (selected.value?.id === row.id) {
+      replyText.value = ''
+      await open(row)
+    }
+    await list()
+  } catch(e) { if (selected.value?.id === row.id) detailProblem.value = (e as Error).message }
+  finally { busy.value = false }
 }
 async function action(command: string) {
   const row = selected.value
@@ -457,6 +481,10 @@ onMounted(async () => {
                 </button>
               </div>
             </div>
+            <form class="agent-reply" v-if="selected.platform === 'web' && selected.state === 'human' && selected.assignee_id === userId" @submit.prevent="reply">
+              <textarea v-model="replyText" aria-label="人工回复" maxlength="4000" rows="2" placeholder="回复这位访客…" required></textarea>
+              <button class="btn primary small" :disabled="busy || !replyText.trim()">发送回复</button>
+            </form>
             <div class="actions" v-if="!confirmDelete">
               <button
                 v-if="selected.state === 'open'"
@@ -497,6 +525,7 @@ onMounted(async () => {
   </section>
 </template>
 <style scoped>
+.agent-reply {display:flex;gap:8px;align-items:center;padding:12px 16px}.agent-reply textarea {flex:1;min-width:0;font:inherit;padding:8px;border:1px solid #ccd6df;border-radius:8px}
 .inbox-view {
   color: #263750;
 }

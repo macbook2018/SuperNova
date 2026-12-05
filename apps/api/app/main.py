@@ -36,6 +36,7 @@ from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.inbox.astrbot import router as astrbot_inbox_router
 from app.inbox.retention import lifespan
+from app.web_chat.router import router as web_chat_router
 
 settings = get_settings()
 configure_logging(settings.log_level)
@@ -56,6 +57,7 @@ app.include_router(knowledge_router)
 app.include_router(knowledge_rerank_router)
 app.include_router(channel_accounts_router)
 app.include_router(inbox_router)
+app.include_router(web_chat_router)
 app.include_router(astrbot_inbox_router)
 app.include_router(chat_import_router)
 app.include_router(chat_analysis_router)
@@ -148,6 +150,8 @@ async def request_id_middleware(request: Request, call_next):
     request.state.request_id = request_id
 
     response = await call_next(request)
+    if request.url.path.startswith("/web-chat/"):
+        response.headers["Cache-Control"] = "private, no-store"
     response.headers["X-Request-ID"] = request_id
     return response
 
