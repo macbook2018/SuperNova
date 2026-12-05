@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { resourceNames } from './lib/billing'
-import { computed, onMounted, ref, shallowRef, watch, type Component } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, toRefs, watch, type Component } from 'vue'
 import PersonaRerank from './components/PersonaRerank.vue'
 import PersonaKnowledgeSearch from './components/PersonaKnowledgeSearch.vue'
 import KnowledgeLexicalIndex from './components/KnowledgeLexicalIndex.vue'
@@ -30,12 +30,8 @@ import {
   ApiError,
   apiRequest,
   downloadApiFile,
-  clearStoredSession,
-  getStoredSession,
-  storeSession,
   type ApiKey,
   type ApiKeyCreated,
-  type AuthResponse,
   type BillingEntitlements,
   type BillingLedgerTransaction,
   type BillingPlan,
@@ -76,14 +72,10 @@ const query = ref('')
 const membershipNotice = '当前工作空间没有有效套餐，请开通套餐或联系客服。'
 const toast = ref<{ message: string; centered: boolean } | null>(null)
 let toastTimer: number | undefined
-const authenticated = ref(false)
-const currentUser = ref<User | null>(null)
-const currentTenant = ref<Tenant | null>(null)
+const props = defineProps<{ user: User; tenant: Tenant }>()
+const { user: currentUser, tenant: currentTenant } = toRefs(props)
+const emit = defineEmits<{ logout: [] }>()
 const platformAdminAccess = ref(false)
-const authMode = ref<'login' | 'register'>('login')
-const authBusy = ref(false)
-const authError = ref('')
-const authForm = ref({ email: '', password: '', display_name: '', workspace_name: '' })
 
 const titles: Record<Page, string> = {
   overview: '数据看板',
@@ -228,9 +220,9 @@ const knowledgeSearchHits = ref<KnowledgeSearchResponse['hits']>([])
 const knowledgeSearchBusy = ref(false)
 const apiKeys = ref<ApiKey[]>([])
 const recentUsageLimit = 10
-const { state: summaryState, load: loadUsageSummary, reset: resetUsageSummary } =
+const { state: summaryState, load: loadUsageSummary } =
   useUsageRead(() => request<UsageSummary>('/usage/summary'))
-const { state: recordsState, load: loadUsageRecords, reset: resetUsageRecords } =
+const { state: recordsState, load: loadUsageRecords } =
   useUsageRead(async () => {
     const records = await request<UsageRecord[]>(`/usage/records?limit=${recentUsageLimit}`)
     return records.slice(0, recentUsageLimit)
@@ -407,7 +399,6 @@ async function loadKnowledgeDetail(showError = false) {
   }
 }
 async function loadPlanCatalog() {
-  if (!authenticated.value) return
   const serial = ++planRequest
   plansLoading.value = true
   plansError.value = ''
@@ -423,7 +414,6 @@ async function loadPlanCatalog() {
   }
 }
 async function loadBilling(showError = false) {
-  if (!authenticated.value) return
   const requestId = ++billingRequest
   billingLoading.value = true
   try {
@@ -479,113 +469,22 @@ function useUsageRead<T>(read: () => Promise<T>) {
       if (requestVersion === version) state.value = { status: 'error', data: null }
     }
   }
-  return { state, load, reset }
+  return { state, load }
 }
 
 function loadUsage() {
-  if (!authenticated.value) return
   void loadUsageSummary()
   void loadUsageRecords()
 }
 
-watch([authenticated, () => currentUser.value?.id, () => currentTenant.value?.id], ([signedIn, userId, tenantId]) => {
-  if (signedIn && userId && tenantId) {
-    loadUsage()
-  } else {
-    resetUsageSummary()
-    resetUsageRecords()
-  }
+onMounted(() => {
+  loadUsage()
+  void loadWorkspace().catch(error => notify(error instanceof Error ? error.message : '读取工作空间失败'))
+  void loadPlatformAdminAccess()
+  void loadBilling()
 })
+onBeforeUnmount(() => window.clearTimeout(toastTimer))
 
-async function loadIdentity() {
-  const identity = await request<{ user: User; tenant: Tenant }>('/auth/me')
-  currentUser.value = identity.user
-  currentTenant.value = identity.tenant
-  authenticated.value = true
-  await loadWorkspace()
-  await loadPlatformAdminAccess()
-  await loadBilling()
-}
-onMounted(async () => {
-  if (!getStoredSession()) return
-  try {
-    await loadIdentity()
-  } catch (error) {
-    clearStoredSession()
-    authenticated.value = false
-    authError.value = error instanceof Error ? error.message : '登录状态已失效，请重新登录'
-  }
-})
-async function submitAuth() {
-  authBusy.value = true
-  authError.value = ''
-  try {
-    const path = authMode.value === 'login' ? '/auth/login' : '/auth/register'
-    const payload = authMode.value === 'login'
-      ? { email: authForm.value.email, password: authForm.value.password }
-      : {
-          email: authForm.value.email,
-          password: authForm.value.password,
-          display_name: authForm.value.display_name,
-          workspace_name: authForm.value.workspace_name || undefined,
-        }
-    const response = await request<AuthResponse>(path, 'POST', payload)
-    storeSession(response)
-    currentUser.value = response.user
-    currentTenant.value = response.tenant
-    authenticated.value = true
-    await loadWorkspace()
-    await loadPlatformAdminAccess()
-    notify(authMode.value === 'login' ? '登录成功' : '账户创建成功')
-  } catch (error) {
-    authError.value = error instanceof Error ? error.message : '请求失败，请稍后重试'
-  } finally {
-    authBusy.value = false
-  }
-}
-async function logout() {
-  const session = getStoredSession()
-  try {
-    if (session?.refresh_token) {
-      await request('/auth/logout', 'POST', { refresh_token: session.refresh_token })
-    }
-  } catch {
-    // Local credentials are cleared even if the network logout fails.
-  }
-  clearStoredSession()
-  authenticated.value = false
-  currentUser.value = null
-  currentTenant.value = null
-  platformAdminAccess.value = false
-  platformBillingRead.value = false
-  platformBillingManage.value = false
-  billingRequest++
-  billingLoading.value = false
-  planRequest++
-  plansLoading.value = false
-  plansError.value = ''
-  billingPlans.value = []
-  billingEntitlements.value = null
-  billingUsage.value = null
-  billingLedger.value = []
-  checkoutPlan.value = null
-  billingView.value = 'plans'
-  platformRbacAccess.value = false
-  platformRbacManage.value = false
-  platformAuditRead.value = false
-  platformUsersRead.value = false
-  platformTenantsRead.value = false
-  platformTenantsManage.value = false
-  platformAnalyticsRead.value = false
-  platformOperationsRead.value = false
-  personas.value = []
-  providers.value = []
-  kbs.value = []
-  apiKeys.value = []
-  lastBinding = bindingChannels.wechat
-  go('overview')
-  notify('已退出登录')
-}
 function go(next: Page) {
   const binding = bindingRoutes.find(route => route.page === next)
   if (binding) {
@@ -1161,23 +1060,7 @@ async function revokeKey(key: ApiKey) {
 </script>
 
 <template>
-<section v-if="!authenticated" class="auth-shell">
- <div class="auth-card">
-  <div class="auth-brand"><img src="/logo-rounded.svg" alt="SuperNova"><div><b>SuperNova</b><small>智能体服务平台</small></div></div>
-  <div class="auth-intro"><span>WELCOME TO SUPERNOVA</span><h1>{{authMode==='login'?'欢迎回来':'创建你的工作空间'}}</h1><p>{{authMode==='login'?'登录后管理你的助手、模型供应商和知识库。':'注册后即可创建 AI 助手并设置模型。'}}</p></div>
-  <div class="auth-tabs"><button :class="{active:authMode==='login'}" @click="authMode='login';authError=''">登录</button><button :class="{active:authMode==='register'}" @click="authMode='register';authError=''">注册账户</button></div>
-  <form class="auth-form" @submit.prevent="submitAuth">
-   <label><span>邮箱地址</span><input v-model="authForm.email" type="email" autocomplete="email" placeholder="name@example.com" required></label>
-   <label><span>登录密码</span><input v-model="authForm.password" type="password" :autocomplete="authMode==='login'?'current-password':'new-password'" minlength="12" maxlength="128" placeholder="至少 12 位字符" required></label>
-   <label v-if="authMode==='register'"><span>账户名称</span><input v-model="authForm.display_name" autocomplete="name" maxlength="80" placeholder="你的名称" required></label>
-   <label v-if="authMode==='register'"><span>工作空间名称（选填）</span><input v-model="authForm.workspace_name" maxlength="100" placeholder="默认使用账户名称创建"></label>
-   <p v-if="authError" class="auth-error">{{authError}}</p>
-   <button class="btn primary auth-submit" type="submit" :disabled="authBusy">{{authBusy?'请稍候…':authMode==='login'?'登录 SuperNova':'创建账户'}}</button>
-  </form>
-  <p class="auth-footnote">账户数据按工作空间隔离。请勿在不可信设备上保存登录状态。</p>
- </div>
-</section>
-<div v-else class="app-shell">
+<div class="app-shell">
  <div v-if="mobileOpen" class="scrim" @click="mobileOpen=false"></div>
  <aside class="sidebar" :class="{'sidebar-open':mobileOpen}">
   <div class="brand"><img src="/logo-rounded.svg" alt="SuperNova"><div><b>SuperNova</b><small>智能体平台</small></div><i>BETA</i></div>
@@ -1203,10 +1086,11 @@ async function revokeKey(key: ApiKey) {
       </template>
     </div>
   </nav>
-  <div class="sidebar-bottom"><div class="help"><LifeBuoy :size="17"/><div><b>需要帮助？</b><small>查看使用指南与接口文档</small></div></div><button class="side-setting" @click="go('settings')"><Settings2 :size="17"/>账户设置</button><div class="profile"><span>{{(currentUser?.display_name||'U').slice(0,1).toUpperCase()}}</span><div><b>{{currentUser?.display_name||'用户'}}</b><small>{{currentUser?.email}}</small></div><button @click="logout" aria-label="退出登录"><LogOut :size="16"/></button></div></div>
+  <div class="sidebar-bottom"><div class="help"><LifeBuoy :size="17"/><div><b>需要帮助？</b><small>查看使用指南与接口文档</small></div></div><button class="side-setting" @click="go('settings')"><Settings2 :size="17"/>账户设置</button><div class="profile"><span>{{(currentUser?.display_name||'U').slice(0,1).toUpperCase()}}</span><div><b>{{currentUser?.display_name||'用户'}}</b><small>{{currentUser?.email}}</small></div><button @click="emit('logout')" aria-label="退出登录"><LogOut :size="16"/></button></div></div>
  </aside>
  <main class="main">
   <header><div class="crumb"><button class="menu-btn" @click="mobileOpen=true"><Menu :size="20"/></button><span>SuperNova</span><ChevronRight :size="14"/><b>{{titles[page]}}</b></div><div class="top-actions"><span class="demo"><i></i>API 已连接</span><button @click="notify('帮助中心将在后续版本接入')"><CircleHelp :size="18"/></button><button @click="notify('暂时没有新通知')"><Bell :size="18"/></button><span class="top-avatar">{{(currentUser?.display_name||'U').slice(0,1).toUpperCase()}}</span></div></header>
+  <div class="workspace-scroll">
   <div class="content">
    <div class="heading"><div><small>SUPERNOVA CONSOLE</small><h1>{{pageTitle}}</h1><p>{{descriptions[page]}}</p></div><div class="heading-actions">
     <button v-if="page==='overview'||page==='personas'" class="btn primary" @click="editPersona()"><Plus :size="16"/>新建助手</button>
@@ -1465,8 +1349,9 @@ async function revokeKey(key: ApiKey) {
     <section class="panel settings"><div class="panel-title"><div><b>安全与隐私</b><small>保护你的账户和 API 资源</small></div></div><div class="setting-row"><ShieldCheck :size="18"/><div><b>登录密码</b><small>定期更新密码，保护账户安全</small></div><button class="btn secondary small" @click="notify('密码修改接口将在后续账户安全阶段接入')">修改密码</button></div><div class="setting-row"><KeyRound :size="18"/><div><b>API 密钥</b><small>管理第三方应用的访问凭证</small></div><a @click="go('api')">前往管理 →</a></div></section>
     <section class="panel settings"><div class="panel-title"><div><b>通知偏好</b><small>选择你希望接收的系统通知</small></div></div><div class="setting-row"><Bell :size="18"/><div><b>用量提醒</b><small>当 Token 额度即将耗尽时提醒我</small></div><span class="toggle on"></span></div><div class="setting-row"><MessageSquare :size="18"/><div><b>系统公告</b><small>接收产品更新和维护通知</small></div><span class="toggle"></span></div></section>
    </template>
-   <footer class="page-footer"><span>© 2026 SuperNova · 智能体服务平台</span><span>● 控制平面 API 已连接</span></footer>
   </div>
+  </div>
+  <footer class="page-footer"><span>© 2026 SuperNova · 智能体服务平台</span><span>● 控制平面 API 已连接</span></footer>
  </main>
 
  <div v-if="personaModal" class="modal-backdrop" @click.self="personaModal=false"><section class="modal"><div class="modal-title"><div><small>ASSISTANT SETTINGS</small><h2>{{editingId?'编辑助手':'新建助手'}}</h2><p>配置助手提示词、模型参数和知识库关联。</p></div><button @click="personaModal=false"><X :size="18"/></button></div>
@@ -1549,6 +1434,24 @@ async function revokeKey(key: ApiKey) {
 </template>
 
 <style scoped>
+.main {
+  height: 100vh;
+  height: 100dvh;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.main > header, .page-footer { flex: none; }
+.workspace-scroll { flex: 1; min-height: 0; overflow: auto; }
+.page-footer {
+  flex-flow: row wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 9px clamp(14px, 3vw, 34px) max(9px, env(safe-area-inset-bottom));
+  border-top: 1px solid var(--line);
+  background: #fff;
+}
+
 .toast.membership-notice {
   top: 50%;
   bottom: auto;

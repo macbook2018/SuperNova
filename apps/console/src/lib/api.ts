@@ -1,3 +1,5 @@
+import { shallowRef } from 'vue'
+
 export interface User {
   id: string
   email: string
@@ -21,6 +23,8 @@ export interface AuthResponse {
 }
 
 export interface AuthSession {
+  loginId?: string
+  expiresAt?: number
   access_token: string
   refresh_token: string
   user: User
@@ -402,30 +406,66 @@ export interface ApiKeyCreated {
 
 const configuredBase = import.meta.env.VITE_API_BASE_URL as string | undefined
 export const API_BASE_URL = (configuredBase || 'http://localhost:8001').replace(/\/+$/, '')
-const SESSION_STORAGE_KEY = 'supernova.auth.session.v1'
+export const SESSION_STORAGE_KEY = 'supernova.auth.session.v1'
+export const sessionCheckTimeout = 15_000
+export const sessionExpiredMessage = '登录已失效，请重新登录'
 
-export function getStoredSession(): AuthSession | null {
+function readStoredSession(): AuthSession | null {
   try {
-    const value = localStorage.getItem(SESSION_STORAGE_KEY)
-    return value ? (JSON.parse(value) as AuthSession) : null
+    const session = JSON.parse(localStorage.getItem(SESSION_STORAGE_KEY) || 'null') as AuthSession | null
+    return session?.access_token && session.user?.id && session.tenant?.id ? session : null
   } catch {
     return null
   }
 }
 
-export function storeSession(response: AuthResponse): AuthSession {
+export const authSession = shallowRef(readStoredSession())
+export const refreshingSession = shallowRef<AuthSession | null>(null)
+export const sessionCheckFailed = shallowRef(false)
+
+export function sameLogin(a: AuthSession | null, b: AuthSession | null): boolean {
+  return !!a && !!b && a.user.id === b.user.id && a.tenant.id === b.tenant.id && a.loginId === b.loginId
+}
+
+function sameTokens(a: AuthSession | null, b: AuthSession | null): boolean {
+  return !!a && !!b && sameLogin(a, b) && a.access_token === b.access_token && a.refresh_token === b.refresh_token
+}
+
+export function syncStoredSession() {
+  const stored = readStoredSession()
+  if (!sameTokens(stored, authSession.value)) authSession.value = stored
+  return authSession.value
+}
+
+export function accessExpiresAt(session: AuthSession): number | undefined {
+  // Older sessions only store the JWT. Its expiry schedules a server check.
+  try {
+    const payload = session.access_token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')
+    const { exp } = JSON.parse(atob(payload))
+    if (Number.isFinite(exp)) return exp * 1000
+  } catch { /* Opaque tokens use the lifetime returned at login. */ }
+  return session.expiresAt
+}
+
+export function storeSession(response: AuthResponse, previous?: AuthSession): AuthSession {
   const session: AuthSession = {
+    loginId: previous ? previous.loginId : crypto.randomUUID(),
+    expiresAt: Number.isFinite(response.expires_in) ? Date.now() + response.expires_in * 1000 : undefined,
     access_token: response.access_token,
     refresh_token: response.refresh_token,
     user: response.user,
     tenant: response.tenant,
   }
   localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session))
+  sessionCheckFailed.value = false
+  authSession.value = session
   return session
 }
 
-export function clearStoredSession(): void {
+export function clearStoredSession() {
   localStorage.removeItem(SESSION_STORAGE_KEY)
+  sessionCheckFailed.value = false
+  authSession.value = null
 }
 
 function errorMessage(payload: unknown, fallback: string): string {
@@ -497,39 +537,90 @@ async function parseResponse<T>(response: Response): Promise<T> {
   return payload as T
 }
 
-async function rawRequest<T>(path: string, init: RequestInit, token?: string): Promise<T> {
+function send(path: string, init: RequestInit, token?: string): Promise<Response> {
   const headers = new Headers(init.headers)
   if (init.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
   if (token) headers.set('Authorization', `Bearer ${token}`)
-  const response = await fetch(`${API_BASE_URL}${path}`, { ...init, headers })
-  return parseResponse<T>(response)
+  return fetch(`${API_BASE_URL}${path}`, { ...init, headers })
+}
+
+function expireIfCurrent(session: AuthSession): never {
+  if (sameTokens(session, syncStoredSession())) clearStoredSession()
+  throw new ApiError(sessionExpiredMessage, 'unauthorized')
+}
+
+async function rotate(session: AuthSession): Promise<AuthSession> {
+  const current = syncStoredSession()
+  if (!current || !sameLogin(session, current)) throw new ApiError(sessionExpiredMessage)
+  if (!sameTokens(session, current)) return current
+  if (!session.refresh_token) return expireIfCurrent(session)
+  const response = await send('/auth/refresh', {
+    ...jsonBody({ refresh_token: session.refresh_token }), signal: AbortSignal.timeout(sessionCheckTimeout),
+  })
+  if (response.status === 401) return expireIfCurrent(session)
+  const refreshed = await parseResponse<AuthResponse>(response)
+  // Ignore a late refresh after sign-out, a new login or a rotation in another tab.
+  const latest = syncStoredSession()
+  if (!latest || !sameLogin(session, latest)) throw new ApiError(sessionExpiredMessage)
+  if (!sameTokens(session, latest)) return latest
+  if (!refreshed?.access_token || !refreshed.refresh_token ||
+      refreshed.user?.id !== latest.user.id || refreshed.tenant?.id !== latest.tenant.id) {
+    return expireIfCurrent(latest)
+  }
+  return storeSession(refreshed, latest)
+}
+
+let refreshPromise: Promise<AuthSession> | undefined
+function refreshSession(session: AuthSession): Promise<AuthSession> {
+  if (refreshPromise && sameLogin(session, refreshingSession.value)) return refreshPromise
+  refreshingSession.value = session
+  // The server rotates one-time refresh tokens. Serialize their use across tabs.
+  const task = navigator.locks
+    ? navigator.locks.request(SESSION_STORAGE_KEY, () => rotate(session))
+    : rotate(session)
+  const pending = task.catch(error => {
+    if (sameTokens(session, syncStoredSession())) sessionCheckFailed.value = true
+    throw error
+  }).finally(() => {
+    if (refreshPromise === pending) {
+      refreshingSession.value = null
+      refreshPromise = undefined
+    }
+  })
+  refreshPromise = pending
+  return pending
+}
+
+function requireSession(): AuthSession {
+  const session = syncStoredSession()
+  if (!session) throw new ApiError(sessionExpiredMessage, 'unauthorized')
+  return session
+}
+
+function checkResponseOwner(session: AuthSession) {
+  if (!sameLogin(session, syncStoredSession())) throw new ApiError(sessionExpiredMessage, 'unauthorized')
+}
+
+async function authenticatedResponse(path: string, init: RequestInit, original: AuthSession): Promise<Response> {
+  const expiry = accessExpiresAt(original)
+  if (!expiry || expiry > Date.now()) {
+    const response = await send(path, init, original.access_token)
+    if (response.status !== 401) return response
+  }
+  const renewed = await refreshSession(original)
+  const response = await send(path, init, renewed.access_token)
+  if (response.status === 401) return expireIfCurrent(renewed)
+  return response
 }
 
 export async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const session = getStoredSession()
-  const publicAuthRoute = path === '/auth/login' || path === '/auth/register'
-  const token = !publicAuthRoute ? session?.access_token : undefined
-
-  try {
-    return await rawRequest<T>(path, init, token)
-  } catch (error) {
-    if (!(error instanceof Error) || error.message !== '请登录后再执行此操作' ||
-        !session?.refresh_token || path === '/auth/refresh' || publicAuthRoute) {
-      throw error
-    }
-
-    try {
-      const refreshed = await rawRequest<AuthResponse>(
-        '/auth/refresh',
-        { method: 'POST', body: JSON.stringify({ refresh_token: session.refresh_token }) },
-      )
-      const nextSession = storeSession(refreshed)
-      return await rawRequest<T>(path, init, nextSession.access_token)
-    } catch (refreshError) {
-      clearStoredSession()
-      throw refreshError
-    }
+  if (path === '/auth/login' || path === '/auth/register' || path === '/auth/logout') {
+    return parseResponse<T>(await send(path, init))
   }
+  const session = requireSession()
+  const result = await parseResponse<T>(await authenticatedResponse(path, init, session))
+  checkResponseOwner(session)
+  return result
 }
 
 export function jsonBody(value: unknown): RequestInit {
@@ -572,10 +663,8 @@ export interface UsageRecord {
 
 
 export async function downloadApiFile(path: string, filename: string): Promise<void> {
-  const session = getStoredSession()
-  const headers = new Headers()
-  if (session?.access_token) headers.set('Authorization', `Bearer ${session.access_token}`)
-  const response = await fetch(`${API_BASE_URL}${path}`, { method: 'GET', headers })
+  const session = requireSession()
+  const response = await authenticatedResponse(path, { method: 'GET' }, session)
   if (!response.ok) {
     let message = `下载失败（HTTP ${response.status}）`
     try {
@@ -587,6 +676,7 @@ export async function downloadApiFile(path: string, filename: string): Promise<v
     throw new Error(message)
   }
   const blob = await response.blob()
+  checkResponseOwner(session)
   const objectUrl = window.URL.createObjectURL(blob)
   const anchor = document.createElement('a')
   anchor.href = objectUrl

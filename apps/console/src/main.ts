@@ -1,5 +1,5 @@
 import { createApp } from 'vue'
-import App from './App.vue'
+import SessionGate from './SessionGate.vue'
 import './styles.css'
 
-createApp(App).mount('#app')
+createApp(SessionGate).mount('#app')
